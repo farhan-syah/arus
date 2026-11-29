@@ -2,12 +2,25 @@
 
 use arus_geo::TerrainGrid;
 use arus_hydraulics::{
-    HydraulicGeometryConfig, RiverReachAquiferSpec, extract_mainstem_reach,
+    HydraulicGeometryConfig, RiverReachAquiferSpec, extract_mainstem_reach, extract_river_network,
     run_river_aquifer_reach,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--extract-network") {
+        let terrain_path = args
+            .get(1)
+            .ok_or("usage: river_aquifer_1d --extract-network <terrain.json> [config.json]")?;
+        let terrain: TerrainGrid = serde_json::from_str(&std::fs::read_to_string(terrain_path)?)?;
+        let cfg = match args.get(2) {
+            Some(cfg_path) => serde_json::from_str(&std::fs::read_to_string(cfg_path)?)?,
+            None => HydraulicGeometryConfig::default(),
+        };
+        let extracted = extract_river_network(&terrain, &cfg)?;
+        println!("{}", serde_json::to_string(&extracted)?);
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("--extract") {
         let terrain_path = args
             .get(1)

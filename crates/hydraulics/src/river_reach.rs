@@ -278,10 +278,28 @@ pub fn run_river_aquifer_reach(spec: &RiverReachAquiferSpec) -> Result<RiverReac
             .cells
             .iter()
             .enumerate()
-            .filter(|(_, c)| active.get(c.aquifer_cell).copied().unwrap_or(false))
+            .filter(|(i, c)| {
+                if !active.get(c.aquifer_cell).copied().unwrap_or(false) {
+                    return false;
+                }
+                // Attach 2D floodplain bank weirs only on alluvial valley/plain reaches (slope <= 1%),
+                // keeping steep mountain bedrock gorges confined to the 1D channel.
+                let slope = if *i + 1 < m_1d {
+                    ((c.bed_elevation_m - spec.cells[*i + 1].bed_elevation_m)
+                        / c.length_m.max(1.0))
+                    .abs()
+                } else if *i > 0 {
+                    ((spec.cells[*i - 1].bed_elevation_m - c.bed_elevation_m)
+                        / spec.cells[*i - 1].length_m.max(1.0))
+                    .abs()
+                } else {
+                    0.0
+                };
+                slope <= 0.01
+            })
             .map(|(i, c)| {
                 let z_surf = surf_beds[c.aquifer_cell];
-                let crest_m = z_surf.max(c.bed_elevation_m + 0.5);
+                let crest_m = z_surf.max(c.bed_elevation_m + c.initial_depth_m + 0.25);
                 SurfaceChannelLink {
                     id: format!("bank-{}", c.id),
                     surface_cell: c.aquifer_cell,

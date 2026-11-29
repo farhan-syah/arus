@@ -6,7 +6,7 @@
 //! and riverbed conductance from upstream drainage area.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 use arus_geo::TerrainGrid;
 use arus_model_api::{ModelError, Result};
@@ -14,10 +14,37 @@ use serde::{Deserialize, Serialize};
 
 use crate::river_reach::ReachCellSpec;
 
+/// Data-source priority tier for per-cell channel geometry and datum overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GeometrySourceTier {
+    SurveyedCrossSection,
+    ObservedBathymetry,
+    SatelliteWidth,
+    HighResTerrain,
+    RegionalEmpirical,
+    GlobalFallback,
+}
+
+/// Optional physical geometry and vertical-datum override at a specific 2D DEM cell.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelGeometryOverride {
+    pub grid_cell: usize,
+    pub source_tier: GeometrySourceTier,
+    #[serde(default)]
+    pub width_m: Option<f64>,
+    #[serde(default)]
+    pub bankfull_depth_m: Option<f64>,
+    #[serde(default)]
+    pub bed_elevation_m: Option<f64>,
+    #[serde(default)]
+    pub manning_n: Option<f64>,
+}
+
 /// Physical parameters for deriving 1D channel geometry from DEM drainage area.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HydraulicGeometryConfig {
-    /// Minimum upstream drainage area in km² required to initiate the mainstem reach.
+    /// Minimum upstream drainage area in km² required to initiate a channel branch.
     pub min_drainage_area_km2: f64,
     /// Power-law coefficient `a` in bankfull width `W = a * A_km2^b` (metres).
     pub width_coeff: f64,
@@ -31,7 +58,7 @@ pub struct HydraulicGeometryConfig {
     pub estuary_elevation_m: f64,
     /// Maximum width multiplier at zero elevation in the tidal estuary zone (`>= 1.0`).
     pub estuary_width_multiplier: f64,
-    /// Uniform Manning roughness coefficient for the extracted mainstem.
+    /// Uniform Manning roughness coefficient for extracted channels when not overridden.
     pub manning_n: f64,
     /// Riverbed vertical hydraulic conductivity for aquifer-river conductance (m/s).
     pub riverbed_k_m_per_s: f64,
@@ -45,6 +72,9 @@ pub struct HydraulicGeometryConfig {
     /// active boundary cell with the largest upstream contributing area is selected.
     #[serde(default)]
     pub outlet_cell: Option<usize>,
+    /// Optional per-cell physical geometry and datum overrides, applied by highest priority tier.
+    #[serde(default)]
+    pub geometry_overrides: Vec<ChannelGeometryOverride>,
 }
 
 impl Default for HydraulicGeometryConfig {
@@ -63,6 +93,7 @@ impl Default for HydraulicGeometryConfig {
             initial_fill_fraction: 0.45,
             min_bed_drop_m: 0.02,
             outlet_cell: None,
+            geometry_overrides: Vec::new(),
         }
     }
 }
@@ -460,6 +491,394 @@ pub fn extract_mainstem_reach(
     })
 }
 
+/// One directed reach branch within a connected multi-branch river network.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractedBranch {
+    pub id: String,
+    pub strahler_order: u32,
+    /// Downstream branch index receiving this branch's outflow (`None` for the basin outlet trunk).
+    pub downstream_branch: Option<usize>,
+    /// Cell index within `downstream_branch` where this tributary joins (`None` for the outlet trunk).
+    pub confluence_cell: Option<usize>,
+    pub cells: Vec<ExtractedReachCell>,
+}
+
+/// Confluence connecting one or more upstream tributary branches to a downstream trunk branch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractedJunction {
+    pub grid_cell: usize,
+    pub downstream_branch: usize,
+    pub downstream_cell: usize,
+    pub upstream_branches: Vec<usize>,
+}
+
+/// Complete connected multi-branch river network extracted from a 2D DEM.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractedRiverNetwork {
+    /// Topologically ordered branches (upstream tributaries before their receiving trunk).
+    pub branches: Vec<ExtractedBranch>,
+    /// Conservative confluences linking upstream branches into downstream trunks.
+    pub junctions: Vec<ExtractedJunction>,
+    /// Exact non-overlapping mapping from each 2D DEM cell to `(branch_index, cell_index)`.
+    pub cell_to_branch: Vec<Option<(usize, usize)>>,
+    pub contributing_area_m2: Vec<f64>,
+    pub filled_elevation_m: Vec<Option<f64>>,
+    pub outlet_cell: usize,
+}
+
+fn best_overrides_by_cell(
+    overrides: &[ChannelGeometryOverride],
+) -> HashMap<usize, &ChannelGeometryOverride> {
+    let mut map: HashMap<usize, &ChannelGeometryOverride> = HashMap::new();
+    for ov in overrides {
+        map.entry(ov.grid_cell)
+            .and_modify(|existing| {
+                if ov.source_tier < existing.source_tier {
+                    *existing = ov;
+                }
+            })
+            .or_insert(ov);
+    }
+    map
+}
+
+/// Extracts a connected multi-branch river network (tributary DAG + junctions + exact subcatchment
+/// mapping) from a 2D DEM, applying tiered physical channel geometry overrides where supplied.
+pub fn extract_river_network(
+    terrain: &TerrainGrid,
+    config: &HydraulicGeometryConfig,
+) -> Result<ExtractedRiverNetwork> {
+    // Reuse depression filling and flow accumulation via mainstem extraction validation.
+    let main = extract_mainstem_reach(terrain, config)?;
+    let grid = terrain.grid();
+    let cols = grid.columns;
+    let rows = grid.rows;
+    let n = cols * rows;
+    let raw = terrain.cells();
+    let filled = main.filled_elevation_m;
+    let area_m2 = main.contributing_area_m2;
+    let cell_area_m2 = grid.dx_m * grid.dy_m;
+    let diag_m = grid.dx_m.hypot(grid.dy_m);
+
+    // Recompute D8 flow direction on filled DEM.
+    let mut flow_dir: Vec<Option<usize>> = vec![None; n];
+    let mut active_cells = Vec::with_capacity(n);
+    for r in 0..rows {
+        for c in 0..cols {
+            let idx = r * cols + c;
+            let Some(z0) = filled[idx] else {
+                continue;
+            };
+            active_cells.push((z0, idx));
+            let mut best_slope = 0.0;
+            let mut best_target = None;
+            for &(dc, dr) in &D8_OFFSETS {
+                let nc = c as isize + dc;
+                let nr = r as isize + dr;
+                if nc < 0 || nc >= cols as isize || nr < 0 || nr >= rows as isize {
+                    continue;
+                }
+                let nidx = nr as usize * cols + nc as usize;
+                let Some(zn) = filled[nidx] else {
+                    continue;
+                };
+                if zn < z0 {
+                    let dist = if dc != 0 && dr != 0 {
+                        diag_m
+                    } else if dc != 0 {
+                        grid.dx_m
+                    } else {
+                        grid.dy_m
+                    };
+                    let slope = (z0 - zn) / dist;
+                    if slope > best_slope {
+                        best_slope = slope;
+                        best_target = Some(nidx);
+                    }
+                }
+            }
+            flow_dir[idx] = best_target;
+        }
+    }
+    active_cells.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let outlet = main
+        .cells
+        .last()
+        .map(|c| c.grid_cell)
+        .ok_or_else(|| ModelError::InvalidInput("empty extracted network".to_owned()))?;
+
+    // Mark cells that belong to the outlet's watershed.
+    let mut in_watershed = vec![false; n];
+    in_watershed[outlet] = true;
+    for &(_, idx) in active_cells.iter().rev() {
+        if let Some(down) = flow_dir[idx] {
+            if in_watershed[down] {
+                in_watershed[idx] = true;
+            }
+        }
+    }
+
+    // Stream cells are watershed cells meeting the drainage area threshold (plus the outlet).
+    let min_area_m2 = config.min_drainage_area_km2 * 1.0e6;
+    let mut is_stream = vec![false; n];
+    for idx in 0..n {
+        if in_watershed[idx] && (area_m2[idx] >= min_area_m2 || idx == outlet) {
+            is_stream[idx] = true;
+        }
+    }
+
+    // Count upstream stream parents per stream cell.
+    let mut up_streams: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for idx in 0..n {
+        if is_stream[idx] {
+            if let Some(down) = flow_dir[idx] {
+                if is_stream[down] {
+                    up_streams[down].push(idx);
+                }
+            }
+        }
+    }
+
+    // Segment stream network into branches starting at every headwater or junction node.
+    // A branch starts at `start` (headwater or junction) and walks downstream until it hits
+    // another junction (which starts a new downstream branch) or the outlet.
+    let mut branch_starts: Vec<usize> = Vec::new();
+    for idx in 0..n {
+        if is_stream[idx] && (up_streams[idx].is_empty() || up_streams[idx].len() >= 2) {
+            branch_starts.push(idx);
+        }
+    }
+    // Order starts upstream-to-downstream by ascending contributing area (topological DAG order).
+    branch_starts.sort_by(|&a, &b| area_m2[a].total_cmp(&area_m2[b]).then_with(|| a.cmp(&b)));
+
+    let mut raw_traces: Vec<(Vec<usize>, Option<usize>)> = Vec::with_capacity(branch_starts.len());
+    let mut cell_branch_start: HashMap<usize, usize> = HashMap::new();
+    for (b_idx, &start) in branch_starts.iter().enumerate() {
+        cell_branch_start.insert(start, b_idx);
+    }
+
+    for &start in &branch_starts {
+        let mut cells = vec![start];
+        let mut cur = start;
+        let mut next_junction = None;
+        while let Some(down) = flow_dir[cur] {
+            if !is_stream[down] {
+                break;
+            }
+            if up_streams[down].len() >= 2 {
+                next_junction = Some(down);
+                break;
+            }
+            cells.push(down);
+            cur = down;
+            if cur == outlet {
+                break;
+            }
+        }
+        raw_traces.push((cells, next_junction));
+    }
+
+    // Map every 2D watershed cell to its receiving `(branch_idx, cell_idx)`.
+    let mut stream_owner: Vec<Option<(usize, usize)>> = vec![None; n];
+    for (b_idx, (trace, _)) in raw_traces.iter().enumerate() {
+        for (c_idx, &cell) in trace.iter().enumerate() {
+            stream_owner[cell] = Some((b_idx, c_idx));
+        }
+    }
+    let mut cell_to_branch: Vec<Option<(usize, usize)>> = vec![None; n];
+    for &(_, idx) in active_cells.iter().rev() {
+        if let Some(owner) = stream_owner[idx] {
+            cell_to_branch[idx] = Some(owner);
+        } else if let Some(down) = flow_dir[idx] {
+            cell_to_branch[idx] = cell_to_branch[down];
+        }
+    }
+
+    // Compute Strahler order and junctions in topological order.
+    let nb = raw_traces.len();
+    let mut strahler = vec![1u32; nb];
+    let mut incoming_by_branch: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    let mut downstream_branch: Vec<Option<usize>> = vec![None; nb];
+    for (b_idx, (_, next_junc)) in raw_traces.iter().enumerate() {
+        if let Some(j_cell) = *next_junc {
+            if let Some(&parent_b) = cell_branch_start.get(&j_cell) {
+                downstream_branch[b_idx] = Some(parent_b);
+                incoming_by_branch[parent_b].push(b_idx);
+            }
+        }
+    }
+    for b_idx in 0..nb {
+        if !incoming_by_branch[b_idx].is_empty() {
+            let max_ord = incoming_by_branch[b_idx]
+                .iter()
+                .map(|&ch| strahler[ch])
+                .max()
+                .unwrap_or(1);
+            let count_max = incoming_by_branch[b_idx]
+                .iter()
+                .filter(|&&ch| strahler[ch] == max_ord)
+                .count();
+            strahler[b_idx] = if count_max >= 2 { max_ord + 1 } else { max_ord };
+        }
+    }
+
+    let overrides = best_overrides_by_cell(&config.geometry_overrides);
+    let mut branches = Vec::with_capacity(nb);
+    let mut junctions = Vec::new();
+    for (b_idx, (trace, _)) in raw_traces.iter().enumerate() {
+        if !incoming_by_branch[b_idx].is_empty() {
+            junctions.push(ExtractedJunction {
+                grid_cell: trace[0],
+                downstream_branch: b_idx,
+                downstream_cell: 0,
+                upstream_branches: incoming_by_branch[b_idx].clone(),
+            });
+        }
+
+        // Build monotone incised bed profile clamped below valley floor, honoring datum overrides.
+        let mut beds = Vec::with_capacity(trace.len());
+        let mut bankfull_ds = Vec::with_capacity(trace.len());
+        let mut prev_bed = f64::INFINITY;
+        for &cell in trace {
+            let a_km2 = (area_m2[cell] / 1.0e6).max(1.0);
+            let z_fp = raw[cell].unwrap_or(0.0);
+            let ov = overrides.get(&cell).copied();
+            let bankfull_d = ov
+                .and_then(|o| o.bankfull_depth_m)
+                .unwrap_or_else(|| (config.depth_coeff * a_km2.powf(config.depth_exp)).clamp(1.2, 10.0));
+            let raw_bed = ov
+                .and_then(|o| o.bed_elevation_m)
+                .unwrap_or(z_fp - bankfull_d);
+            let bed_m = if prev_bed.is_finite() {
+                raw_bed.min(prev_bed - config.min_bed_drop_m)
+            } else {
+                raw_bed
+            };
+            prev_bed = bed_m;
+            beds.push(bed_m);
+            bankfull_ds.push(bankfull_d);
+        }
+        if beds.len() >= 3 {
+            let max_beds: Vec<f64> = trace
+                .iter()
+                .map(|&cell| raw[cell].unwrap_or(0.0) - 0.5)
+                .collect();
+            for _ in 0..5 {
+                let prev = beds.clone();
+                for i in 1..beds.len() - 1 {
+                    if overrides
+                        .get(&trace[i])
+                        .and_then(|o| o.bed_elevation_m)
+                        .is_none()
+                    {
+                        beds[i] =
+                            (0.25 * prev[i - 1] + 0.5 * prev[i] + 0.25 * prev[i + 1]).min(max_beds[i]);
+                    }
+                }
+                for i in 1..beds.len() {
+                    if beds[i] > beds[i - 1] - config.min_bed_drop_m {
+                        beds[i] = beds[i - 1] - config.min_bed_drop_m;
+                    }
+                }
+            }
+        }
+
+        // Compute exact incremental area from cell_to_branch (zero double counting).
+        let mut inc_counts = vec![0usize; trace.len()];
+        for entry in &cell_to_branch {
+            if let Some((eb, ec)) = *entry {
+                if eb == b_idx && ec < inc_counts.len() {
+                    inc_counts[ec] += 1;
+                }
+            }
+        }
+
+        let mut cells = Vec::with_capacity(trace.len());
+        let mut cum_dist = 0.0;
+        for (i, &cell) in trace.iter().enumerate() {
+            let r = cell / cols;
+            let c = cell % cols;
+            let length_m = if i + 1 < trace.len() {
+                let next = trace[i + 1];
+                let nr = next / cols;
+                let nc = next % cols;
+                if nr != r && nc != c {
+                    diag_m
+                } else if nc != c {
+                    grid.dx_m
+                } else {
+                    grid.dy_m
+                }
+            } else {
+                0.5 * (grid.dx_m + grid.dy_m)
+            };
+            let a_m2 = area_m2[cell];
+            let a_km2 = (a_m2 / 1.0e6).max(1.0);
+            let z_fp = raw[cell].unwrap_or(0.0);
+            let ov = overrides.get(&cell).copied();
+            let base_w = config.width_coeff * a_km2.powf(config.width_exp);
+            let estuary_factor =
+                if config.estuary_elevation_m > 0.0 && z_fp < config.estuary_elevation_m {
+                    let frac = ((config.estuary_elevation_m - z_fp) / config.estuary_elevation_m)
+                        .clamp(0.0, 1.0);
+                    1.0 + frac * (config.estuary_width_multiplier - 1.0)
+                } else {
+                    1.0
+                };
+            let width_m = ov
+                .and_then(|o| o.width_m)
+                .unwrap_or_else(|| (base_w * estuary_factor).max(4.0));
+            let manning_n = ov.and_then(|o| o.manning_n).unwrap_or(config.manning_n);
+            let bankfull_d = bankfull_ds[i];
+            let bed_m = beds[i];
+            let cond =
+                config.riverbed_k_m_per_s * length_m * width_m / config.riverbed_thickness_m;
+            let init_d = (bankfull_d * config.initial_fill_fraction).clamp(0.25, bankfull_d);
+
+            cells.push(ExtractedReachCell {
+                spec: ReachCellSpec {
+                    id: format!("b{b_idx:02}_c{i:03}"),
+                    length_m,
+                    width_m,
+                    bed_elevation_m: bed_m,
+                    maximum_depth_m: (bankfull_d * 5.0).max(16.0),
+                    manning_n,
+                    initial_depth_m: init_d,
+                    aquifer_cell: cell,
+                    conductance_m2_per_s: cond,
+                },
+                grid_cell: cell,
+                column: c,
+                row: r,
+                floodplain_elevation_m: z_fp,
+                bankfull_depth_m: bankfull_d,
+                contributing_area_m2: a_m2,
+                incremental_area_m2: inc_counts[i] as f64 * cell_area_m2,
+                distance_from_headwater_m: cum_dist,
+            });
+            cum_dist += length_m;
+        }
+
+        branches.push(ExtractedBranch {
+            id: format!("b{b_idx:02}"),
+            strahler_order: strahler[b_idx],
+            downstream_branch: downstream_branch[b_idx],
+            confluence_cell: downstream_branch[b_idx].map(|_| 0),
+            cells,
+        });
+    }
+
+    Ok(ExtractedRiverNetwork {
+        branches,
+        junctions,
+        cell_to_branch,
+        contributing_area_m2: area_m2,
+        filled_elevation_m: filled,
+        outlet_cell: outlet,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use arus_domain::{GridSpec, SpatialReference};
@@ -538,5 +957,68 @@ mod tests {
         );
         // Headwater cell incremental_area_m2 must equal its full upstream contributing area.
         assert!((head.incremental_area_m2 - head.contributing_area_m2).abs() < 1.0);
+    }
+
+    #[test]
+    fn tiered_geometry_overrides_follow_source_priority() {
+        let cols = 8;
+        let rows = 5;
+        let mut cells = vec![None; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let z = 25.0 - 2.0 * c as f64 + 3.0 * (r as f64 - 2.0).abs();
+                cells[r * cols + c] = Some(z.max(1.0));
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: cols,
+                rows,
+                dx_m: 1_000.0,
+                dy_m: 1_000.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "override-test",
+            cells,
+        )
+        .unwrap();
+
+        let target_cell = 2 * cols + 6;
+        let cfg = HydraulicGeometryConfig {
+            min_drainage_area_km2: 8.0,
+            geometry_overrides: vec![
+                ChannelGeometryOverride {
+                    grid_cell: target_cell,
+                    source_tier: GeometrySourceTier::SatelliteWidth,
+                    width_m: Some(90.0),
+                    bankfull_depth_m: None,
+                    bed_elevation_m: None,
+                    manning_n: None,
+                },
+                ChannelGeometryOverride {
+                    grid_cell: target_cell,
+                    source_tier: GeometrySourceTier::SurveyedCrossSection,
+                    width_m: Some(125.0),
+                    bankfull_depth_m: Some(4.5),
+                    bed_elevation_m: None,
+                    manning_n: Some(0.028),
+                },
+            ],
+            ..HydraulicGeometryConfig::default()
+        };
+        let net = extract_river_network(&terrain, &cfg).expect("network with overrides");
+        let matched = net
+            .branches
+            .iter()
+            .flat_map(|b| &b.cells)
+            .find(|c| c.grid_cell == target_cell)
+            .expect("target cell on extracted network");
+        assert!((matched.spec.width_m - 125.0).abs() < 1e-6);
+        assert!((matched.spec.manning_n - 0.028).abs() < 1e-6);
+        assert!((matched.bankfull_depth_m - 4.5).abs() < 1e-6);
     }
 }

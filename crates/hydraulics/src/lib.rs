@@ -11,6 +11,7 @@ pub mod coupled_spec;
 pub mod demo;
 pub mod drainage;
 pub mod frames;
+pub mod gauge_match;
 pub mod pipes;
 pub mod pools;
 pub mod reach_extract;
@@ -51,8 +52,14 @@ pub use pools::{
     PoolStructureRunReport, PoolStructureRunSpec, PoolStructureSpec, PumpKnotSpec,
     StructureLawSpec, StructureTransferSummary,
 };
+pub use gauge_match::{
+    GaugeDescriptor, GaugeMatch, GaugeStageEvaluation, MatchQuality, evaluate_gauge_stage,
+    match_gauges_to_network,
+};
 pub use reach_extract::{
-    ExtractedMainstem, ExtractedReachCell, HydraulicGeometryConfig, extract_mainstem_reach,
+    ChannelGeometryOverride, ExtractedBranch, ExtractedJunction, ExtractedMainstem,
+    ExtractedReachCell, ExtractedRiverNetwork, GeometrySourceTier, HydraulicGeometryConfig,
+    extract_mainstem_reach, extract_river_network,
 };
 pub use river_reach::{
     ReachCellOutput, ReachCellSpec, RiverReachAquiferReport, RiverReachAquiferSpec,
