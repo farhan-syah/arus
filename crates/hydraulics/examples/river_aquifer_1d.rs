@@ -1,12 +1,32 @@
-//! Generic CLI runner executing a [`RiverReachAquiferSpec`] JSON file and printing JSON output.
+//! Generic CLI runner for DEM mainstem extraction and coupled 1D-2D river-aquifer runs.
 
-use arus_hydraulics::{RiverReachAquiferSpec, run_river_aquifer_reach};
+use arus_geo::TerrainGrid;
+use arus_hydraulics::{
+    HydraulicGeometryConfig, RiverReachAquiferSpec, extract_mainstem_reach,
+    run_river_aquifer_reach,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args()
-        .nth(1)
-        .ok_or("usage: river_aquifer_1d <spec.json>")?;
-    let raw = std::fs::read_to_string(&path)?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--extract") {
+        let terrain_path = args
+            .get(1)
+            .ok_or("usage: river_aquifer_1d --extract <terrain.json> [config.json]")?;
+        let terrain: TerrainGrid = serde_json::from_str(&std::fs::read_to_string(terrain_path)?)?;
+        let cfg = match args.get(2) {
+            Some(cfg_path) => {
+                serde_json::from_str(&std::fs::read_to_string(cfg_path)?)?
+            }
+            None => HydraulicGeometryConfig::default(),
+        };
+        let extracted = extract_mainstem_reach(&terrain, &cfg)?;
+        println!("{}", serde_json::to_string(&extracted)?);
+        return Ok(());
+    }
+    let path = args
+        .first()
+        .ok_or("usage: river_aquifer_1d <spec.json> | --extract <terrain.json> [config.json]")?;
+    let raw = std::fs::read_to_string(path)?;
     let spec: RiverReachAquiferSpec = serde_json::from_str(&raw)?;
     let report = run_river_aquifer_reach(&spec)?;
     println!("{}", serde_json::to_string_pretty(&report)?);

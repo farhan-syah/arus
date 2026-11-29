@@ -49,6 +49,10 @@ pub struct RiverReachAquiferSpec {
     /// Per-interval lateral surface runoff inflow per reach cell in m³/s (`run_runoff_q_m3_s[step][cell]`).
     pub run_runoff_q_m3_s: Vec<Vec<f64>>,
     pub run_dt_s: f64,
+    /// Optional 2D-cell-to-1D-reach mapping from DEM drainage extraction. When provided,
+    /// hillslope/tributary aquifer exfiltration routes conservatively into its receiving reach cell.
+    #[serde(default)]
+    pub cell_to_reach: Option<Vec<Option<usize>>>,
 }
 
 /// Final hydraulic and groundwater state at one ordered 1D reach cell.
@@ -72,6 +76,7 @@ pub struct RiverReachAquiferReport {
     pub channel_residual_m3: f64,
     pub total_gw_to_river_m3: f64,
     pub total_river_to_gw_m3: f64,
+    pub total_tributary_exfiltration_m3: f64,
     pub final_cells: Vec<ReachCellOutput>,
 }
 
@@ -209,13 +214,29 @@ pub fn run_river_aquifer_reach(spec: &RiverReachAquiferSpec) -> Result<RiverReac
     .map_err(|e| ModelError::Engine(e.to_string()))?;
 
     let zero_surf = vec![0.0; n_2d];
+    let cell_area_m2 = grid.dx_m * grid.dy_m;
     let dt = spec.run_dt_s;
+    let mut total_tributary_exfiltration_m3 = 0.0;
     for step_idx in 0..spec.run_infiltration_m.len() {
         let infil = &spec.run_infiltration_m[step_idx];
         let pet = &spec.run_pet_m[step_idx];
         let runoff_q = &spec.run_runoff_q_m3_s[step_idx];
 
-        coupler.step_aquifer(infil, pet, &zero_surf, dt);
+        let gw_step = coupler.step_aquifer(infil, pet, &zero_surf, dt);
+        let mut trib_exfil_q = vec![0.0; m_1d];
+        if let Some(mapping) = &spec.cell_to_reach {
+            for (j, &exfil_m) in gw_step.exfiltrated_m.iter().enumerate() {
+                if exfil_m > 0.0 {
+                    if let Some(Some(r_idx)) = mapping.get(j) {
+                        if *r_idx < m_1d {
+                            let vol_m3 = exfil_m * cell_area_m2;
+                            total_tributary_exfiltration_m3 += vol_m3;
+                            trib_exfil_q[*r_idx] += vol_m3 / dt;
+                        }
+                    }
+                }
+            }
+        }
 
         let state = reach
             .state()
@@ -232,7 +253,8 @@ pub fn run_river_aquifer_reach(spec: &RiverReachAquiferSpec) -> Result<RiverReac
 
         let mut lateral_inputs = Vec::with_capacity(2 * m_1d);
         for (i, c) in spec.cells.iter().enumerate() {
-            let q_in = runoff_q[i].max(0.0) + transfers[i].groundwater_to_river_m3 / dt;
+            let q_in =
+                runoff_q[i].max(0.0) + trib_exfil_q[i] + transfers[i].groundwater_to_river_m3 / dt;
             let q_out = transfers[i].river_to_groundwater_m3 / dt;
             lateral_inputs.push(ChannelLateralInput::Inflow {
                 boundary_id: format!("in-{}", c.id),
@@ -305,6 +327,7 @@ pub fn run_river_aquifer_reach(spec: &RiverReachAquiferSpec) -> Result<RiverReac
         channel_residual_m3: reach.ledger().residual_m3,
         total_gw_to_river_m3,
         total_river_to_gw_m3,
+        total_tributary_exfiltration_m3,
         final_cells,
     })
 }
@@ -381,6 +404,7 @@ mod tests {
             run_pet_m: vec![vec![0.0002; 4]; 6],
             run_runoff_q_m3_s: vec![vec![2.0; 4]; 6],
             run_dt_s: 3_600.0,
+            cell_to_reach: None,
         };
 
         let report = run_river_aquifer_reach(&spec).expect("coupled reach run succeeds");

@@ -13,6 +13,7 @@ pub mod drainage;
 pub mod frames;
 pub mod pipes;
 pub mod pools;
+pub mod reach_extract;
 pub mod river_reach;
 pub mod runtime;
 pub mod spec;
@@ -49,6 +50,9 @@ pub use pools::{
     CoupledPoolsEngine, CulvertBarrelSpec, LevelPoolSpec, PoolFinalState, PoolKnotSpec,
     PoolStructureRunReport, PoolStructureRunSpec, PoolStructureSpec, PumpKnotSpec,
     StructureLawSpec, StructureTransferSummary,
+};
+pub use reach_extract::{
+    ExtractedMainstem, ExtractedReachCell, HydraulicGeometryConfig, extract_mainstem_reach,
 };
 pub use river_reach::{
     ReachCellOutput, ReachCellSpec, RiverReachAquiferReport, RiverReachAquiferSpec,
