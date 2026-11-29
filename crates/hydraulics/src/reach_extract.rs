@@ -343,10 +343,42 @@ pub fn extract_mainstem_reach(
         }
     }
 
-    // 7. Build ordered 1D ReachCellSpecs with monotone incised beds and hydraulic geometry.
+    // 7. Build ordered 1D ReachCellSpecs with smoothed monotone incised beds and hydraulic geometry.
+    let mut raw_beds: Vec<f64> = Vec::with_capacity(trace.len());
+    let mut bankfull_ds: Vec<f64> = Vec::with_capacity(trace.len());
+    let mut prev_bed_m = f64::INFINITY;
+    for &cell in &trace {
+        let a_km2 = (area_m2[cell] / 1.0e6).max(1.0);
+        let z_fp = raw[cell].unwrap_or(0.0);
+        let bankfull_d = (config.depth_coeff * a_km2.powf(config.depth_exp)).clamp(1.2, 10.0);
+        let raw_bed = z_fp - bankfull_d;
+        let bed_m = if prev_bed_m.is_finite() {
+            raw_bed.min(prev_bed_m - config.min_bed_drop_m)
+        } else {
+            raw_bed
+        };
+        prev_bed_m = bed_m;
+        raw_beds.push(bed_m);
+        bankfull_ds.push(bankfull_d);
+    }
+
+    // Smooth coarse-DEM pixel staircases into a continuous longitudinal river bed profile.
+    if raw_beds.len() >= 3 {
+        for _ in 0..5 {
+            let prev = raw_beds.clone();
+            for i in 1..raw_beds.len() - 1 {
+                raw_beds[i] = 0.25 * prev[i - 1] + 0.5 * prev[i] + 0.25 * prev[i + 1];
+            }
+            for i in 1..raw_beds.len() {
+                if raw_beds[i] > raw_beds[i - 1] - config.min_bed_drop_m {
+                    raw_beds[i] = raw_beds[i - 1] - config.min_bed_drop_m;
+                }
+            }
+        }
+    }
+
     let mut extracted = Vec::with_capacity(trace.len());
     let mut cum_dist_m = 0.0;
-    let mut prev_bed_m = f64::INFINITY;
     for (i, &cell) in trace.iter().enumerate() {
         let r = cell / cols;
         let c = cell % cols;
@@ -384,15 +416,8 @@ pub fn extract_mainstem_reach(
             1.0
         };
         let width_m = (base_w * estuary_factor).max(4.0);
-        let bankfull_d = (config.depth_coeff * a_km2.powf(config.depth_exp)).clamp(1.2, 10.0);
-
-        let raw_bed = z_fp - bankfull_d;
-        let bed_m = if prev_bed_m.is_finite() {
-            raw_bed.min(prev_bed_m - config.min_bed_drop_m)
-        } else {
-            raw_bed
-        };
-        prev_bed_m = bed_m;
+        let bankfull_d = bankfull_ds[i];
+        let bed_m = raw_beds[i];
 
         let cond = config.riverbed_k_m_per_s * length_m * width_m / config.riverbed_thickness_m;
         let init_d = (bankfull_d * config.initial_fill_fraction).clamp(0.25, bankfull_d);
@@ -403,7 +428,7 @@ pub fn extract_mainstem_reach(
                 length_m,
                 width_m,
                 bed_elevation_m: bed_m,
-                maximum_depth_m: (bankfull_d * 2.5).max(8.0),
+                maximum_depth_m: (bankfull_d * 5.0).max(16.0),
                 manning_n: config.manning_n,
                 initial_depth_m: init_d,
                 aquifer_cell: cell,

@@ -246,16 +246,20 @@ pub fn run_river_aquifer_reach(spec: &RiverReachAquiferSpec) -> Result<RiverReac
             .zip(&spec.cells)
             .map(|(st, c)| st.stage_m.unwrap_or(c.bed_elevation_m))
             .collect();
-        let avail_vols: Vec<f64> = state.iter().map(|st| st.volume_m3).collect();
+        // Cap donor volume offered to 1-hour losing-reach seepage so sub-hourly channel
+        // drainage cannot exhaust donor storage while preserving exact coupler mass balance.
+        let avail_vols: Vec<f64> = state.iter().map(|st| 0.20 * st.volume_m3).collect();
         let transfers = coupler
             .exchange_step(&stages, &avail_vols, dt)
             .map_err(|e| ModelError::Engine(e.to_string()))?;
 
         let mut lateral_inputs = Vec::with_capacity(2 * m_1d);
         for (i, c) in spec.cells.iter().enumerate() {
-            let q_in =
+            let q_in_raw =
                 runoff_q[i].max(0.0) + trib_exfil_q[i] + transfers[i].groundwater_to_river_m3 / dt;
-            let q_out = transfers[i].river_to_groundwater_m3 / dt;
+            let q_out_raw = transfers[i].river_to_groundwater_m3 / dt;
+            let q_in = if q_in_raw > 1.0e-6 { q_in_raw } else { 0.0 };
+            let q_out = if q_out_raw > 1.0e-6 { q_out_raw } else { 0.0 };
             lateral_inputs.push(ChannelLateralInput::Inflow {
                 boundary_id: format!("in-{}", c.id),
                 amount: WaterAmount::Rate {
