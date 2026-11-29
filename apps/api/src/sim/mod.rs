@@ -1947,30 +1947,31 @@ where
                     // Scale slope threshold for coarse grids (dx > 500 m) where DEM averaging
                     // flattens steep upland gorges without reducing vertical relief per cell.
                     let dx_slope_scale = (500.0 / dx_m).clamp(0.25, 1.0);
-                    let slope_cutoff = 0.015 * dx_slope_scale;
-                    let slope_span = 0.035 * dx_slope_scale;
-                    // Only steep hillslopes get fast subsurface interflow; flat inland valleys
-                    // and closed depressions keep valley-floor drainage.
+                    let slope_cutoff = 0.030 * dx_slope_scale;
+                    let slope_span = 0.050 * dx_slope_scale;
+                    // Modest steep-mountain subsurface interflow cap (<= 3 mm/hr) so upstream
+                    // catchment runoff actually routes into lowland rivers instead of vanishing.
                     let upland_mm_hr = if !depression_mask[idx] && slope > slope_cutoff {
-                        ((slope - slope_cutoff) / slope_span).clamp(0.0, 1.0) * 18.0
-                            + ((relief_m - 20.0).max(0.0) / 80.0).clamp(0.0, 1.0) * 10.0
+                        ((slope - slope_cutoff) / slope_span).clamp(0.0, 1.0) * 2.0
+                            + ((relief_m - 40.0).max(0.0) / 120.0).clamp(0.0, 1.0) * 1.0
                     } else {
                         0.0
                     };
                     let upland_drain_m_s = (upland_mm_hr / 3_600_000.0) * time_compression;
 
                     // Engineered storm-drain capacity (independent of soil saturation;
-                    // reduced only in closed depressions, active river channels, or coastal tide-lock)
+                    // throttled in active river channels or coastal tide-lock).
+                    let has_sd_grid = req.storm_drain_grid.is_some();
                     let cell_sd = req
                         .storm_drain_grid
                         .as_ref()
                         .and_then(|g| g.get(idx).copied())
                         .unwrap_or(req.storm_drain_score)
                         .clamp(0.0, 1.0);
-                    let mut sd_factor = cell_sd * 0.25;
+                    let mut sd_factor = if has_sd_grid { cell_sd } else { cell_sd * 0.25 };
                     if a >= channel_accum_min {
-                        sd_factor *= 0.15;
-                    } else if depression_mask[idx] {
+                        sd_factor *= 0.10;
+                    } else if !has_sd_grid && depression_mask[idx] {
                         sd_factor *= 0.25;
                     }
                     if z <= 3.5 && tide_lock > 0.0 {
