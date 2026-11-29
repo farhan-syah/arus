@@ -1,0 +1,510 @@
+//! Topological multi-branch 1D river-network + 2D unconfined aquifer simulation driver.
+//!
+//! Runs a basin-wide subsurface spin-up, then advances a shared [`RiverAquiferCoupler`] and all
+//! branches of an [`ExtractedRiverNetwork`] in hourly lockstep (topological upstream-to-downstream
+//! order within each hour), conserving water across every riverbed link and tributary confluence.
+
+use arus_geo::TerrainGrid;
+use arus_model_api::{ModelError, Result};
+use hydr::channel::{
+    ChannelBoundary, ChannelConfig, ChannelForcingInterval, ChannelGeometry, ChannelInitialState,
+    ChannelLateralBinding, ChannelLateralDirection, ChannelLateralInput, ChannelReach,
+    ChannelReachDefinition, RectangularChannelCell,
+};
+use hydr::coupling::{RiverAquiferCoupler, RiverAquiferLink};
+use hydr::forcing::WaterAmount;
+use hydr::solver::{GroundwaterConfig, RootZoneConfig, UnconfinedAquifer};
+use serde::{Deserialize, Serialize};
+
+use crate::reach_extract::ExtractedRiverNetwork;
+use crate::river_reach::ReachCellOutput;
+use crate::runtime::{ReferenceRuntime, reference_cpu_client};
+use crate::spec::GroundwaterSpec;
+use crate::surface::domain_from_terrain;
+
+/// Complete specification for a coupled multi-branch 1D river-network + 2D aquifer run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RiverNetworkSpec {
+    pub terrain: TerrainGrid,
+    pub groundwater: GroundwaterSpec,
+    pub network: ExtractedRiverNetwork,
+    pub downstream_stage_m: f64,
+    pub spin_up_infiltration_m: Vec<Vec<f64>>,
+    pub spin_up_pet_m: Vec<Vec<f64>>,
+    pub spin_up_dt_s: f64,
+    pub run_infiltration_m: Vec<Vec<f64>>,
+    pub run_pet_m: Vec<Vec<f64>>,
+    /// Per-step lateral surface storm runoff per branch cell in m³/s (`[step][branch][cell]`).
+    pub run_runoff_q_m3_s: Vec<Vec<Vec<f64>>>,
+    pub run_dt_s: f64,
+}
+
+/// Hydraulic summary for one branch in a completed multi-branch network run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchOutput {
+    pub id: String,
+    pub strahler_order: u32,
+    pub downstream_branch: Option<usize>,
+    pub channel_steps: usize,
+    pub channel_residual_m3: f64,
+    pub total_outflow_m3: f64,
+    pub final_cells: Vec<ReachCellOutput>,
+}
+
+/// Aggregate report emitted by [`run_river_network`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RiverNetworkReport {
+    pub accepted_time_s: f64,
+    pub branch_count: usize,
+    pub junction_count: usize,
+    pub max_branch_residual_m3: f64,
+    pub total_gw_to_river_m3: f64,
+    pub total_river_to_gw_m3: f64,
+    pub total_tributary_exfiltration_m3: f64,
+    pub total_junction_transfer_m3: f64,
+    pub branches: Vec<BranchOutput>,
+}
+
+/// Runs basin-wide subsurface spin-up followed by conservative hourly-lockstep multi-branch routing.
+pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> {
+    let nb = spec.network.branches.len();
+    if nb == 0 {
+        return Err(ModelError::InvalidInput(
+            "river network must contain at least one branch".to_owned(),
+        ));
+    }
+    let n_steps = spec.run_infiltration_m.len();
+    if n_steps == 0 || spec.run_pet_m.len() != n_steps || spec.run_runoff_q_m3_s.len() != n_steps {
+        return Err(ModelError::InvalidInput(
+            "run forcing arrays must be non-empty and have matching step counts".to_owned(),
+        ));
+    }
+
+    let grid = spec.terrain.grid();
+    let n_2d = spec.terrain.cells().len();
+    let cell_area_m2 = grid.dx_m * grid.dy_m;
+    let domain = domain_from_terrain(&spec.terrain, vec![0.04; n_2d])?;
+
+    let mut gw = spec.groundwater.clone();
+    let build_aq = |g: &GroundwaterSpec| -> Result<UnconfinedAquifer> {
+        let root_zone = g.root_zone.as_ref().map(|rz| RootZoneConfig {
+            root_depth_m: rz.root_depth_m.clone(),
+            porosity: rz.porosity.clone(),
+            field_capacity: rz.field_capacity.clone(),
+            wilting_point: rz.wilting_point.clone(),
+            percolation_k_m_per_s: rz.percolation_k_m_per_s.clone(),
+            percolation_exponent: rz.percolation_exponent,
+            initial_moisture_m: rz.initial_moisture_m.clone(),
+        });
+        UnconfinedAquifer::new(
+            &domain,
+            GroundwaterConfig {
+                aquifer_bottom_m: g.aquifer_bottom_m.clone(),
+                specific_yield: g.specific_yield.clone(),
+                hydraulic_conductivity_m_per_s: g.hydraulic_conductivity_m_per_s.clone(),
+                surface_leakance_per_s: g.surface_leakance_per_s.clone(),
+                recharge_fraction: g.recharge_fraction,
+                initial_head_m: g.initial_head_m.clone(),
+                constant_head_m: g.constant_head_m.clone(),
+                allow_losing_seepage: g.allow_losing_seepage,
+                root_zone,
+                step_interval_s: g.step_interval_s,
+            },
+        )
+        .map_err(|e| ModelError::InvalidInput(e.to_string()))
+    };
+
+    if !spec.spin_up_infiltration_m.is_empty() {
+        let spin_aq = build_aq(&gw)?;
+        let (heads, rz) = spin_aq
+            .spin_up(
+                &spec.spin_up_infiltration_m,
+                &spec.spin_up_pet_m,
+                spec.spin_up_dt_s,
+            )
+            .map_err(|e| ModelError::Engine(e.to_string()))?;
+        gw.initial_head_m = Some(heads);
+        if let (Some(rz_cfg), Some(rz_moist)) = (&mut gw.root_zone, rz) {
+            rz_cfg.initial_moisture_m = Some(rz_moist);
+        }
+    }
+
+    // Build shared conservative RiverAquiferCoupler across all cells of all branches.
+    let aquifer = build_aq(&gw)?;
+    let capacity_m: Vec<f64> = domain
+        .bed()
+        .iter()
+        .zip(&gw.aquifer_bottom_m)
+        .zip(&gw.specific_yield)
+        .map(|((&bed, &zb), &sy)| (sy * (bed - zb)).max(0.0))
+        .collect();
+
+    let mut links = Vec::new();
+    let mut branch_link_offsets = Vec::with_capacity(nb);
+    for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+        branch_link_offsets.push(links.len());
+        for (c_idx, ec) in branch.cells.iter().enumerate() {
+            let c = &ec.spec;
+            links.push(RiverAquiferLink {
+                id: format!("link-{}", c.id),
+                aquifer_cell: c.aquifer_cell,
+                reach_index: b_idx,
+                channel_cell: c_idx,
+                riverbed_elevation_m: c.bed_elevation_m,
+                conductance_m2_per_s: c.conductance_m2_per_s,
+            });
+        }
+    }
+    let total_links = links.len();
+    let mut coupler = RiverAquiferCoupler::new(aquifer, cell_area_m2, capacity_m, links)
+        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+
+    // Construct one 1D ChannelReach per branch.
+    let mut reaches: Vec<ChannelReach<ReferenceRuntime>> = Vec::with_capacity(nb);
+    let mut right_depths: Vec<f64> = Vec::with_capacity(nb);
+    for branch in &spec.network.branches {
+        let m = branch.cells.len();
+        let mut rect_cells = Vec::with_capacity(m);
+        let mut bindings = Vec::with_capacity(2 * m);
+        let mut init_vol = Vec::with_capacity(m);
+        for ec in &branch.cells {
+            let c = &ec.spec;
+            rect_cells.push(RectangularChannelCell {
+                id: c.id.clone(),
+                length_m: c.length_m,
+                width_m: c.width_m,
+                bed_elevation_m: c.bed_elevation_m,
+                maximum_depth_m: c.maximum_depth_m,
+                manning_n: c.manning_n,
+            });
+            bindings.push(ChannelLateralBinding {
+                boundary_id: format!("in-{}", c.id),
+                cell_id: c.id.clone(),
+                direction: ChannelLateralDirection::Inflow,
+                ownership_assertion: "coupled runoff, junction, and aquifer inflow".to_owned(),
+            });
+            bindings.push(ChannelLateralBinding {
+                boundary_id: format!("out-{}", c.id),
+                cell_id: c.id.clone(),
+                direction: ChannelLateralDirection::Withdrawal,
+                ownership_assertion: "coupled losing-reach aquifer seepage".to_owned(),
+            });
+            init_vol.push(c.initial_depth_m.max(0.0) * c.width_m * c.length_m);
+        }
+        let reach_def = ChannelReachDefinition {
+            vertical_datum: spec.terrain.reference().vertical_datum.clone(),
+            provenance: format!("network branch {}", branch.id),
+            geometry: ChannelGeometry::Rectangular { cells: rect_cells },
+            lateral_bindings: bindings,
+            config: ChannelConfig {
+                max_step: 300.0,
+                ..ChannelConfig::default()
+            },
+        };
+        let reach = ChannelReach::<ReferenceRuntime>::new(
+            reference_cpu_client(),
+            reach_def,
+            ChannelInitialState {
+                time_s: 0.0,
+                volume_m3: init_vol,
+                longitudinal_momentum_m4_per_s: vec![0.0; m],
+            },
+        )
+        .map_err(|e| ModelError::Engine(e.to_string()))?;
+        reaches.push(reach);
+
+        let last_cell = &branch.cells[m - 1].spec;
+        let rd = if branch.downstream_branch.is_none() {
+            (spec.downstream_stage_m - last_cell.bed_elevation_m).max(0.1)
+        } else {
+            last_cell.initial_depth_m.max(0.25)
+        };
+        right_depths.push(rd);
+    }
+
+    let zero_surf = vec![0.0; n_2d];
+    let dt = spec.run_dt_s;
+    let mut prev_boundary_out = vec![0.0; nb];
+    let mut total_tributary_exfiltration_m3 = 0.0;
+    let mut total_junction_transfer_m3 = 0.0;
+
+    for step_idx in 0..n_steps {
+        // 1. Advance the shared 2D unconfined aquifer and route hillslope exfiltration.
+        let gw_step = coupler.step_aquifer(
+            &spec.run_infiltration_m[step_idx],
+            &spec.run_pet_m[step_idx],
+            &zero_surf,
+            dt,
+        );
+        let mut trib_exfil_q: Vec<Vec<f64>> = spec
+            .network
+            .branches
+            .iter()
+            .map(|b| vec![0.0; b.cells.len()])
+            .collect();
+        for (j, &exfil_m) in gw_step.exfiltrated_m.iter().enumerate() {
+            if exfil_m > 0.0 {
+                if let Some(Some((b_idx, c_idx))) = spec.network.cell_to_branch.get(j) {
+                    if *b_idx < nb && *c_idx < trib_exfil_q[*b_idx].len() {
+                        let vol_m3 = exfil_m * cell_area_m2;
+                        total_tributary_exfiltration_m3 += vol_m3;
+                        trib_exfil_q[*b_idx][*c_idx] += vol_m3 / dt;
+                    }
+                }
+            }
+        }
+
+        // 2. Execute conservative bidirectional riverbed exchange across all branches simultaneously.
+        let mut all_stages = Vec::with_capacity(total_links);
+        let mut all_avail_vols = Vec::with_capacity(total_links);
+        for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+            let state = reaches[b_idx]
+                .state()
+                .map_err(|e| ModelError::Engine(e.to_string()))?;
+            for (st, ec) in state.iter().zip(&branch.cells) {
+                all_stages.push(st.stage_m.unwrap_or(ec.spec.bed_elevation_m));
+                all_avail_vols.push(0.20 * st.volume_m3);
+            }
+        }
+        let transfers = coupler
+            .exchange_step(&all_stages, &all_avail_vols, dt)
+            .map_err(|e| ModelError::Engine(e.to_string()))?;
+
+        // 3. Advance branches in topological order (upstream -> downstream) for this interval.
+        let mut junction_inflow_q: Vec<Vec<f64>> = spec
+            .network
+            .branches
+            .iter()
+            .map(|b| vec![0.0; b.cells.len()])
+            .collect();
+        let target_s = (step_idx + 1) as f64 * dt;
+
+        for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+            let m = branch.cells.len();
+            let off = branch_link_offsets[b_idx];
+            let mut lateral_inputs = Vec::with_capacity(2 * m);
+            for (i, ec) in branch.cells.iter().enumerate() {
+                let c = &ec.spec;
+                let tr = &transfers[off + i];
+                let q_in_raw = spec.run_runoff_q_m3_s[step_idx][b_idx][i].max(0.0)
+                    + trib_exfil_q[b_idx][i]
+                    + junction_inflow_q[b_idx][i]
+                    + tr.groundwater_to_river_m3 / dt;
+                let q_out_raw = tr.river_to_groundwater_m3 / dt;
+                let q_in = if q_in_raw > 1.0e-6 { q_in_raw } else { 0.0 };
+                let q_out = if q_out_raw > 1.0e-6 { q_out_raw } else { 0.0 };
+                lateral_inputs.push(ChannelLateralInput::Inflow {
+                    boundary_id: format!("in-{}", c.id),
+                    amount: WaterAmount::Rate {
+                        rate_m3_per_s: q_in,
+                    },
+                    longitudinal_velocity_m_per_s: 0.0,
+                });
+                lateral_inputs.push(ChannelLateralInput::Withdrawal {
+                    boundary_id: format!("out-{}", c.id),
+                    amount: WaterAmount::Rate {
+                        rate_m3_per_s: q_out,
+                    },
+                });
+            }
+
+            let rd = right_depths[b_idx];
+            while reaches[b_idx].time() < target_s - 1e-9 {
+                let forcing = ChannelForcingInterval {
+                    start_s: reaches[b_idx].time(),
+                    end_s: target_s,
+                    left: ChannelBoundary::Wall,
+                    right: ChannelBoundary::Exterior {
+                        depth_m: rd,
+                        velocity_m_per_s: 0.0,
+                    },
+                    lateral_inputs: lateral_inputs.clone(),
+                };
+                reaches[b_idx] = reaches[b_idx]
+                    .step(target_s, &forcing)
+                    .map_err(|e| ModelError::Engine(e.to_string()))?
+                    .next;
+            }
+
+            let cur_out = reaches[b_idx].ledger().boundary_out_m3;
+            let dv_out = (cur_out - prev_boundary_out[b_idx]).max(0.0);
+            prev_boundary_out[b_idx] = cur_out;
+            if let (Some(parent_b), Some(conf_c)) =
+                (branch.downstream_branch, branch.confluence_cell)
+            {
+                if parent_b < nb && conf_c < junction_inflow_q[parent_b].len() {
+                    junction_inflow_q[parent_b][conf_c] += dv_out / dt;
+                    total_junction_transfer_m3 += dv_out;
+                }
+            }
+        }
+    }
+
+    let final_heads = coupler.aquifer_head_m();
+    let link_ledgers = coupler.link_ledgers();
+    let mut branch_outputs = Vec::with_capacity(nb);
+    let mut max_branch_residual_m3 = 0.0f64;
+    let mut total_gw_to_river_m3 = 0.0;
+    let mut total_river_to_gw_m3 = 0.0;
+    let mut accepted_time_s = 0.0;
+
+    for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+        let off = branch_link_offsets[b_idx];
+        let final_state = reaches[b_idx]
+            .state()
+            .map_err(|e| ModelError::Engine(e.to_string()))?;
+        let final_cells: Vec<ReachCellOutput> = branch
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(i, ec)| {
+                let c = &ec.spec;
+                let st = &final_state[i];
+                let lg = &link_ledgers[off + i];
+                total_gw_to_river_m3 += lg.groundwater_to_river_m3;
+                total_river_to_gw_m3 += lg.river_to_groundwater_m3;
+                ReachCellOutput {
+                    id: c.id.clone(),
+                    bed_elevation_m: c.bed_elevation_m,
+                    depth_m: st.depth_m,
+                    stage_m: st.stage_m.unwrap_or(c.bed_elevation_m),
+                    discharge_m3_per_s: st.discharge_m3_per_s,
+                    aquifer_head_m: final_heads[c.aquifer_cell],
+                    cumulative_gw_to_river_m3: lg.groundwater_to_river_m3,
+                    cumulative_river_to_gw_m3: lg.river_to_groundwater_m3,
+                }
+            })
+            .collect();
+
+        let res = reaches[b_idx].ledger().residual_m3;
+        if res.abs() > max_branch_residual_m3 {
+            max_branch_residual_m3 = res.abs();
+        }
+        accepted_time_s = reaches[b_idx].time();
+        branch_outputs.push(BranchOutput {
+            id: branch.id.clone(),
+            strahler_order: branch.strahler_order,
+            downstream_branch: branch.downstream_branch,
+            channel_steps: reaches[b_idx].accepted_steps(),
+            channel_residual_m3: res,
+            total_outflow_m3: reaches[b_idx].ledger().boundary_out_m3,
+            final_cells,
+        });
+    }
+
+    Ok(RiverNetworkReport {
+        accepted_time_s,
+        branch_count: branch_outputs.len(),
+        junction_count: spec.network.junctions.len(),
+        max_branch_residual_m3,
+        total_gw_to_river_m3,
+        total_river_to_gw_m3,
+        total_tributary_exfiltration_m3,
+        total_junction_transfer_m3,
+        branches: branch_outputs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use arus_domain::{GridSpec, SpatialReference};
+
+    use super::*;
+    use crate::reach_extract::{HydraulicGeometryConfig, extract_river_network};
+
+    #[test]
+    fn y_junction_network_conserves_mass_across_tributary_confluence() {
+        let cols = 12;
+        let rows = 9;
+        let mut cells = vec![None; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let d = if c < 6 {
+                    ((r as f64 - 2.0).abs()).min((r as f64 - 6.0).abs())
+                } else {
+                    (r as f64 - 4.0).abs()
+                };
+                let z = 40.0 - 2.5 * c as f64 + 3.0 * d;
+                cells[r * cols + c] = Some(z.max(1.0));
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: cols,
+                rows,
+                dx_m: 1_000.0,
+                dy_m: 1_000.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "y-junction-test",
+            cells,
+        )
+        .unwrap();
+
+        let cfg = HydraulicGeometryConfig {
+            min_drainage_area_km2: 10.0,
+            ..HydraulicGeometryConfig::default()
+        };
+        let network = extract_river_network(&terrain, &cfg).expect("network extraction");
+        assert!(network.branches.len() >= 3 && !network.junctions.is_empty());
+
+        let n_2d = cols * rows;
+        let z_vals: Vec<f64> = terrain.cells().iter().map(|z| z.unwrap_or(0.0)).collect();
+        let runoff: Vec<Vec<Vec<f64>>> = (0..4)
+            .map(|_| {
+                network
+                    .branches
+                    .iter()
+                    .map(|b| vec![3.0; b.cells.len()])
+                    .collect()
+            })
+            .collect();
+
+        let spec = RiverNetworkSpec {
+            terrain,
+            groundwater: GroundwaterSpec {
+                aquifer_bottom_m: z_vals.iter().map(|&z| z - 12.0).collect(),
+                specific_yield: vec![0.15; n_2d],
+                hydraulic_conductivity_m_per_s: vec![2e-4; n_2d],
+                surface_leakance_per_s: vec![1e-6; n_2d],
+                recharge_fraction: 1.0,
+                initial_head_m: Some(z_vals.iter().map(|&z| z - 1.5).collect()),
+                constant_head_m: None,
+                allow_losing_seepage: false,
+                step_interval_s: 0.0,
+                root_zone: None,
+            },
+            network,
+            downstream_stage_m: 12.0,
+            spin_up_infiltration_m: vec![vec![0.01; n_2d]; 3],
+            spin_up_pet_m: vec![vec![0.003; n_2d]; 3],
+            spin_up_dt_s: 86_400.0,
+            run_infiltration_m: vec![vec![0.001; n_2d]; 4],
+            run_pet_m: vec![vec![0.0002; n_2d]; 4],
+            run_runoff_q_m3_s: runoff,
+            run_dt_s: 3_600.0,
+        };
+
+        let report = run_river_network(&spec).expect("multi-branch network run succeeds");
+        assert!((report.accepted_time_s - 4.0 * 3_600.0).abs() < 1e-6);
+        assert!(report.max_branch_residual_m3 < 1e-2);
+        assert!(
+            report.total_junction_transfer_m3 > 0.0,
+            "upstream tributaries must transfer water conservatively into the downstream trunk"
+        );
+        let trunk = report
+            .branches
+            .iter()
+            .find(|b| b.downstream_branch.is_none())
+            .expect("outlet trunk branch");
+        let trunk_q = trunk.final_cells.last().unwrap().discharge_m3_per_s;
+        assert!(
+            trunk_q > 5.0,
+            "outlet trunk must carry combined tributary discharge, got {trunk_q}"
+        );
+    }
+}

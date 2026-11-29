@@ -15,6 +15,7 @@ pub mod gauge_match;
 pub mod pipes;
 pub mod pools;
 pub mod reach_extract;
+pub mod river_network;
 pub mod river_reach;
 pub mod runtime;
 pub mod spec;
@@ -60,6 +61,9 @@ pub use reach_extract::{
     ChannelGeometryOverride, ExtractedBranch, ExtractedJunction, ExtractedMainstem,
     ExtractedReachCell, ExtractedRiverNetwork, GeometrySourceTier, HydraulicGeometryConfig,
     extract_mainstem_reach, extract_river_network,
+};
+pub use river_network::{
+    BranchOutput, RiverNetworkReport, RiverNetworkSpec, run_river_network,
 };
 pub use river_reach::{
     ReachCellOutput, ReachCellSpec, RiverReachAquiferReport, RiverReachAquiferSpec,
