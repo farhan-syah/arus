@@ -2204,6 +2204,31 @@ where
         .as_ref()
         .and_then(|sg| sg.channels_wd_m.as_ref())
         .map(|chs| chs.iter().map(|opt| opt.map(|[w, d]| (w, d))).collect());
+    // Align groundwater bottom and initial head with any hydrological DEM conditioning delta
+    // so requested aquifer thickness and depth-to-water-table are preserved below conditioned beds.
+    let aligned_groundwater = req.groundwater.as_ref().map(|gw| {
+        let mut adjusted = gw.clone();
+        if let Some(raw_elevs) = &req.terrain_elevations_m {
+            let cond_cells = spec.terrain.cells();
+            let n = cond_cells.len();
+            if raw_elevs.len() == n && adjusted.aquifer_bottom_m.len() == n {
+                for i in 0..n {
+                    if let (Some(z_cond), Some(z_raw)) = (cond_cells[i], raw_elevs[i]) {
+                        let dz = z_cond - z_raw;
+                        if dz < 0.0 {
+                            adjusted.aquifer_bottom_m[i] += dz;
+                            if let Some(heads) = &mut adjusted.initial_head_m
+                                && heads.len() == n
+                            {
+                                heads[i] += dz;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        adjusted
+    });
     let mut engine = spec
         .build_engine_with_overrides(SurfacePhysicsOverrides {
             manning_n_per_cell: manning_per_cell.as_deref(),
@@ -2226,7 +2251,7 @@ where
                 .map(|sg| (sg.fine_cols, sg.fine_rows, sg.elevations_m.as_slice())),
             subgrid_channels: subgrid_channels_vec.as_deref(),
             baseflow: req.baseflow.as_ref(),
-            groundwater: req.groundwater.as_ref(),
+            groundwater: aligned_groundwater.as_ref(),
         })
         .map_err(|e| (422, e.to_string()))?;
     if warmup_s > 0.0 {
