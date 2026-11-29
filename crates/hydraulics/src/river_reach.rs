@@ -11,9 +11,20 @@ use hydr::channel::{
     ChannelLateralBinding, ChannelLateralDirection, ChannelLateralInput, ChannelReach,
     ChannelReachDefinition, RectangularChannelCell,
 };
-use hydr::coupling::{RiverAquiferCoupler, RiverAquiferLink};
+use hydr::coupling::{
+    RiverAquiferCoupler, RiverAquiferLink, SurfaceChannelBatch, SurfaceChannelConfig,
+    SurfaceChannelForcingInterval, SurfaceChannelInitialState, SurfaceChannelLink,
+    SurfaceChannelReach, SurfaceChannelReachForcing, SurfaceChannelSetup,
+};
 use hydr::forcing::WaterAmount;
-use hydr::solver::{GroundwaterConfig, RootZoneConfig, UnconfinedAquifer};
+use hydr::model::{CellState, FlowState};
+use hydr::soil::{LandModel, SoilState};
+use hydr::solver::{
+    BoundaryConditions, ForcingInterval, ForcingSchedule, GroundwaterConfig, InitialState,
+    RootZoneConfig, SolverConfig, SolverSetup, UnconfinedAquifer,
+};
+use hydr::storage::LevelPoolConfig;
+use hydr::structures::WeirApplicability;
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::{ReferenceRuntime, reference_cpu_client};
@@ -53,6 +64,10 @@ pub struct RiverReachAquiferSpec {
     /// hillslope/tributary aquifer exfiltration routes conservatively into its receiving reach cell.
     #[serde(default)]
     pub cell_to_reach: Option<Vec<Option<usize>>>,
+    /// When `true`, couples the 1D mainstem to the 2D shallow-water floodplain via broad-crested
+    /// bank-overtopping weirs (`SurfaceChannelBatch`) so excess stage spills onto the 2D surface.
+    #[serde(default)]
+    pub enable_floodplain_spill: bool,
 }
 
 /// Final hydraulic and groundwater state at one ordered 1D reach cell.
@@ -77,6 +92,14 @@ pub struct RiverReachAquiferReport {
     pub total_gw_to_river_m3: f64,
     pub total_river_to_gw_m3: f64,
     pub total_tributary_exfiltration_m3: f64,
+    #[serde(default)]
+    pub total_channel_to_floodplain_m3: f64,
+    #[serde(default)]
+    pub total_floodplain_to_channel_m3: f64,
+    #[serde(default)]
+    pub floodplain_wet_cells: usize,
+    #[serde(default)]
+    pub floodplain_max_depth_m: f64,
     pub final_cells: Vec<ReachCellOutput>,
 }
 
@@ -202,103 +225,381 @@ pub fn run_river_aquifer_reach(spec: &RiverReachAquiferSpec) -> Result<RiverReac
             ..ChannelConfig::default()
         },
     };
-    let mut reach = ChannelReach::<ReferenceRuntime>::new(
-        reference_cpu_client(),
-        reach_def,
-        ChannelInitialState {
-            time_s: 0.0,
-            volume_m3: init_vol,
-            longitudinal_momentum_m4_per_s: vec![0.0; m_1d],
-        },
-    )
-    .map_err(|e| ModelError::Engine(e.to_string()))?;
-
     let zero_surf = vec![0.0; n_2d];
     let cell_area_m2 = grid.dx_m * grid.dy_m;
     let dt = spec.run_dt_s;
+    let last_bed = spec.cells[m_1d - 1].bed_elevation_m;
+    let right_depth_m = (spec.downstream_stage_m - last_bed).max(0.05);
     let mut total_tributary_exfiltration_m3 = 0.0;
-    for step_idx in 0..spec.run_infiltration_m.len() {
-        let infil = &spec.run_infiltration_m[step_idx];
-        let pet = &spec.run_pet_m[step_idx];
-        let runoff_q = &spec.run_runoff_q_m3_s[step_idx];
 
-        let gw_step = coupler.step_aquifer(infil, pet, &zero_surf, dt);
-        let mut trib_exfil_q = vec![0.0; m_1d];
-        if let Some(mapping) = &spec.cell_to_reach {
-            for (j, &exfil_m) in gw_step.exfiltrated_m.iter().enumerate() {
-                if exfil_m > 0.0 {
-                    if let Some(Some(r_idx)) = mapping.get(j) {
-                        if *r_idx < m_1d {
-                            let vol_m3 = exfil_m * cell_area_m2;
-                            total_tributary_exfiltration_m3 += vol_m3;
-                            trib_exfil_q[*r_idx] += vol_m3 / dt;
+    let (
+        accepted_time_s,
+        channel_steps,
+        channel_residual_m3,
+        total_channel_to_floodplain_m3,
+        total_floodplain_to_channel_m3,
+        floodplain_wet_cells,
+        floodplain_max_depth_m,
+        final_state,
+    ) = if spec.enable_floodplain_spill {
+        let total_run_s = (spec.run_infiltration_m.len() as f64 * dt).max(dt);
+        let active = domain.active();
+        let land = LandModel::impervious(&domain);
+        let soil =
+            SoilState::initialized(&land).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let flow_cells: Vec<CellState> = active
+            .iter()
+            .map(|_| CellState {
+                h: 0.0,
+                qx: 0.0,
+                qy: 0.0,
+            })
+            .collect();
+        let flow =
+            FlowState::new(&domain, flow_cells).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let boundaries = BoundaryConditions::impermeable_walls();
+        let surf_forcing = ForcingSchedule::new(
+            &domain,
+            &boundaries,
+            vec![ForcingInterval {
+                start: 0.0,
+                end: total_run_s,
+                rain: vec![0.0; n_2d],
+                potential_evaporation: vec![0.0; n_2d],
+                withdrawal: vec![0.0; n_2d],
+                boundaries: Vec::new(),
+            }],
+        )
+        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+
+        let reach_id = "mainstem".to_owned();
+        let surf_beds = domain.bed();
+        let bank_links: Vec<SurfaceChannelLink> = spec
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| active.get(c.aquifer_cell).copied().unwrap_or(false))
+            .map(|(i, c)| {
+                let z_surf = surf_beds[c.aquifer_cell];
+                let crest_m = z_surf.max(c.bed_elevation_m + 0.5);
+                SurfaceChannelLink {
+                    id: format!("bank-{}", c.id),
+                    surface_cell: c.aquifer_cell,
+                    reach_id: reach_id.clone(),
+                    channel_cell: i,
+                    crest_elevation_m: crest_m,
+                    crest_length_m: 2.0 * c.length_m,
+                    weir_coefficient: 1.45,
+                    applicability: WeirApplicability {
+                        coefficient_provenance: "broad-crested alluvial bank overflow".to_owned(),
+                        free_nappe_and_approach_assertion: "overbank floodplain spill".to_owned(),
+                        submergence_correction_assertion: "Villemonte submergence correction"
+                            .to_owned(),
+                        symmetric_reversal: true,
+                    },
+                    reach_tangent: [1.0, 0.0],
+                    mapping_evidence: "DEM-colocated mainstem bank link".to_owned(),
+                }
+            })
+            .collect();
+
+        let setup = SurfaceChannelSetup {
+            surface: SolverSetup {
+                domain: domain.clone(),
+                land,
+                boundaries,
+                forcing: surf_forcing,
+                config: SolverConfig {
+                    max_step: 300.0,
+                    ..SolverConfig::default()
+                },
+            },
+            reaches: vec![SurfaceChannelReach {
+                id: reach_id.clone(),
+                definition: reach_def,
+            }],
+            links: bank_links,
+            ports: Vec::new(),
+            pools: Vec::new(),
+            pool_support: Vec::new(),
+            pool_sources: None,
+            pool_inflows: Vec::new(),
+            storage: LevelPoolConfig::default(),
+            structures: Vec::new(),
+            pool_ends: Vec::new(),
+            operating: None,
+            runoff: None,
+            geometry_schedules: Vec::new(),
+            pool_curve_schedules: Vec::new(),
+            surface_bed_schedules: Vec::new(),
+            channel_section_schedules: Vec::new(),
+            storage_exclusion_evidence: "incised 1D channel below 2D floodplain bed".to_owned(),
+            config: SurfaceChannelConfig {
+                head_absolute_m: 1e-4,
+                head_relative: 1e-4,
+                transfer_absolute_m3: 1e-3,
+                transfer_relative: 1e-4,
+                mass_absolute_m3: 1e-3,
+                mass_relative: 1e-7,
+                minimum_step_s: 1e-4,
+                maximum_step_s: 300.0,
+                iteration_limit: 24,
+                retry_limit: 16,
+                contraction_target: 0.5,
+            },
+        };
+        let initial = SurfaceChannelInitialState {
+            time_s: 0.0,
+            surface: InitialState {
+                time: 0.0,
+                flow,
+                soil,
+            },
+            reaches: vec![(
+                reach_id.clone(),
+                ChannelInitialState {
+                    time_s: 0.0,
+                    volume_m3: init_vol,
+                    longitudinal_momentum_m4_per_s: vec![0.0; m_1d],
+                },
+            )],
+            pools: Vec::new(),
+            runoff: Vec::new(),
+        };
+
+        let mut batch = SurfaceChannelBatch::<ReferenceRuntime>::new(
+            reference_cpu_client(),
+            setup,
+            initial,
+        )
+        .map_err(|e| ModelError::Engine(e.to_string()))?;
+
+        for step_idx in 0..spec.run_infiltration_m.len() {
+            let infil = &spec.run_infiltration_m[step_idx];
+            let pet = &spec.run_pet_m[step_idx];
+            let runoff_q = &spec.run_runoff_q_m3_s[step_idx];
+
+            let gw_step = coupler.step_aquifer(infil, pet, &zero_surf, dt);
+            let mut trib_exfil_q = vec![0.0; m_1d];
+            if let Some(mapping) = &spec.cell_to_reach {
+                for (j, &exfil_m) in gw_step.exfiltrated_m.iter().enumerate() {
+                    if exfil_m > 0.0 {
+                        if let Some(Some(r_idx)) = mapping.get(j) {
+                            if *r_idx < m_1d {
+                                let vol_m3 = exfil_m * cell_area_m2;
+                                total_tributary_exfiltration_m3 += vol_m3;
+                                trib_exfil_q[*r_idx] += vol_m3 / dt;
+                            }
                         }
                     }
                 }
             }
+
+            let state = batch
+                .reach(&reach_id)
+                .ok_or_else(|| ModelError::Engine("missing mainstem reach".to_owned()))?
+                .state()
+                .map_err(|e| ModelError::Engine(e.to_string()))?;
+            let stages: Vec<f64> = state
+                .iter()
+                .zip(&spec.cells)
+                .map(|(st, c)| st.stage_m.unwrap_or(c.bed_elevation_m))
+                .collect();
+            let avail_vols: Vec<f64> = state.iter().map(|st| 0.20 * st.volume_m3).collect();
+            let transfers = coupler
+                .exchange_step(&stages, &avail_vols, dt)
+                .map_err(|e| ModelError::Engine(e.to_string()))?;
+
+            let mut lateral_inputs = Vec::with_capacity(2 * m_1d);
+            for (i, c) in spec.cells.iter().enumerate() {
+                let q_in_raw = runoff_q[i].max(0.0)
+                    + trib_exfil_q[i]
+                    + transfers[i].groundwater_to_river_m3 / dt;
+                let q_out_raw = transfers[i].river_to_groundwater_m3 / dt;
+                let q_in = if q_in_raw > 1.0e-6 { q_in_raw } else { 0.0 };
+                let q_out = if q_out_raw > 1.0e-6 { q_out_raw } else { 0.0 };
+                lateral_inputs.push(ChannelLateralInput::Inflow {
+                    boundary_id: format!("in-{}", c.id),
+                    amount: WaterAmount::Rate {
+                        rate_m3_per_s: q_in,
+                    },
+                    longitudinal_velocity_m_per_s: 0.0,
+                });
+                lateral_inputs.push(ChannelLateralInput::Withdrawal {
+                    boundary_id: format!("out-{}", c.id),
+                    amount: WaterAmount::Rate {
+                        rate_m3_per_s: q_out,
+                    },
+                });
+            }
+
+            let target_s = (step_idx + 1) as f64 * dt;
+            while batch.time() < target_s - 1e-9 {
+                let forcing = SurfaceChannelForcingInterval {
+                    start_s: batch.time(),
+                    end_s: target_s,
+                    reaches: vec![SurfaceChannelReachForcing {
+                        reach_id: reach_id.clone(),
+                        left: Some(ChannelBoundary::Wall),
+                        right: Some(ChannelBoundary::Exterior {
+                            depth_m: right_depth_m,
+                            velocity_m_per_s: 0.0,
+                        }),
+                        lateral_inputs: lateral_inputs.clone(),
+                    }],
+                    pool_sources: None,
+                    pool_inflows: Vec::new(),
+                    runoff: Vec::new(),
+                };
+                batch = batch
+                    .trial_to(target_s, &forcing)
+                    .map_err(|e| ModelError::Engine(e.to_string()))?
+                    .into_next();
+            }
         }
 
-        let state = reach
+        let final_state = batch
+            .reach(&reach_id)
+            .ok_or_else(|| ModelError::Engine("missing mainstem reach".to_owned()))?
             .state()
             .map_err(|e| ModelError::Engine(e.to_string()))?;
-        let stages: Vec<f64> = state
-            .iter()
-            .zip(&spec.cells)
-            .map(|(st, c)| st.stage_m.unwrap_or(c.bed_elevation_m))
-            .collect();
-        // Cap donor volume offered to 1-hour losing-reach seepage so sub-hourly channel
-        // drainage cannot exhaust donor storage while preserving exact coupler mass balance.
-        let avail_vols: Vec<f64> = state.iter().map(|st| 0.20 * st.volume_m3).collect();
-        let transfers = coupler
-            .exchange_step(&stages, &avail_vols, dt)
+        let bank_ledgers = batch
+            .link_ledgers()
             .map_err(|e| ModelError::Engine(e.to_string()))?;
-
-        let mut lateral_inputs = Vec::with_capacity(2 * m_1d);
-        for (i, c) in spec.cells.iter().enumerate() {
-            let q_in_raw =
-                runoff_q[i].max(0.0) + trib_exfil_q[i] + transfers[i].groundwater_to_river_m3 / dt;
-            let q_out_raw = transfers[i].river_to_groundwater_m3 / dt;
-            let q_in = if q_in_raw > 1.0e-6 { q_in_raw } else { 0.0 };
-            let q_out = if q_out_raw > 1.0e-6 { q_out_raw } else { 0.0 };
-            lateral_inputs.push(ChannelLateralInput::Inflow {
-                boundary_id: format!("in-{}", c.id),
-                amount: WaterAmount::Rate {
-                    rate_m3_per_s: q_in,
-                },
-                longitudinal_velocity_m_per_s: 0.0,
-            });
-            lateral_inputs.push(ChannelLateralInput::Withdrawal {
-                boundary_id: format!("out-{}", c.id),
-                amount: WaterAmount::Rate {
-                    rate_m3_per_s: q_out,
-                },
-            });
+        let ch_to_fp: f64 = bank_ledgers.iter().map(|l| l.channel_to_surface_m3).sum();
+        let fp_to_ch: f64 = bank_ledgers.iter().map(|l| l.surface_to_channel_m3).sum();
+        let surf_flow = batch
+            .surface()
+            .state()
+            .map_err(|e| ModelError::Engine(e.to_string()))?;
+        let mut wet_cells = 0usize;
+        let mut max_fp_d = 0.0f64;
+        for cell in surf_flow.cells() {
+            if cell.h >= 0.05 {
+                wet_cells += 1;
+            }
+            if cell.h > max_fp_d {
+                max_fp_d = cell.h;
+            }
         }
-
-        let target_s = (step_idx + 1) as f64 * dt;
-        let last_bed = spec.cells[m_1d - 1].bed_elevation_m;
-        let right_depth_m = (spec.downstream_stage_m - last_bed).max(0.05);
-        while reach.time() < target_s - 1e-9 {
-            let forcing = ChannelForcingInterval {
-                start_s: reach.time(),
-                end_s: target_s,
-                left: ChannelBoundary::Wall,
-                right: ChannelBoundary::Exterior {
-                    depth_m: right_depth_m,
-                    velocity_m_per_s: 0.0,
-                },
-                lateral_inputs: lateral_inputs.clone(),
-            };
-            reach = reach
-                .step(target_s, &forcing)
-                .map_err(|e| ModelError::Engine(e.to_string()))?
-                .next;
-        }
-    }
-
-    let final_state = reach
-        .state()
+        let residual = batch
+            .ledger()
+            .map_err(|e| ModelError::Engine(e.to_string()))?
+            .residual_m3;
+        (
+            batch.time(),
+            batch.accepted_steps(),
+            residual,
+            ch_to_fp,
+            fp_to_ch,
+            wet_cells,
+            max_fp_d,
+            final_state,
+        )
+    } else {
+        let mut reach = ChannelReach::<ReferenceRuntime>::new(
+            reference_cpu_client(),
+            reach_def,
+            ChannelInitialState {
+                time_s: 0.0,
+                volume_m3: init_vol,
+                longitudinal_momentum_m4_per_s: vec![0.0; m_1d],
+            },
+        )
         .map_err(|e| ModelError::Engine(e.to_string()))?;
+
+        for step_idx in 0..spec.run_infiltration_m.len() {
+            let infil = &spec.run_infiltration_m[step_idx];
+            let pet = &spec.run_pet_m[step_idx];
+            let runoff_q = &spec.run_runoff_q_m3_s[step_idx];
+
+            let gw_step = coupler.step_aquifer(infil, pet, &zero_surf, dt);
+            let mut trib_exfil_q = vec![0.0; m_1d];
+            if let Some(mapping) = &spec.cell_to_reach {
+                for (j, &exfil_m) in gw_step.exfiltrated_m.iter().enumerate() {
+                    if exfil_m > 0.0 {
+                        if let Some(Some(r_idx)) = mapping.get(j) {
+                            if *r_idx < m_1d {
+                                let vol_m3 = exfil_m * cell_area_m2;
+                                total_tributary_exfiltration_m3 += vol_m3;
+                                trib_exfil_q[*r_idx] += vol_m3 / dt;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let state = reach
+                .state()
+                .map_err(|e| ModelError::Engine(e.to_string()))?;
+            let stages: Vec<f64> = state
+                .iter()
+                .zip(&spec.cells)
+                .map(|(st, c)| st.stage_m.unwrap_or(c.bed_elevation_m))
+                .collect();
+            // Cap donor volume offered to 1-hour losing-reach seepage so sub-hourly channel
+            // drainage cannot exhaust donor storage while preserving exact coupler mass balance.
+            let avail_vols: Vec<f64> = state.iter().map(|st| 0.20 * st.volume_m3).collect();
+            let transfers = coupler
+                .exchange_step(&stages, &avail_vols, dt)
+                .map_err(|e| ModelError::Engine(e.to_string()))?;
+
+            let mut lateral_inputs = Vec::with_capacity(2 * m_1d);
+            for (i, c) in spec.cells.iter().enumerate() {
+                let q_in_raw = runoff_q[i].max(0.0)
+                    + trib_exfil_q[i]
+                    + transfers[i].groundwater_to_river_m3 / dt;
+                let q_out_raw = transfers[i].river_to_groundwater_m3 / dt;
+                let q_in = if q_in_raw > 1.0e-6 { q_in_raw } else { 0.0 };
+                let q_out = if q_out_raw > 1.0e-6 { q_out_raw } else { 0.0 };
+                lateral_inputs.push(ChannelLateralInput::Inflow {
+                    boundary_id: format!("in-{}", c.id),
+                    amount: WaterAmount::Rate {
+                        rate_m3_per_s: q_in,
+                    },
+                    longitudinal_velocity_m_per_s: 0.0,
+                });
+                lateral_inputs.push(ChannelLateralInput::Withdrawal {
+                    boundary_id: format!("out-{}", c.id),
+                    amount: WaterAmount::Rate {
+                        rate_m3_per_s: q_out,
+                    },
+                });
+            }
+
+            let target_s = (step_idx + 1) as f64 * dt;
+            while reach.time() < target_s - 1e-9 {
+                let forcing = ChannelForcingInterval {
+                    start_s: reach.time(),
+                    end_s: target_s,
+                    left: ChannelBoundary::Wall,
+                    right: ChannelBoundary::Exterior {
+                        depth_m: right_depth_m,
+                        velocity_m_per_s: 0.0,
+                    },
+                    lateral_inputs: lateral_inputs.clone(),
+                };
+                reach = reach
+                    .step(target_s, &forcing)
+                    .map_err(|e| ModelError::Engine(e.to_string()))?
+                    .next;
+            }
+        }
+
+        let final_state = reach
+            .state()
+            .map_err(|e| ModelError::Engine(e.to_string()))?;
+        (
+            reach.time(),
+            reach.accepted_steps(),
+            reach.ledger().residual_m3,
+            0.0,
+            0.0,
+            0,
+            0.0,
+            final_state,
+        )
+    };
     let heads = coupler.aquifer_head_m();
     let ledgers = coupler.link_ledgers();
     let mut total_gw_to_river_m3 = 0.0;
@@ -326,12 +627,16 @@ pub fn run_river_aquifer_reach(spec: &RiverReachAquiferSpec) -> Result<RiverReac
         .collect();
 
     Ok(RiverReachAquiferReport {
-        accepted_time_s: reach.time(),
-        channel_steps: reach.accepted_steps(),
-        channel_residual_m3: reach.ledger().residual_m3,
+        accepted_time_s,
+        channel_steps,
+        channel_residual_m3,
         total_gw_to_river_m3,
         total_river_to_gw_m3,
         total_tributary_exfiltration_m3,
+        total_channel_to_floodplain_m3,
+        total_floodplain_to_channel_m3,
+        floodplain_wet_cells,
+        floodplain_max_depth_m,
         final_cells,
     })
 }
@@ -409,6 +714,7 @@ mod tests {
             run_runoff_q_m3_s: vec![vec![2.0; 4]; 6],
             run_dt_s: 3_600.0,
             cell_to_reach: None,
+            enable_floodplain_spill: false,
         };
 
         let report = run_river_aquifer_reach(&spec).expect("coupled reach run succeeds");
@@ -422,5 +728,84 @@ mod tests {
             assert!(cell.depth_m > 0.0 && cell.depth_m.is_finite());
             assert!(cell.stage_m >= cell.bed_elevation_m);
         }
+    }
+
+    #[test]
+    fn coupled_3way_bank_spill_routes_excess_onto_2d_floodplain_conservatively() {
+        // Low-bank floodplain where elevated storm inflow overtops the 1D channel onto the 2D grid.
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: 4,
+                rows: 3,
+                dx_m: 1_000.0,
+                dy_m: 1_000.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "unit-test-3way",
+            vec![
+                Some(14.0), Some(13.5), Some(13.0), Some(12.5),
+                Some(12.0), Some(11.5), Some(11.0), Some(10.5),
+                Some(14.0), Some(13.5), Some(13.0), Some(12.5),
+            ],
+        )
+        .unwrap();
+
+        let n_2d = 12;
+        let cells: Vec<ReachCellSpec> = (0..4)
+            .map(|i| ReachCellSpec {
+                id: format!("c{i}"),
+                length_m: 1_000.0,
+                width_m: 25.0,
+                bed_elevation_m: 10.0 - 0.5 * i as f64,
+                maximum_depth_m: 12.0,
+                manning_n: 0.04,
+                initial_depth_m: 1.5,
+                aquifer_cell: 4 + i,
+                conductance_m2_per_s: 1.0,
+            })
+            .collect();
+
+        let spec = RiverReachAquiferSpec {
+            terrain,
+            groundwater: GroundwaterSpec {
+                aquifer_bottom_m: vec![0.0; n_2d],
+                specific_yield: vec![0.15; n_2d],
+                hydraulic_conductivity_m_per_s: vec![2e-4; n_2d],
+                surface_leakance_per_s: vec![0.0; n_2d],
+                recharge_fraction: 1.0,
+                initial_head_m: Some(vec![11.0; n_2d]),
+                constant_head_m: None,
+                allow_losing_seepage: false,
+                step_interval_s: 0.0,
+                root_zone: None,
+            },
+            cells,
+            downstream_stage_m: 10.0,
+            spin_up_infiltration_m: Vec::new(),
+            spin_up_pet_m: Vec::new(),
+            spin_up_dt_s: 86_400.0,
+            run_infiltration_m: vec![vec![0.0; n_2d]; 3],
+            run_pet_m: vec![vec![0.0; n_2d]; 3],
+            run_runoff_q_m3_s: vec![vec![120.0; 4]; 3],
+            run_dt_s: 3_600.0,
+            cell_to_reach: None,
+            enable_floodplain_spill: true,
+        };
+
+        let report = run_river_aquifer_reach(&spec).expect("3-way coupled run succeeds");
+        assert!((report.accepted_time_s - 3.0 * 3_600.0).abs() < 1e-6);
+        assert!(report.channel_residual_m3.abs() < 1.0);
+        assert!(
+            report.total_channel_to_floodplain_m3 > 0.0,
+            "overbank stage must spill onto 2D floodplain"
+        );
+        assert!(
+            report.floodplain_max_depth_m > 0.01,
+            "2D floodplain must record spilled water depth"
+        );
     }
 }

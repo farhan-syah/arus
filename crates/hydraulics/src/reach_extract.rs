@@ -362,12 +362,18 @@ pub fn extract_mainstem_reach(
         bankfull_ds.push(bankfull_d);
     }
 
-    // Smooth coarse-DEM pixel staircases into a continuous longitudinal river bed profile.
+    // Smooth coarse-DEM pixel staircases into a continuous incised longitudinal bed profile,
+    // clamping each cell strictly below its valley floor so concave gorges never lift above ground.
     if raw_beds.len() >= 3 {
+        let max_beds: Vec<f64> = trace
+            .iter()
+            .map(|&cell| raw[cell].unwrap_or(0.0) - 0.5)
+            .collect();
         for _ in 0..5 {
             let prev = raw_beds.clone();
             for i in 1..raw_beds.len() - 1 {
-                raw_beds[i] = 0.25 * prev[i - 1] + 0.5 * prev[i] + 0.25 * prev[i + 1];
+                raw_beds[i] =
+                    (0.25 * prev[i - 1] + 0.5 * prev[i] + 0.25 * prev[i + 1]).min(max_beds[i]);
             }
             for i in 1..raw_beds.len() {
                 if raw_beds[i] > raw_beds[i - 1] - config.min_bed_drop_m {
