@@ -8,6 +8,7 @@ pub mod meteo;
 mod models;
 mod parameters;
 mod planning;
+pub mod rain_fusion;
 mod rate;
 mod response;
 mod state;
@@ -23,4 +24,5 @@ pub use models::{
     AccessClass, Catalog, Collection, Collections, ConnectorKind, DataClass, License, Source,
 };
 pub use planning::{CollectionStatus, PlanItem, plan, status};
+pub use rain_fusion::{RainfallFusionConfig, fuse_rainfall_grids, mean_field_bias_factor};
 pub use response::ValidationSummary;

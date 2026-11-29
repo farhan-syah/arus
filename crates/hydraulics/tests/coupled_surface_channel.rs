@@ -227,3 +227,96 @@ fn coupled_bank_weir_transfers_water_conservatively_and_supports_step_budget() -
     }
     Ok(())
 }
+
+#[test]
+fn spin_up_and_river_aquifer_engine_exchange_conservatively() -> Result<(), String> {
+    use arus_domain::{GridSpec, SpatialReference as ArusSpatialRef};
+    use arus_geo::TerrainGrid;
+    use arus_hydraulics::{
+        ExchangeRegime, GroundwaterSpec, RiverAquiferEngine, RiverAquiferLinkSpec, RootZoneSpec,
+        spin_up_groundwater,
+    };
+
+    let grid = GridSpec {
+        columns: 3,
+        rows: 1,
+        dx_m: 100.0,
+        dy_m: 100.0,
+    };
+    let sref = ArusSpatialRef {
+        projected_crs: "EPSG:3857".to_owned(),
+        vertical_datum: "EGM96".to_owned(),
+        origin_m: [0.0, 0.0],
+    };
+    let terrain = TerrainGrid::new(
+        grid,
+        sref,
+        "synthetic-hillslope",
+        vec![Some(6.0), Some(5.5), Some(5.0)],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut gw = GroundwaterSpec {
+        aquifer_bottom_m: vec![-4.0, -4.5, -5.0],
+        specific_yield: vec![0.15; 3],
+        hydraulic_conductivity_m_per_s: vec![5e-4; 3],
+        surface_leakance_per_s: vec![1e-6, 1e-6, 1e-5],
+        recharge_fraction: 1.0,
+        initial_head_m: Some(vec![2.8, 2.4, 2.0]),
+        constant_head_m: None,
+        allow_losing_seepage: false,
+        root_zone: Some(RootZoneSpec {
+            root_depth_m: vec![1.0; 3],
+            porosity: vec![0.45; 3],
+            field_capacity: vec![0.30; 3],
+            wilting_point: vec![0.12; 3],
+            percolation_k_m_per_s: vec![1e-5; 3],
+            percolation_exponent: 2.0,
+            initial_moisture_m: Some(vec![0.25; 3]),
+        }),
+        step_interval_s: 300.0,
+    };
+
+    // 10-day subsurface spin-up raises valley head toward the incised riverbed while leaving bank-storage room.
+    let (heads, rz) = spin_up_groundwater(
+        &terrain,
+        &gw,
+        &vec![vec![0.012; 3]; 10],
+        &vec![vec![0.004; 3]; 10],
+        86_400.0,
+    )
+    .map_err(|e| e.to_string())?;
+    assert!(
+        heads[2] > 2.0 && heads[2] < 4.5,
+        "valley head should rise above 2.0 m and stay below 4.5 m, got {}",
+        heads[2]
+    );
+    gw.initial_head_m = Some(heads);
+    if let (Some(rz_cfg), Some(rz_moist)) = (&mut gw.root_zone, rz) {
+        rz_cfg.initial_moisture_m = Some(rz_moist);
+    }
+
+    let links = vec![RiverAquiferLinkSpec {
+        id: "valley-reach-0".to_owned(),
+        aquifer_cell: 2,
+        reach_index: 0,
+        channel_cell: 0,
+        riverbed_elevation_m: 1.0,
+        conductance_m2_per_s: 0.15,
+    }];
+    let mut engine = RiverAquiferEngine::new(&terrain, &gw, links).map_err(|e| e.to_string())?;
+    // Low river stage (1.5 m < valley head > 2.0 m): gaining baseflow into river.
+    let gaining = engine.exchange_step(&[1.5], &[500.0], 60.0).map_err(|e| e.to_string())?;
+    assert_eq!(gaining[0].regime, ExchangeRegime::Gaining);
+    assert!(gaining[0].groundwater_to_river_m3 > 0.0);
+
+    // High flood stage (4.5 m > valley head): connected losing bank storage.
+    let losing = engine.exchange_step(&[4.5], &[5_000.0], 60.0).map_err(|e| e.to_string())?;
+    assert_eq!(losing[0].regime, ExchangeRegime::ConnectedLosing);
+    assert!(losing[0].river_to_groundwater_m3 > 0.0);
+
+    let ledgers = engine.link_ledgers();
+    assert_eq!(ledgers.len(), 1);
+    assert!(ledgers[0].groundwater_to_river_m3 > 0.0 && ledgers[0].river_to_groundwater_m3 > 0.0);
+    Ok(())
+}

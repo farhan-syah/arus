@@ -285,6 +285,50 @@ pub struct GroundwaterSpec {
     pub step_interval_s: f64,
 }
 
+/// Runs an independent subsurface-only spin-up over a historical infiltration/PET series
+/// and returns `(final_head_m, final_root_zone_m)` ready to seed a coupled simulation.
+pub fn spin_up_groundwater(
+    terrain: &TerrainGrid,
+    spec: &GroundwaterSpec,
+    infiltration_series_m: &[Vec<f64>],
+    pet_series_m: &[Vec<f64>],
+    interval_dt_s: f64,
+) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
+    let n = terrain.cells().len();
+    let domain = domain_from_terrain(terrain, vec![0.04; n])?;
+    let root_zone = spec
+        .root_zone
+        .as_ref()
+        .map(|rz| hydr::solver::RootZoneConfig {
+            root_depth_m: rz.root_depth_m.clone(),
+            porosity: rz.porosity.clone(),
+            field_capacity: rz.field_capacity.clone(),
+            wilting_point: rz.wilting_point.clone(),
+            percolation_k_m_per_s: rz.percolation_k_m_per_s.clone(),
+            percolation_exponent: rz.percolation_exponent,
+            initial_moisture_m: rz.initial_moisture_m.clone(),
+        });
+    let aquifer = hydr::solver::UnconfinedAquifer::new(
+        &domain,
+        hydr::solver::GroundwaterConfig {
+            aquifer_bottom_m: spec.aquifer_bottom_m.clone(),
+            specific_yield: spec.specific_yield.clone(),
+            hydraulic_conductivity_m_per_s: spec.hydraulic_conductivity_m_per_s.clone(),
+            surface_leakance_per_s: spec.surface_leakance_per_s.clone(),
+            recharge_fraction: spec.recharge_fraction,
+            initial_head_m: spec.initial_head_m.clone(),
+            constant_head_m: spec.constant_head_m.clone(),
+            allow_losing_seepage: spec.allow_losing_seepage,
+            root_zone,
+            step_interval_s: spec.step_interval_s,
+        },
+    )
+    .map_err(|error| ModelError::InvalidInput(error.to_string()))?;
+    aquifer
+        .spin_up(infiltration_series_m, pet_series_m, interval_dt_s)
+        .map_err(|error| ModelError::Engine(error.to_string()))
+}
+
 /// Optional per-cell and per-interval physical overrides passed to `SurfaceRunSpec::build_engine_with_overrides`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SurfacePhysicsOverrides<'a> {

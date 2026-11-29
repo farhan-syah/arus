@@ -21,7 +21,10 @@ pub mod surface_f32;
 
 pub use capabilities::{all_component_capabilities, check_surface_admission, surface_capabilities};
 pub use codec::{decode_snapshot, encode_snapshot, package_from_bytes};
-pub use coupled::{BankExchangeSummary, CoupledSurfaceChannelEngine};
+pub use coupled::{
+    BankExchangeSummary, CoupledSurfaceChannelEngine, ExchangeRegime, RiverAquiferEngine,
+    RiverAquiferExchangeSummary, RiverAquiferLinkSpec,
+};
 pub use coupled_spec::{
     BankLinkSpec, ChannelReachSpec, CoupledRunReport, CoupledRunSpec, RectangularChannelCellSpec,
 };
@@ -49,7 +52,7 @@ pub use pools::{
 pub use spec::{
     BaseflowSpec, BoundaryAxisSpec, BoundaryFaceSpec, BoundaryForcingSpec, CoastalForcingSpec,
     GroundwaterSpec, LandSpec, ProbeSpec, RainIntervalSpec, RootZoneSpec, SurfacePhysicsOverrides,
-    SurfaceRunSpec,
+    SurfaceRunSpec, spin_up_groundwater,
 };
 pub use subgrid::{SubgridFieldProjection, SubgridTerrainAdapter};
 pub use surface::{LocationProbe, ProbeSample, SurfaceEngine, domain_from_terrain};
