@@ -13,6 +13,7 @@ pub mod drainage;
 pub mod frames;
 pub mod pipes;
 pub mod pools;
+pub mod river_reach;
 pub mod runtime;
 pub mod spec;
 pub mod subgrid;
@@ -48,6 +49,10 @@ pub use pools::{
     CoupledPoolsEngine, CulvertBarrelSpec, LevelPoolSpec, PoolFinalState, PoolKnotSpec,
     PoolStructureRunReport, PoolStructureRunSpec, PoolStructureSpec, PumpKnotSpec,
     StructureLawSpec, StructureTransferSummary,
+};
+pub use river_reach::{
+    ReachCellOutput, ReachCellSpec, RiverReachAquiferReport, RiverReachAquiferSpec,
+    run_river_aquifer_reach,
 };
 pub use spec::{
     BaseflowSpec, BoundaryAxisSpec, BoundaryFaceSpec, BoundaryForcingSpec, CoastalForcingSpec,
