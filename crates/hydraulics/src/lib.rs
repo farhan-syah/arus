@@ -47,8 +47,9 @@ pub use pools::{
     StructureLawSpec, StructureTransferSummary,
 };
 pub use spec::{
-    BoundaryAxisSpec, BoundaryFaceSpec, BoundaryForcingSpec, CoastalForcingSpec, LandSpec,
-    ProbeSpec, RainIntervalSpec, SurfacePhysicsOverrides, SurfaceRunSpec,
+    BaseflowSpec, BoundaryAxisSpec, BoundaryFaceSpec, BoundaryForcingSpec, CoastalForcingSpec,
+    GroundwaterSpec, LandSpec, ProbeSpec, RainIntervalSpec, RootZoneSpec, SurfacePhysicsOverrides,
+    SurfaceRunSpec,
 };
 pub use subgrid::{SubgridFieldProjection, SubgridTerrainAdapter};
 pub use surface::{LocationProbe, ProbeSample, SurfaceEngine, domain_from_terrain};

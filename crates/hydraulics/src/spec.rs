@@ -231,6 +231,60 @@ pub struct SurfaceRunSpec {
     pub coastal: Option<CoastalForcingSpec>,
 }
 
+/// Opt-in 2D subsurface baseflow routing and valley exfiltration parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BaseflowSpec {
+    /// Fraction of surface infiltration entering the active subsurface store (`[0.0, 1.0]`).
+    pub recharge_fraction: f64,
+    /// Exponential baseflow recession time constant in seconds (`> 0.0`).
+    pub recession_time_s: f64,
+    /// Characteristic downslope lateral seepage celerity in m/s (`>= 0.0`).
+    pub lateral_seepage_m_per_s: f64,
+    /// Per-cell boolean mask (`cols * rows`) marking valley/channel cells that exfiltrate baseflow.
+    pub exfiltration_mask: Vec<bool>,
+    /// Optional initial subsurface storage per cell in metres (`>= 0.0`).
+    #[serde(default)]
+    pub initial_storage_m: Option<Vec<f64>>,
+}
+
+const fn default_percolation_exponent() -> f64 {
+    2.0
+}
+
+/// Unsaturated root-zone water balance parameters coupled to `GroundwaterSpec`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RootZoneSpec {
+    pub root_depth_m: Vec<f64>,
+    pub porosity: Vec<f64>,
+    pub field_capacity: Vec<f64>,
+    pub wilting_point: Vec<f64>,
+    pub percolation_k_m_per_s: Vec<f64>,
+    #[serde(default = "default_percolation_exponent")]
+    pub percolation_exponent: f64,
+    #[serde(default)]
+    pub initial_moisture_m: Option<Vec<f64>>,
+}
+
+/// Conservative 2D unconfined Darcy groundwater aquifer parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroundwaterSpec {
+    pub aquifer_bottom_m: Vec<f64>,
+    pub specific_yield: Vec<f64>,
+    pub hydraulic_conductivity_m_per_s: Vec<f64>,
+    pub surface_leakance_per_s: Vec<f64>,
+    pub recharge_fraction: f64,
+    #[serde(default)]
+    pub initial_head_m: Option<Vec<f64>>,
+    #[serde(default)]
+    pub constant_head_m: Option<Vec<Option<f64>>>,
+    #[serde(default)]
+    pub allow_losing_seepage: bool,
+    #[serde(default)]
+    pub root_zone: Option<RootZoneSpec>,
+    #[serde(default)]
+    pub step_interval_s: f64,
+}
+
 /// Optional per-cell and per-interval physical overrides passed to `SurfaceRunSpec::build_engine_with_overrides`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SurfacePhysicsOverrides<'a> {
@@ -250,6 +304,10 @@ pub struct SurfacePhysicsOverrides<'a> {
     pub subgrid_fine_dem: Option<(usize, usize, &'a [f64])>,
     /// Optional per-coarse-cell sub-pixel river channels `(width_m, depth_m)` incised into `subgrid_fine_dem`.
     pub subgrid_channels: Option<&'a [Option<(f64, f64)>]>,
+    /// Optional 2D subsurface baseflow routing and valley exfiltration config.
+    pub baseflow: Option<&'a BaseflowSpec>,
+    /// Optional 2D unconfined Darcy groundwater aquifer with optional root-zone water balance.
+    pub groundwater: Option<&'a GroundwaterSpec>,
 }
 
 impl SurfaceRunSpec {
@@ -373,18 +431,24 @@ impl SurfaceRunSpec {
         let land = LandModel::new(&domain, land_cells)
             .map_err(|error| ModelError::InvalidInput(error.to_string()))?;
 
-        let (flow, soil) = if let Some(ckpt_bytes) = overrides.initial_checkpoint {
-            let pkg = crate::codec::package_from_bytes(ckpt_bytes.to_vec())?;
-            let data = crate::codec::decode_snapshot(&pkg)?;
-            let (ckpt_nx, ckpt_ny) = data.setup.domain.grid().dimensions();
-            let (dom_nx, dom_ny) = domain.grid().dimensions();
-            if ckpt_nx != dom_nx || ckpt_ny != dom_ny {
-                return Err(ModelError::InvalidInput(format!(
-                    "checkpoint grid {ckpt_nx}x{ckpt_ny} != requested {dom_nx}x{dom_ny}",
-                )));
-            }
-            (data.accepted.flow, data.accepted.soil)
-        } else {
+        let (flow, soil, ckpt_baseflow_storage, ckpt_root_zone_storage) =
+            if let Some(ckpt_bytes) = overrides.initial_checkpoint {
+                let pkg = crate::codec::package_from_bytes(ckpt_bytes.to_vec())?;
+                let data = crate::codec::decode_snapshot(&pkg)?;
+                let (ckpt_nx, ckpt_ny) = data.setup.domain.grid().dimensions();
+                let (dom_nx, dom_ny) = domain.grid().dimensions();
+                if ckpt_nx != dom_nx || ckpt_ny != dom_ny {
+                    return Err(ModelError::InvalidInput(format!(
+                        "checkpoint grid {ckpt_nx}x{ckpt_ny} != requested {dom_nx}x{dom_ny}",
+                    )));
+                }
+                (
+                    data.accepted.flow,
+                    data.accepted.soil,
+                    data.baseflow_storage_m,
+                    data.root_zone_storage_m,
+                )
+            } else {
             let soil = SoilState::initialized(&land)
                 .map_err(|error| ModelError::InvalidInput(error.to_string()))?;
 
@@ -426,7 +490,7 @@ impl SurfaceRunSpec {
             };
             let flow = FlowState::new(&domain, flow_cells)
                 .map_err(|error| ModelError::InvalidInput(error.to_string()))?;
-            (flow, soil)
+            (flow, soil, None, None)
         };
 
         let boundaries = if self.open_faces.is_empty() {
@@ -557,6 +621,50 @@ impl SurfaceRunSpec {
         )?;
         if let Some(sg) = subgrid {
             engine = engine.with_subgrid_terrain(sg)?;
+        }
+        if let Some(gw) = overrides.groundwater {
+            let initial_head_m = match &ckpt_baseflow_storage {
+                Some(storage) if storage.len() == gw.aquifer_bottom_m.len() => Some(
+                    storage
+                        .iter()
+                        .zip(&gw.aquifer_bottom_m)
+                        .zip(&gw.specific_yield)
+                        .map(|((&s, &zb), &sy)| if sy > 0.0 { zb + s / sy } else { zb })
+                        .collect(),
+                ),
+                _ => gw.initial_head_m.clone(),
+            };
+            let root_zone = gw.root_zone.as_ref().map(|rz| hydr::solver::RootZoneConfig {
+                root_depth_m: rz.root_depth_m.clone(),
+                porosity: rz.porosity.clone(),
+                field_capacity: rz.field_capacity.clone(),
+                wilting_point: rz.wilting_point.clone(),
+                percolation_k_m_per_s: rz.percolation_k_m_per_s.clone(),
+                percolation_exponent: rz.percolation_exponent,
+                initial_moisture_m: ckpt_root_zone_storage
+                    .clone()
+                    .or_else(|| rz.initial_moisture_m.clone()),
+            });
+            engine = engine.with_groundwater(hydr::solver::GroundwaterConfig {
+                aquifer_bottom_m: gw.aquifer_bottom_m.clone(),
+                specific_yield: gw.specific_yield.clone(),
+                hydraulic_conductivity_m_per_s: gw.hydraulic_conductivity_m_per_s.clone(),
+                surface_leakance_per_s: gw.surface_leakance_per_s.clone(),
+                recharge_fraction: gw.recharge_fraction,
+                initial_head_m,
+                constant_head_m: gw.constant_head_m.clone(),
+                allow_losing_seepage: gw.allow_losing_seepage,
+                root_zone,
+                step_interval_s: gw.step_interval_s,
+            })?;
+        } else if let Some(bf) = overrides.baseflow {
+            engine = engine.with_baseflow(hydr::solver::BaseflowConfig {
+                recharge_fraction: bf.recharge_fraction,
+                recession_time_s: bf.recession_time_s,
+                lateral_seepage_m_per_s: bf.lateral_seepage_m_per_s,
+                exfiltration_mask: bf.exfiltration_mask.clone(),
+                initial_storage_m: ckpt_baseflow_storage.or_else(|| bf.initial_storage_m.clone()),
+            })?;
         }
         match self.coastal {
             Some(coastal) => engine.with_coastal_forcing(coastal.to_hydr()),

@@ -14,9 +14,9 @@ use arus_domain::{GridSpec, RunClassification, SpatialReference};
 use arus_evaluation::{BudgetAssessment, assess_water_budget};
 use arus_geo::{EarthworkSummary, TerrainEdit, TerrainGrid, parse_esri_ascii_bounded};
 use arus_hydraulics::{
-    BoundaryAxisSpec, BoundaryFaceSpec, BoundaryForcingSpec, CoastalForcingSpec, EnvelopeSummary,
-    FrameCaptureConfig, FrameSeries, GridMetadata, LandSpec, ProbeSpec, RainIntervalSpec,
-    SurfacePhysicsOverrides, SurfaceRunSpec,
+    BaseflowSpec, BoundaryAxisSpec, BoundaryFaceSpec, BoundaryForcingSpec, CoastalForcingSpec,
+    EnvelopeSummary, FrameCaptureConfig, FrameSeries, GridMetadata, GroundwaterSpec, LandSpec,
+    ProbeSpec, RainIntervalSpec, SurfacePhysicsOverrides, SurfaceRunSpec,
 };
 use arus_jobs::{CancellationToken, StepBudget};
 use arus_model_api::WaterBudget;
@@ -607,6 +607,12 @@ pub struct CreateSimulationRequest {
     /// Optional fine-resolution DEM (`fine_cols x fine_rows`) for subgrid 2D hydraulics.
     #[serde(default)]
     pub subgrid_fine_dem: Option<SubgridFineDemSpec>,
+    /// Optional 2D subsurface baseflow routing and valley exfiltration parameters.
+    #[serde(default)]
+    pub baseflow: Option<BaseflowSpec>,
+    /// Optional 2D unconfined Darcy groundwater aquifer with optional root-zone water balance.
+    #[serde(default)]
+    pub groundwater: Option<GroundwaterSpec>,
 }
 
 /// Fine-resolution DEM payload for subgrid storage-elevation and face-conveyance tables.
@@ -2219,6 +2225,8 @@ where
                 .as_ref()
                 .map(|sg| (sg.fine_cols, sg.fine_rows, sg.elevations_m.as_slice())),
             subgrid_channels: subgrid_channels_vec.as_deref(),
+            baseflow: req.baseflow.as_ref(),
+            groundwater: req.groundwater.as_ref(),
         })
         .map_err(|e| (422, e.to_string()))?;
     if warmup_s > 0.0 {

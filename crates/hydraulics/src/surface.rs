@@ -9,8 +9,9 @@ use arus_model_api::{
 use hydr::grid::CartesianGrid;
 use hydr::model::{CellState, Domain, SpatialReference as HydrSpatialReference};
 use hydr::solver::{
-    AdvanceReport, AdvanceStatus, CellResult, CoastalForcing, ForcingSchedule, InitialState,
-    Solver, SolverConfig, SolverSetup, SubgridTerrain, WaterLedger,
+    AdvanceReport, AdvanceStatus, BaseflowConfig, CellResult, CoastalForcing, ForcingSchedule,
+    GroundwaterConfig, InitialState, Solver, SolverConfig, SolverSetup, SubgridTerrain,
+    WaterLedger,
 };
 
 use crate::codec::{decode_snapshot, encode_snapshot};
@@ -87,6 +88,44 @@ impl SurfaceEngine {
             .with_subgrid_terrain(subgrid)
             .map_err(|error| ModelError::InvalidInput(error.to_string()))?;
         Ok(self)
+    }
+
+    /// Attaches opt-in 2D subsurface baseflow routing and valley exfiltration.
+    pub fn with_baseflow(mut self, baseflow: BaseflowConfig) -> Result<Self> {
+        self.solver = self
+            .solver
+            .with_baseflow(baseflow)
+            .map_err(|error| ModelError::InvalidInput(error.to_string()))?;
+        Ok(self)
+    }
+
+    /// Returns accepted per-cell subsurface baseflow storage (`m`) when baseflow is attached.
+    pub fn baseflow_storage(&self) -> Option<&[f64]> {
+        self.solver.baseflow_storage()
+    }
+
+    /// Attaches an opt-in 2D unconfined Darcy groundwater aquifer with optional root-zone water balance.
+    pub fn with_groundwater(mut self, groundwater: GroundwaterConfig) -> Result<Self> {
+        self.solver = self
+            .solver
+            .with_groundwater(groundwater)
+            .map_err(|error| ModelError::InvalidInput(error.to_string()))?;
+        Ok(self)
+    }
+
+    /// Returns accepted per-cell equivalent groundwater storage (`m`), if attached.
+    pub fn groundwater_storage(&self) -> Option<&[f64]> {
+        self.solver.groundwater_storage()
+    }
+
+    /// Computes accepted per-cell groundwater hydraulic head (`m`), if attached.
+    pub fn groundwater_head(&self) -> Option<Vec<f64>> {
+        self.solver.groundwater_head()
+    }
+
+    /// Returns accepted per-cell root-zone moisture storage (`m`), if configured.
+    pub fn root_zone_storage(&self) -> Option<&[f64]> {
+        self.solver.root_zone_storage()
     }
 
     /// Computes per-cell water-surface elevation (`m`) using subgrid stage inversion when attached.
@@ -410,13 +449,14 @@ fn map_water_budget(ledger: &WaterLedger, config: &SolverConfig) -> WaterBudget 
         ledger.water_adjustment.abs(),
         ledger.boundary_in,
         ledger.boundary_out,
+        ledger.baseflow_in_m3,
     ]
     .into_iter()
     .fold(ledger.initial_storage.max(1.0), f64::max);
 
     WaterBudget {
         storage_change_m3: ledger.storage - ledger.initial_storage,
-        inputs_m3: ledger.rain + ledger.boundary_in,
+        inputs_m3: ledger.rain + ledger.boundary_in + ledger.baseflow_in_m3,
         outputs_m3: ledger.boundary_out
             + ledger.withdrawal
             + ledger.infiltration

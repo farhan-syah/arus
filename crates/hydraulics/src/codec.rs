@@ -19,7 +19,7 @@ use hydr::solver::{
 };
 
 const MAGIC: &[u8; 8] = b"ARUSHYDR";
-const CODEC_VERSION: u32 = 1;
+const CODEC_VERSION: u32 = 2;
 
 /// Encodes `data` into an exact binary `CheckpointPackage`.
 pub fn encode_snapshot(data: &SnapshotData) -> Result<CheckpointPackage> {
@@ -38,6 +38,26 @@ pub fn encode_snapshot(data: &SnapshotData) -> Result<CheckpointPackage> {
         Some(step) => {
             writer.u8(1);
             encode_step_diagnostics(&mut writer, step)?;
+        }
+    }
+    match &data.baseflow_storage_m {
+        None => writer.u8(0),
+        Some(storage) => {
+            writer.u8(1);
+            writer.usize(storage.len());
+            for &value in storage {
+                writer.f64(value);
+            }
+        }
+    }
+    match &data.root_zone_storage_m {
+        None => writer.u8(0),
+        Some(storage) => {
+            writer.u8(1);
+            writer.usize(storage.len());
+            for &value in storage {
+                writer.f64(value);
+            }
         }
     }
 
@@ -90,9 +110,9 @@ fn decode_snapshot_bytes(payload: &[u8]) -> Result<SnapshotData> {
         ));
     }
     let version = reader.u32()?;
-    if version != CODEC_VERSION {
+    if version != 1 && version != CODEC_VERSION {
         return Err(ModelError::Checkpoint(format!(
-            "unsupported checkpoint codec version {version}: expected {CODEC_VERSION}"
+            "unsupported checkpoint codec version {version}: expected 1 or {CODEC_VERSION}"
         )));
     }
     let schema = reader.string()?;
@@ -106,16 +126,56 @@ fn decode_snapshot_bytes(payload: &[u8]) -> Result<SnapshotData> {
     let setup = decode_setup(&mut reader)?;
     let forcing_prefix = decode_forcing_prefix(&mut reader)?;
     let accepted = decode_initial_state(&mut reader, &setup.domain, &setup.land)?;
-    let ledger = decode_ledger(&mut reader)?;
+    let ledger = decode_ledger(&mut reader, version)?;
     let accepted_steps = reader.usize()?;
     let last_step = match reader.u8()? {
         0 => None,
-        1 => Some(decode_step_diagnostics(&mut reader)?),
+        1 => Some(decode_step_diagnostics(&mut reader, version)?),
         tag => {
             return Err(ModelError::Checkpoint(format!(
                 "invalid last_step tag {tag}"
             )));
         }
+    };
+    let baseflow_storage_m = if version >= 2 {
+        match reader.u8()? {
+            0 => None,
+            1 => {
+                let len = reader.bounded_count(8)?;
+                let mut storage = Vec::with_capacity(len);
+                for _ in 0..len {
+                    storage.push(reader.f64()?);
+                }
+                Some(storage)
+            }
+            tag => {
+                return Err(ModelError::Checkpoint(format!(
+                    "invalid baseflow storage tag {tag}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    let root_zone_storage_m = if version >= 2 {
+        match reader.u8()? {
+            0 => None,
+            1 => {
+                let len = reader.bounded_count(8)?;
+                let mut storage = Vec::with_capacity(len);
+                for _ in 0..len {
+                    storage.push(reader.f64()?);
+                }
+                Some(storage)
+            }
+            tag => {
+                return Err(ModelError::Checkpoint(format!(
+                    "invalid root zone storage tag {tag}"
+                )));
+            }
+        }
+    } else {
+        None
     };
     reader.finish()?;
 
@@ -128,6 +188,8 @@ fn decode_snapshot_bytes(payload: &[u8]) -> Result<SnapshotData> {
         ledger,
         accepted_steps,
         last_step,
+        baseflow_storage_m,
+        root_zone_storage_m,
     })
 }
 
@@ -514,6 +576,8 @@ fn encode_ledger(w: &mut Writer, ledger: &WaterLedger) {
     w.f64(ledger.boundary_out);
     w.f64(ledger.exchange_in_m3);
     w.f64(ledger.exchange_out_m3);
+    w.f64(ledger.baseflow_in_m3);
+    w.f64(ledger.root_zone_et_m3);
     w.f64(ledger.water_adjustment);
     w.f64(ledger.water_adjustment_abs_bound);
     w.f64(ledger.momentum_removed[0]);
@@ -521,7 +585,7 @@ fn encode_ledger(w: &mut Writer, ledger: &WaterLedger) {
     w.f64(ledger.residual);
 }
 
-fn decode_ledger(r: &mut Reader<'_>) -> Result<WaterLedger> {
+fn decode_ledger(r: &mut Reader<'_>, version: u32) -> Result<WaterLedger> {
     Ok(WaterLedger {
         initial_storage: r.f64()?,
         storage: r.f64()?,
@@ -533,6 +597,8 @@ fn decode_ledger(r: &mut Reader<'_>) -> Result<WaterLedger> {
         boundary_out: r.f64()?,
         exchange_in_m3: r.f64()?,
         exchange_out_m3: r.f64()?,
+        baseflow_in_m3: if version >= 2 { r.f64()? } else { 0.0 },
+        root_zone_et_m3: if version >= 2 { r.f64()? } else { 0.0 },
         water_adjustment: r.f64()?,
         water_adjustment_abs_bound: r.f64()?,
         momentum_removed: [r.f64()?, r.f64()?],
@@ -561,6 +627,8 @@ fn encode_step_diagnostics(w: &mut Writer, step: &StepDiagnostics) -> Result<()>
     w.f64(step.exchange_in_volume);
     w.f64(step.exchange_out_volume);
     w.f64(step.exchange_representation_error);
+    w.f64(step.baseflow_inflow_volume);
+    w.f64(step.root_zone_et_volume);
     w.f64(step.residual);
     w.f64(step.normalized_residual);
     w.f64(step.max_local_residual);
@@ -612,6 +680,7 @@ fn encode_step_diagnostics(w: &mut Writer, step: &StepDiagnostics) -> Result<()>
         w.f64(source.water_adjustment_depth_m);
         w.f64(source.exchange_inflow_depth_m);
         w.f64(source.exchange_withdrawal_depth_m);
+        w.f64(source.baseflow_inflow_depth_m);
         match &source.soil {
             None => w.u8(0),
             Some(soil) => {
@@ -629,7 +698,7 @@ fn encode_step_diagnostics(w: &mut Writer, step: &StepDiagnostics) -> Result<()>
     Ok(())
 }
 
-fn decode_step_diagnostics(r: &mut Reader<'_>) -> Result<StepDiagnostics> {
+fn decode_step_diagnostics(r: &mut Reader<'_>, version: u32) -> Result<StepDiagnostics> {
     let start = r.f64()?;
     let end = r.f64()?;
     let dt = r.f64()?;
@@ -650,6 +719,8 @@ fn decode_step_diagnostics(r: &mut Reader<'_>) -> Result<StepDiagnostics> {
     let exchange_in_volume = r.f64()?;
     let exchange_out_volume = r.f64()?;
     let exchange_representation_error = r.f64()?;
+    let baseflow_inflow_volume = if version >= 2 { r.f64()? } else { 0.0 };
+    let root_zone_et_volume = if version >= 2 { r.f64()? } else { 0.0 };
     let residual = r.f64()?;
     let normalized_residual = r.f64()?;
     let max_local_residual = r.f64()?;
@@ -707,6 +778,7 @@ fn decode_step_diagnostics(r: &mut Reader<'_>) -> Result<StepDiagnostics> {
         let water_adjustment_depth_m = r.f64()?;
         let exchange_inflow_depth_m = r.f64()?;
         let exchange_withdrawal_depth_m = r.f64()?;
+        let baseflow_inflow_depth_m = if version >= 2 { r.f64()? } else { 0.0 };
         let soil = match r.u8()? {
             0 => None,
             1 => Some(SoilSourceReceipt {
@@ -734,6 +806,7 @@ fn decode_step_diagnostics(r: &mut Reader<'_>) -> Result<StepDiagnostics> {
             water_adjustment_depth_m,
             exchange_inflow_depth_m,
             exchange_withdrawal_depth_m,
+            baseflow_inflow_depth_m,
             soil,
         });
     }
@@ -759,6 +832,8 @@ fn decode_step_diagnostics(r: &mut Reader<'_>) -> Result<StepDiagnostics> {
         exchange_in_volume,
         exchange_out_volume,
         exchange_representation_error,
+        baseflow_inflow_volume,
+        root_zone_et_volume,
         residual,
         normalized_residual,
         max_local_residual,
