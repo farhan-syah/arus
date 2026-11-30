@@ -26,7 +26,7 @@ pub enum GeometrySourceTier {
     GlobalFallback,
 }
 
-/// Optional physical geometry and vertical-datum override at a specific 2D DEM cell.
+/// Optional physical geometry and vertical-datum observation at a specific 2D DEM cell.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChannelGeometryOverride {
     pub grid_cell: usize,
@@ -39,6 +39,15 @@ pub struct ChannelGeometryOverride {
     pub bed_elevation_m: Option<f64>,
     #[serde(default)]
     pub manning_n: Option<f64>,
+    /// Data source or survey identifier documenting this physical observation.
+    #[serde(default)]
+    pub source_provenance: Option<String>,
+    /// Vertical datum of `bed_elevation_m` (e.g. `"MSL"`, `"EGM96"`).
+    #[serde(default)]
+    pub vertical_datum: Option<String>,
+    /// Estimated vertical or geometric uncertainty in metres (`>= 0.0`).
+    #[serde(default)]
+    pub uncertainty_m: Option<f64>,
 }
 
 /// Physical parameters for deriving 1D channel geometry from DEM drainage area.
@@ -737,29 +746,52 @@ pub fn extract_river_network(
         }
 
         // Build monotone incised bed profile clamped below valley floor, honoring datum overrides.
-        let mut beds = Vec::with_capacity(trace.len());
+        let mut raw_dem_beds = Vec::with_capacity(trace.len());
         let mut bankfull_ds = Vec::with_capacity(trace.len());
-        let mut prev_bed = f64::INFINITY;
-        for &cell in trace {
+        let mut anchored: Vec<(usize, f64)> = Vec::new();
+        for (i, &cell) in trace.iter().enumerate() {
             let a_km2 = (area_m2[cell] / 1.0e6).max(1.0);
             let z_fp = raw[cell].unwrap_or(0.0);
             let ov = overrides.get(&cell).copied();
             let bankfull_d = ov
                 .and_then(|o| o.bankfull_depth_m)
                 .unwrap_or_else(|| (config.depth_coeff * a_km2.powf(config.depth_exp)).clamp(1.2, 10.0));
-            let raw_bed = ov
-                .and_then(|o| o.bed_elevation_m)
-                .unwrap_or(z_fp - bankfull_d);
-            let bed_m = if prev_bed.is_finite() {
-                raw_bed.min(prev_bed - config.min_bed_drop_m)
-            } else {
-                raw_bed
-            };
-            prev_bed = bed_m;
-            beds.push(bed_m);
+            raw_dem_beds.push(z_fp - bankfull_d);
             bankfull_ds.push(bankfull_d);
+            if let Some(bed_ov) = ov.and_then(|o| o.bed_elevation_m) {
+                anchored.push((i, bed_ov));
+            }
         }
-        if beds.len() >= 3 {
+
+        // Tie branch vertical datum smoothly to surveyed bed overrides when present.
+        let mut beds = raw_dem_beds.clone();
+        if !anchored.is_empty() {
+            let (first_i, first_z) = anchored[0];
+            let first_shift = first_z - raw_dem_beds[first_i];
+            for k in 0..=first_i {
+                beds[k] = raw_dem_beds[k] + first_shift;
+            }
+            for pair in anchored.windows(2) {
+                let (i0, z0) = pair[0];
+                let (i1, z1) = pair[1];
+                let span = (i1 - i0).max(1) as f64;
+                for k in i0..=i1 {
+                    let frac = (k - i0) as f64 / span;
+                    beds[k] = z0 * (1.0 - frac) + z1 * frac;
+                }
+            }
+            let (last_i, last_z) = *anchored.last().unwrap();
+            let last_shift = last_z - raw_dem_beds[last_i];
+            for k in last_i..beds.len() {
+                beds[k] = raw_dem_beds[k] + last_shift;
+            }
+        }
+        for i in 1..beds.len() {
+            if beds[i] > beds[i - 1] - config.min_bed_drop_m {
+                beds[i] = beds[i - 1] - config.min_bed_drop_m;
+            }
+        }
+        if beds.len() >= 3 && anchored.is_empty() {
             let max_beds: Vec<f64> = trace
                 .iter()
                 .map(|&cell| raw[cell].unwrap_or(0.0) - 0.5)
@@ -767,14 +799,8 @@ pub fn extract_river_network(
             for _ in 0..5 {
                 let prev = beds.clone();
                 for i in 1..beds.len() - 1 {
-                    if overrides
-                        .get(&trace[i])
-                        .and_then(|o| o.bed_elevation_m)
-                        .is_none()
-                    {
-                        beds[i] =
-                            (0.25 * prev[i - 1] + 0.5 * prev[i] + 0.25 * prev[i + 1]).min(max_beds[i]);
-                    }
+                    beds[i] =
+                        (0.25 * prev[i - 1] + 0.5 * prev[i] + 0.25 * prev[i + 1]).min(max_beds[i]);
                 }
                 for i in 1..beds.len() {
                     if beds[i] > beds[i - 1] - config.min_bed_drop_m {
@@ -998,6 +1024,9 @@ mod tests {
                     bankfull_depth_m: None,
                     bed_elevation_m: None,
                     manning_n: None,
+                    source_provenance: Some("satellite-width-v1".to_owned()),
+                    vertical_datum: None,
+                    uncertainty_m: Some(5.0),
                 },
                 ChannelGeometryOverride {
                     grid_cell: target_cell,
@@ -1006,6 +1035,9 @@ mod tests {
                     bankfull_depth_m: Some(4.5),
                     bed_elevation_m: None,
                     manning_n: Some(0.028),
+                    source_provenance: Some("bathymetric-survey-2026".to_owned()),
+                    vertical_datum: Some("MSL".to_owned()),
+                    uncertainty_m: Some(0.1),
                 },
             ],
             ..HydraulicGeometryConfig::default()

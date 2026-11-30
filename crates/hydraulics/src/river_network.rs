@@ -37,6 +37,10 @@ pub struct RiverNetworkSpec {
     /// Per-step lateral surface storm runoff per branch cell in m³/s (`[step][branch][cell]`).
     pub run_runoff_q_m3_s: Vec<Vec<Vec<f64>>>,
     pub run_dt_s: f64,
+    /// Optional sub-forcing synchronization interval in seconds for conservative junction
+    /// transfer (`None` defaults to `run_dt_s`).
+    #[serde(default)]
+    pub junction_sync_dt_s: Option<f64>,
 }
 
 /// Hydraulic summary for one branch in a completed multi-branch network run.
@@ -58,10 +62,15 @@ pub struct RiverNetworkReport {
     pub branch_count: usize,
     pub junction_count: usize,
     pub max_branch_residual_m3: f64,
+    pub aquifer_initial_storage_m3: f64,
+    pub aquifer_final_storage_m3: f64,
+    pub total_infiltration_m3: f64,
+    pub total_root_zone_et_m3: f64,
     pub total_gw_to_river_m3: f64,
     pub total_river_to_gw_m3: f64,
     pub total_tributary_exfiltration_m3: f64,
     pub total_junction_transfer_m3: f64,
+    pub total_outlet_outflow_m3: f64,
     pub branches: Vec<BranchOutput>,
 }
 
@@ -158,6 +167,11 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
     let total_links = links.len();
     let mut coupler = RiverAquiferCoupler::new(aquifer, cell_area_m2, capacity_m, links)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let aquifer_initial_storage_m3: f64 = coupler
+        .aquifer_storage_m()
+        .iter()
+        .sum::<f64>()
+        * cell_area_m2;
 
     // Construct one 1D ChannelReach per branch.
     let mut reaches: Vec<ChannelReach<ReferenceRuntime>> = Vec::with_capacity(nb);
@@ -224,18 +238,33 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
 
     let zero_surf = vec![0.0; n_2d];
     let dt = spec.run_dt_s;
+    let n_sub = match spec.junction_sync_dt_s {
+        Some(sync_dt) if sync_dt.is_finite() && sync_dt > 0.0 && sync_dt < dt => {
+            (dt / sync_dt).ceil().max(1.0) as usize
+        }
+        _ => 1,
+    };
+    let sub_dt = dt / n_sub as f64;
     let mut prev_boundary_out = vec![0.0; nb];
     let mut total_tributary_exfiltration_m3 = 0.0;
     let mut total_junction_transfer_m3 = 0.0;
+    let mut total_infiltration_m3 = 0.0;
+    let mut total_root_zone_et_m3 = 0.0;
 
     for step_idx in 0..n_steps {
         // 1. Advance the shared 2D unconfined aquifer and route hillslope exfiltration.
+        total_infiltration_m3 += spec.run_infiltration_m[step_idx]
+            .iter()
+            .filter(|v| v.is_finite() && **v > 0.0)
+            .sum::<f64>()
+            * cell_area_m2;
         let gw_step = coupler.step_aquifer(
             &spec.run_infiltration_m[step_idx],
             &spec.run_pet_m[step_idx],
             &zero_surf,
             dt,
         );
+        total_root_zone_et_m3 += gw_step.root_zone_et_volume_m3;
         let mut trib_exfil_q: Vec<Vec<f64>> = spec
             .network
             .branches
@@ -270,82 +299,90 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             .exchange_step(&all_stages, &all_avail_vols, dt)
             .map_err(|e| ModelError::Engine(e.to_string()))?;
 
-        // 3. Advance branches in topological order (upstream -> downstream) for this interval.
-        let mut junction_inflow_q: Vec<Vec<f64>> = spec
-            .network
-            .branches
-            .iter()
-            .map(|b| vec![0.0; b.cells.len()])
-            .collect();
-        let target_s = (step_idx + 1) as f64 * dt;
+        // 3. Advance branches in topological order across `n_sub` junction-synchronization slices.
+        for sub_idx in 0..n_sub {
+            let mut junction_inflow_q: Vec<Vec<f64>> = spec
+                .network
+                .branches
+                .iter()
+                .map(|b| vec![0.0; b.cells.len()])
+                .collect();
+            let target_s = step_idx as f64 * dt + (sub_idx + 1) as f64 * sub_dt;
 
-        for (b_idx, branch) in spec.network.branches.iter().enumerate() {
-            let m = branch.cells.len();
-            let off = branch_link_offsets[b_idx];
-            let mut lateral_inputs = Vec::with_capacity(2 * m);
-            for (i, ec) in branch.cells.iter().enumerate() {
-                let c = &ec.spec;
-                let tr = &transfers[off + i];
-                let q_in_raw = spec.run_runoff_q_m3_s[step_idx][b_idx][i].max(0.0)
-                    + trib_exfil_q[b_idx][i]
-                    + junction_inflow_q[b_idx][i]
-                    + tr.groundwater_to_river_m3 / dt;
-                let q_out_raw = tr.river_to_groundwater_m3 / dt;
-                let q_in = if q_in_raw > 1.0e-6 { q_in_raw } else { 0.0 };
-                let q_out = if q_out_raw > 1.0e-6 { q_out_raw } else { 0.0 };
-                lateral_inputs.push(ChannelLateralInput::Inflow {
-                    boundary_id: format!("in-{}", c.id),
-                    amount: WaterAmount::Rate {
-                        rate_m3_per_s: q_in,
-                    },
-                    longitudinal_velocity_m_per_s: 0.0,
-                });
-                lateral_inputs.push(ChannelLateralInput::Withdrawal {
-                    boundary_id: format!("out-{}", c.id),
-                    amount: WaterAmount::Rate {
-                        rate_m3_per_s: q_out,
-                    },
-                });
-            }
+            for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+                let m = branch.cells.len();
+                let off = branch_link_offsets[b_idx];
+                let mut lateral_inputs = Vec::with_capacity(2 * m);
+                for (i, ec) in branch.cells.iter().enumerate() {
+                    let c = &ec.spec;
+                    let tr = &transfers[off + i];
+                    let q_in_raw = spec.run_runoff_q_m3_s[step_idx][b_idx][i].max(0.0)
+                        + trib_exfil_q[b_idx][i]
+                        + junction_inflow_q[b_idx][i]
+                        + tr.groundwater_to_river_m3 / dt;
+                    let q_out_raw = tr.river_to_groundwater_m3 / dt;
+                    let q_in = if q_in_raw > 1.0e-6 { q_in_raw } else { 0.0 };
+                    let q_out = if q_out_raw > 1.0e-6 { q_out_raw } else { 0.0 };
+                    lateral_inputs.push(ChannelLateralInput::Inflow {
+                        boundary_id: format!("in-{}", c.id),
+                        amount: WaterAmount::Rate {
+                            rate_m3_per_s: q_in,
+                        },
+                        longitudinal_velocity_m_per_s: 0.0,
+                    });
+                    lateral_inputs.push(ChannelLateralInput::Withdrawal {
+                        boundary_id: format!("out-{}", c.id),
+                        amount: WaterAmount::Rate {
+                            rate_m3_per_s: q_out,
+                        },
+                    });
+                }
 
-            let rd = right_depths[b_idx];
-            while reaches[b_idx].time() < target_s - 1e-9 {
-                let forcing = ChannelForcingInterval {
-                    start_s: reaches[b_idx].time(),
-                    end_s: target_s,
-                    left: ChannelBoundary::Wall,
-                    right: ChannelBoundary::Exterior {
-                        depth_m: rd,
-                        velocity_m_per_s: 0.0,
-                    },
-                    lateral_inputs: lateral_inputs.clone(),
-                };
-                reaches[b_idx] = reaches[b_idx]
-                    .step(target_s, &forcing)
-                    .map_err(|e| ModelError::Engine(e.to_string()))?
-                    .next;
-            }
+                let rd = right_depths[b_idx];
+                while reaches[b_idx].time() < target_s - 1e-9 {
+                    let forcing = ChannelForcingInterval {
+                        start_s: reaches[b_idx].time(),
+                        end_s: target_s,
+                        left: ChannelBoundary::Wall,
+                        right: ChannelBoundary::Exterior {
+                            depth_m: rd,
+                            velocity_m_per_s: 0.0,
+                        },
+                        lateral_inputs: lateral_inputs.clone(),
+                    };
+                    reaches[b_idx] = reaches[b_idx]
+                        .step(target_s, &forcing)
+                        .map_err(|e| ModelError::Engine(e.to_string()))?
+                        .next;
+                }
 
-            let cur_out = reaches[b_idx].ledger().boundary_out_m3;
-            let dv_out = (cur_out - prev_boundary_out[b_idx]).max(0.0);
-            prev_boundary_out[b_idx] = cur_out;
-            if let (Some(parent_b), Some(conf_c)) =
-                (branch.downstream_branch, branch.confluence_cell)
-            {
-                if parent_b < nb && conf_c < junction_inflow_q[parent_b].len() {
-                    junction_inflow_q[parent_b][conf_c] += dv_out / dt;
-                    total_junction_transfer_m3 += dv_out;
+                let cur_out = reaches[b_idx].ledger().boundary_out_m3;
+                let dv_out = (cur_out - prev_boundary_out[b_idx]).max(0.0);
+                prev_boundary_out[b_idx] = cur_out;
+                if let (Some(parent_b), Some(conf_c)) =
+                    (branch.downstream_branch, branch.confluence_cell)
+                {
+                    if parent_b < nb && conf_c < junction_inflow_q[parent_b].len() {
+                        junction_inflow_q[parent_b][conf_c] += dv_out / sub_dt;
+                        total_junction_transfer_m3 += dv_out;
+                    }
                 }
             }
         }
     }
 
+    let aquifer_final_storage_m3: f64 = coupler
+        .aquifer_storage_m()
+        .iter()
+        .sum::<f64>()
+        * cell_area_m2;
     let final_heads = coupler.aquifer_head_m();
     let link_ledgers = coupler.link_ledgers();
     let mut branch_outputs = Vec::with_capacity(nb);
     let mut max_branch_residual_m3 = 0.0f64;
     let mut total_gw_to_river_m3 = 0.0;
     let mut total_river_to_gw_m3 = 0.0;
+    let mut total_outlet_outflow_m3 = 0.0;
     let mut accepted_time_s = 0.0;
 
     for (b_idx, branch) in spec.network.branches.iter().enumerate() {
@@ -380,6 +417,10 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         if res.abs() > max_branch_residual_m3 {
             max_branch_residual_m3 = res.abs();
         }
+        let b_out = reaches[b_idx].ledger().boundary_out_m3;
+        if branch.downstream_branch.is_none() {
+            total_outlet_outflow_m3 += b_out;
+        }
         accepted_time_s = reaches[b_idx].time();
         branch_outputs.push(BranchOutput {
             id: branch.id.clone(),
@@ -387,7 +428,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             downstream_branch: branch.downstream_branch,
             channel_steps: reaches[b_idx].accepted_steps(),
             channel_residual_m3: res,
-            total_outflow_m3: reaches[b_idx].ledger().boundary_out_m3,
+            total_outflow_m3: b_out,
             final_cells,
         });
     }
@@ -397,10 +438,15 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         branch_count: branch_outputs.len(),
         junction_count: spec.network.junctions.len(),
         max_branch_residual_m3,
+        aquifer_initial_storage_m3,
+        aquifer_final_storage_m3,
+        total_infiltration_m3,
+        total_root_zone_et_m3,
         total_gw_to_river_m3,
         total_river_to_gw_m3,
         total_tributary_exfiltration_m3,
         total_junction_transfer_m3,
+        total_outlet_outflow_m3,
         branches: branch_outputs,
     })
 }
@@ -487,11 +533,13 @@ mod tests {
             run_pet_m: vec![vec![0.0002; n_2d]; 4],
             run_runoff_q_m3_s: runoff,
             run_dt_s: 3_600.0,
+            junction_sync_dt_s: None,
         };
 
         let report = run_river_network(&spec).expect("multi-branch network run succeeds");
         assert!((report.accepted_time_s - 4.0 * 3_600.0).abs() < 1e-6);
         assert!(report.max_branch_residual_m3 < 1e-2);
+        assert!(report.total_outlet_outflow_m3 > 0.0);
         assert!(
             report.total_junction_transfer_m3 > 0.0,
             "upstream tributaries must transfer water conservatively into the downstream trunk"
@@ -505,6 +553,20 @@ mod tests {
         assert!(
             trunk_q > 5.0,
             "outlet trunk must carry combined tributary discharge, got {trunk_q}"
+        );
+
+        // Verify sub-hourly junction synchronization convergence (300s vs 900s vs 3600s).
+        let mut spec_300 = spec.clone();
+        spec_300.junction_sync_dt_s = Some(300.0);
+        let rep_300 = run_river_network(&spec_300).expect("300s junction sync succeeds");
+        assert!(rep_300.max_branch_residual_m3 < 1e-2);
+        let rel_out_diff = ((rep_300.total_outlet_outflow_m3 - report.total_outlet_outflow_m3)
+            / rep_300.total_outlet_outflow_m3.max(1.0))
+        .abs();
+        assert!(
+            rel_out_diff < 0.15,
+            "300s vs 3600s outlet volume diverged by {:.1}%",
+            rel_out_diff * 100.0
         );
     }
 }

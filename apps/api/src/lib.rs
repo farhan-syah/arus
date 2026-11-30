@@ -10,6 +10,11 @@ use std::sync::Arc;
 
 use arus_api_types::{API_SCHEMA_VERSION, ApiLocationOutlook, ApiSourceSummary};
 use arus_assets::Archive;
+use arus_geo::TerrainGrid;
+use arus_hydraulics::{
+    ExtractedRiverNetwork, HydraulicGeometryConfig, RiverNetworkReport, RiverNetworkSpec,
+    extract_river_network, run_river_network,
+};
 use arus_ingest::{AccessClass, Catalog, DataClass};
 use arus_storage::{PublishedPointer, RunIndex, RunRecord, RunStore};
 use arus_web::{
@@ -151,6 +156,14 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/v1/simulations", post(post_simulation))
         .route("/api/v1/compare", post(post_compare))
+        .route(
+            "/api/v1/river-network/extract",
+            post(post_extract_river_network).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/river-network/run",
+            post(post_run_river_network).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route(
             "/api/v1/jobs",
             get(list_jobs)
@@ -509,6 +522,90 @@ async fn post_compare(
         max_worsening_m,
         delta_max_depth_m,
     }))
+}
+
+/// Request payload for `POST /api/v1/river-network/extract`.
+#[derive(Debug, Deserialize)]
+pub struct ExtractRiverNetworkRequest {
+    pub terrain: TerrainGrid,
+    #[serde(default)]
+    pub config: Option<HydraulicGeometryConfig>,
+}
+
+fn check_simulation_access(
+    state: &ApiState,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    if state.config.features.allow_simulation {
+        return Ok(());
+    }
+    let internal_ok = std::env::var("ARUS_INTERNAL_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .is_some_and(|expected| {
+            headers
+                .get("x-arus-internal-token")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|got| got == expected)
+        });
+    if internal_ok {
+        Ok(())
+    } else {
+        Err(forbidden(
+            "Interactive simulation is disabled on this server",
+        ))
+    }
+}
+
+async fn post_extract_river_network(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<ExtractRiverNetworkRequest>,
+) -> Result<Json<ExtractedRiverNetwork>, (StatusCode, Json<ErrorResponse>)> {
+    check_simulation_access(&state, &headers)?;
+    let cell_count = request.terrain.cells().len();
+    if cell_count > crate::sim::MAX_JOB_CELLS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!(
+                    "terrain cell count {cell_count} exceeds limit {}",
+                    crate::sim::MAX_JOB_CELLS
+                ),
+            }),
+        ));
+    }
+    let cfg = request.config.unwrap_or_default();
+    let extracted = tokio::task::spawn_blocking(move || extract_river_network(&request.terrain, &cfg))
+        .await
+        .map_err(|e| internal_error(format!("river-network extract join error: {e}")))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e.to_string() })))?;
+    Ok(Json(extracted))
+}
+
+async fn post_run_river_network(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Json(spec): Json<RiverNetworkSpec>,
+) -> Result<Json<RiverNetworkReport>, (StatusCode, Json<ErrorResponse>)> {
+    check_simulation_access(&state, &headers)?;
+    let cell_count = spec.terrain.cells().len();
+    if cell_count > crate::sim::MAX_INTERACTIVE_CELLS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!(
+                    "terrain cell count {cell_count} exceeds interactive limit {}",
+                    crate::sim::MAX_INTERACTIVE_CELLS
+                ),
+            }),
+        ));
+    }
+    let report = tokio::task::spawn_blocking(move || run_river_network(&spec))
+        .await
+        .map_err(|e| internal_error(format!("river-network run join error: {e}")))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e.to_string() })))?;
+    Ok(Json(report))
 }
 
 async fn get_run_grid(
