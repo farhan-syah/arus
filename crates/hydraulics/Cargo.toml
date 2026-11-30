@@ -26,11 +26,11 @@ arus-model-api.workspace = true
 hydr.workspace = true
 numr.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 arus-evaluation.workspace = true
 arus-forecasting.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

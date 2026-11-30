@@ -1040,11 +1040,12 @@ async fn get_boundaries(State(state): State<ApiState>) -> Response {
 
 async fn list_live_basins(State(state): State<ApiState>) -> Response {
     let Some(dir) = state.context_dir.clone() else {
-        return Json(serde_json::json!({ "basins": [] })).into_response();
+        return Json(serde_json::json!({ "basins": [], "meta": [] })).into_response();
     };
     let live_dir = dir.join("live");
-    let basins = tokio::task::spawn_blocking(move || {
+    let (basins, meta) = tokio::task::spawn_blocking(move || {
         let mut out = Vec::new();
+        let mut meta_out = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&live_dir) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str()
@@ -1052,12 +1053,39 @@ async fn list_live_basins(State(state): State<ApiState>) -> Response {
                     && entry.path().join("grid.json").is_file()
                     && entry.path().join("frames.bin").is_file()
                 {
+                    let mut bounds: Option<[f64; 4]> = None;
+                    if let Ok(raw) = std::fs::read_to_string(entry.path().join("grid.json"))
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                        && let Some(arr) = val
+                            .get("metadata")
+                            .and_then(|m| m.get("wgs84_bounds"))
+                            .and_then(|b| b.as_array())
+                        && arr.len() == 4
+                    {
+                        if let (Some(w), Some(s), Some(e), Some(n)) = (
+                            arr[0].as_f64(),
+                            arr[1].as_f64(),
+                            arr[2].as_f64(),
+                            arr[3].as_f64(),
+                        ) {
+                            bounds = Some([w, s, e, n]);
+                        }
+                    }
                     out.push(name.to_owned());
+                    meta_out.push(serde_json::json!({
+                        "id": name,
+                        "wgs84_bounds": bounds,
+                    }));
                 }
             }
         }
         out.sort();
-        out
+        meta_out.sort_by(|a, b| {
+            a.get("id")
+                .and_then(|v| v.as_str())
+                .cmp(&b.get("id").and_then(|v| v.as_str()))
+        });
+        (out, meta_out)
     })
     .await
     .unwrap_or_default();
@@ -1066,7 +1094,7 @@ async fn list_live_basins(State(state): State<ApiState>) -> Response {
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "public, max-age=120")
         .body(Body::from(
-            serde_json::json!({ "basins": basins }).to_string(),
+            serde_json::json!({ "basins": basins, "meta": meta }).to_string(),
         ))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

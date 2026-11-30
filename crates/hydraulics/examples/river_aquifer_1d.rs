@@ -2,12 +2,44 @@
 
 use arus_geo::TerrainGrid;
 use arus_hydraulics::{
-    HydraulicGeometryConfig, RiverNetworkSpec, RiverReachAquiferSpec, extract_mainstem_reach,
-    extract_river_network, run_river_aquifer_reach, run_river_network,
+    BatchNetworkJob, HydraulicGeometryConfig, RiverNetworkSpec, RiverReachAquiferSpec,
+    compute_hand_grid, extract_mainstem_reach, extract_river_network, run_network_batch_parallel,
+    run_river_aquifer_reach, run_river_network,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--run-batch") {
+        let manifest_path = args
+            .get(1)
+            .ok_or("usage: river_aquifer_1d --run-batch <jobs.json> [max_workers]")?;
+        let max_workers = args
+            .get(2)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            });
+        let jobs: Vec<BatchNetworkJob> =
+            serde_json::from_str(&std::fs::read_to_string(manifest_path)?)?;
+        let results = run_network_batch_parallel(&jobs, max_workers);
+        println!("{}", serde_json::to_string(&results)?);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--compute-hand") {
+        let terrain_path = args
+            .get(1)
+            .ok_or("usage: river_aquifer_1d --compute-hand <terrain.json> <streams.json>")?;
+        let streams_path = args
+            .get(2)
+            .ok_or("usage: river_aquifer_1d --compute-hand <terrain.json> <streams.json>")?;
+        let terrain: TerrainGrid = serde_json::from_str(&std::fs::read_to_string(terrain_path)?)?;
+        let streams: Vec<usize> = serde_json::from_str(&std::fs::read_to_string(streams_path)?)?;
+        let hand = compute_hand_grid(&terrain, &streams)?;
+        println!("{}", serde_json::to_string(&hand)?);
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("--run-network") {
         let spec_path = args
             .get(1)

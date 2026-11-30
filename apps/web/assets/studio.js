@@ -2657,44 +2657,100 @@ function applyLoadedSimulation(grid, frames, runId, engineLabel, framesBuf = nul
   setLayer(state.layer);
 }
 
+const liveBasinLoading = new Set();
+
+async function fetchOnePrecomputedLiveBasin(id) {
+  if (!id || state.liveOverlays.has(id) || liveBasinLoading.has(id)) return false;
+  liveBasinLoading.add(id);
+  try {
+    const [gResp, bResp, cResp] = await Promise.all([
+      fetch(apiUrl(`api/v1/live/${encodeURIComponent(id)}/grid`)),
+      fetch(apiUrl(`api/v1/live/${encodeURIComponent(id)}/frames.bin`)),
+      fetch(apiUrl(`api/v1/context?basin=${encodeURIComponent(id)}`)).catch(() => null),
+    ]);
+    if (!gResp.ok || !bResp.ok) return false;
+    const grid = await gResp.json();
+    const frames = decodeFramesBin(await bResp.arrayBuffer());
+    let rainGrid = null;
+    if (cResp && cResp.ok) {
+      try {
+        const cJson = await cResp.json();
+        rainGrid = cJson?.context?.spatial_rain_grid || null;
+        const ap = cJson?.context?.alert_places;
+        if (ap && typeof ap === 'object') {
+          for (const [k, v] of Object.entries(ap)) {
+            if (typeof v === 'string' && v) state.serverAlertPlaces.set(k, v);
+          }
+        }
+      } catch (_) {}
+    }
+    if (frames.length) {
+      state.liveOverlays.set(id, { grid, frames, rainGrid, lastKey: '' });
+      return true;
+    }
+  } catch (_) {
+  } finally {
+    liveBasinLoading.delete(id);
+  }
+  return false;
+}
+
+async function loadVisibleLiveBasins() {
+  const meta = Array.isArray(state.liveBasinMeta) ? state.liveBasinMeta : [];
+  if (!meta.length || !map) return;
+  const vb = map.getBounds();
+  const w = vb.getWest(), e = vb.getEast(), s = vb.getSouth(), n = vb.getNorth();
+  const visible = [];
+  for (const item of meta) {
+    if (!item || !item.id || state.liveOverlays.has(item.id) || liveBasinLoading.has(item.id)) continue;
+    const b = item.wgs84_bounds;
+    if (!Array.isArray(b) || b.length !== 4 || !(b[2] < w || b[0] > e || b[3] < s || b[1] > n)) {
+      visible.push(item.id);
+    }
+  }
+  if (!visible.length) return;
+  const batchSize = 6;
+  let loadedAny = false;
+  for (let i = 0; i < visible.length; i += batchSize) {
+    const chunk = visible.slice(i, i + batchSize);
+    const res = await Promise.all(chunk.map(fetchOnePrecomputedLiveBasin));
+    if (res.some(Boolean)) loadedAny = true;
+  }
+  if (loadedAny) {
+    renderSecondaryLiveOverlays(true);
+    refreshAlertsAndBeacons();
+    updateLiveMetrics();
+  }
+}
+
 async function loadAllPrecomputedLiveBasins(primaryBasinId) {
   try {
     const resp = await fetch(apiUrl('api/v1/live/basins'));
     if (!resp.ok) return;
     const data = await resp.json();
     const basins = Array.isArray(data?.basins) ? data.basins : [];
-    const others = basins.filter((id) => id && id !== primaryBasinId && !state.liveOverlays.has(id));
-    await Promise.all(others.map(async (id) => {
-      try {
-        const [gResp, bResp, cResp] = await Promise.all([
-          fetch(apiUrl(`api/v1/live/${encodeURIComponent(id)}/grid`)),
-          fetch(apiUrl(`api/v1/live/${encodeURIComponent(id)}/frames.bin`)),
-          fetch(apiUrl(`api/v1/context?basin=${encodeURIComponent(id)}`)).catch(() => null),
-        ]);
-        if (!gResp.ok || !bResp.ok) return;
-        const grid = await gResp.json();
-        const frames = decodeFramesBin(await bResp.arrayBuffer());
-        let rainGrid = null;
-        if (cResp && cResp.ok) {
-          try {
-            const cJson = await cResp.json();
-            rainGrid = cJson?.context?.spatial_rain_grid || null;
-            const ap = cJson?.context?.alert_places;
-            if (ap && typeof ap === 'object') {
-              for (const [k, v] of Object.entries(ap)) {
-                if (typeof v === 'string' && v) state.serverAlertPlaces.set(k, v);
-              }
-            }
-          } catch (_) {}
-        }
-        if (frames.length) {
-          state.liveOverlays.set(id, { grid, frames, rainGrid, lastKey: '' });
-        }
-      } catch (_) {}
-    }));
-    renderSecondaryLiveOverlays(true);
-    refreshAlertsAndBeacons();
-    updateLiveMetrics();
+    const meta = Array.isArray(data?.meta) && data.meta.length
+      ? data.meta
+      : basins.map((id) => ({ id, wgs84_bounds: null }));
+    state.liveBasinMeta = meta;
+    if (map && !state._liveMoveHooked) {
+      state._liveMoveHooked = true;
+      map.on('moveend', () => {
+        if (state.profile === 'public') loadVisibleLiveBasins();
+      });
+    }
+    // Load viewport-intersecting catchments first (throttled to 6 concurrent fetches).
+    await loadVisibleLiveBasins();
+    // For compact catalogs (<= 24), also warm remaining off-screen catchments in batches of 6.
+    if (basins.length <= 24) {
+      const rest = basins.filter((id) => id && id !== primaryBasinId && !state.liveOverlays.has(id));
+      for (let i = 0; i < rest.length; i += 6) {
+        await Promise.all(rest.slice(i, i + 6).map(fetchOnePrecomputedLiveBasin));
+      }
+      renderSecondaryLiveOverlays(true);
+      refreshAlertsAndBeacons();
+      updateLiveMetrics();
+    }
     if (typeof renderWeatherOverlay === 'function') renderWeatherOverlay();
   } catch (_) {}
 }

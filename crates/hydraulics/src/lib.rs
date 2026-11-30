@@ -23,6 +23,7 @@ pub mod spec;
 pub mod subgrid;
 pub mod surface;
 pub mod surface_f32;
+pub mod watershed_catalog;
 
 pub use capabilities::{all_component_capabilities, check_surface_admission, surface_capabilities};
 pub use codec::{decode_snapshot, encode_snapshot, package_from_bytes};
@@ -83,3 +84,7 @@ pub use spec::{
 pub use subgrid::{SubgridFieldProjection, SubgridTerrainAdapter};
 pub use surface::{LocationProbe, ProbeSample, SurfaceEngine, domain_from_terrain};
 pub use surface_f32::{SpatialOrderSpec, SurfaceEngineF32, SurfaceF32RunReport, SurfaceF32RunSpec};
+pub use watershed_catalog::{
+    BatchNetworkJob, BatchNetworkResult, CatchmentSpec, WatershedCatalog, build_catchment_mask,
+    point_in_polygon, run_network_batch_parallel,
+};
