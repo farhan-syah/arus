@@ -2310,3 +2310,116 @@ body.pin-drop-mode .maplibregl-canvas-container {
   margin-right: 5px;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* Quick overlay toggles inside Layers card */
+.layer-overlays {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ov-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #334155;
+  cursor: pointer;
+  user-select: none;
+}
+.ov-toggle input {
+  margin: 0;
+  accent-color: #0d9488;
+  cursor: pointer;
+}
+.ov-count {
+  margin-left: auto;
+  font-size: 10px;
+  font-family: "JetBrains Mono", monospace;
+  color: #64748b;
+}
+.shelter-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  background: #0d9488;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.18);
+  flex-shrink: 0;
+}
+.weather-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  background: linear-gradient(135deg, #38bdf8, #22c55e 50%, #f59e0b);
+  flex-shrink: 0;
+}
+.weather-legend {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.28);
+}
+.weather-legend.hidden { display: none; }
+.weather-bar {
+  height: 7px;
+  border-radius: 4px;
+  background: linear-gradient(90deg, rgba(125,211,252,0.5) 0%, #22d3ee 20%, #22c55e 45%, #facc15 68%, #f97316 84%, #dc2626 100%);
+  margin-bottom: 3px;
+}
+
+/* Rounded-square Relief Center (shelter) markers */
+.shelter-pin {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.14s ease;
+}
+.shelter-pin:hover { transform: scale(1.16); }
+.shelter-pin.cap-ok { background: #0d9488; }
+.shelter-pin.cap-warn { background: #d97706; }
+.shelter-pin.cap-crit { background: #dc2626; }
+.shelter-popup {
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #0f172a;
+  min-width: 195px;
+}
+.shelter-popup-title {
+  font-weight: 700;
+  font-size: 12px;
+  margin-bottom: 3px;
+}
+.shelter-popup-sub {
+  color: #475569;
+  font-size: 10.5px;
+  margin-bottom: 6px;
+}
+.shelter-popup-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 10px;
+  padding: 5px 0;
+  border-top: 1px solid #e2e8f0;
+  border-bottom: 1px solid #e2e8f0;
+  margin-bottom: 4px;
+}
+.shelter-popup-k { color: #64748b; font-size: 10px; }
+.shelter-popup-v { font-weight: 600; font-family: "JetBrains Mono", monospace; font-size: 11px; }
+#arus-weather-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
+}

@@ -356,6 +356,30 @@ fn StudioShell() -> Element {
                 span { class: "river-swatch" }
                 span { "Normal river channel" }
             }
+            div { class: "layer-overlays",
+                label { class: "ov-toggle",
+                    input { id: "ov-shelters", r#type: "checkbox", checked: true }
+                    span { class: "shelter-swatch" }
+                    span { "Relief Centers" }
+                    span { id: "ov-shelters-count", class: "ov-count", "" }
+                }
+                label { class: "ov-toggle",
+                    input { id: "ov-weather", r#type: "checkbox" }
+                    span { class: "weather-swatch" }
+                    span { "Rain & Wind" }
+                }
+                div { id: "weather-legend", class: "weather-legend hidden",
+                    div { class: "weather-bar" }
+                    div { class: "legend-ticks",
+                        span { "0.5" }
+                        span { "2" }
+                        span { "5" }
+                        span { "10" }
+                        span { "20+ mm/h" }
+                    }
+                    div { class: "legend-note", "Arus QPF rain · Wind arrows · ⚡ Storms" }
+                }
+            }
         }
 
         // Public Click-Anywhere Site Flood Verdict Card

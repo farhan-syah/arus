@@ -470,6 +470,8 @@ class PinDropControl {
   map.on('load', () => {
     if (!layersReady) ensureMapLayers();
     renderIncidentMarkers();
+    loadAndRenderShelters();
+    renderWeatherOverlay();
     // On narrow portrait mobile screens, fit full configured country/alert bounds so the map
     // doesn't open in empty sea between Peninsula and Borneo.
     if (window.innerWidth <= 768 && state.initZoom <= 6.2 && !state.fixedView) {
@@ -1665,6 +1667,7 @@ function renderSecondaryLiveOverlays(forceRaster) {
 }
 
 function renderFloodCanvas(forceRaster) {
+  if (typeof renderWeatherOverlay === 'function') renderWeatherOverlay();
   if (!state.grid || !state.frames.length || !layersReady) return;
   renderSecondaryLiveOverlays(forceRaster);
   if (state.profile === 'public') refreshAlertsAndBeacons();
@@ -7740,6 +7743,7 @@ function applyStartupParams() {
 window.addEventListener('DOMContentLoaded', async () => {
   const qs = new URLSearchParams(window.location.search);
   wireUi();
+  initOverlayControls();
   await fetchAndApplyServerConfig(qs);
   applyUserPrefs(qs);
   applyStartupParams();
@@ -7748,3 +7752,312 @@ window.addEventListener('DOMContentLoaded', async () => {
   setLayer(state.layer || 'depth');
   requestAnimationFrame(animationLoop);
 });
+
+/* ===== Relief Centers (Shelters) + Rain & Wind (Arus QPF) Overlays ===== */
+const overlayState = {
+  showShelters: true,
+  showWeather: false,
+  shelterData: null,
+  shelterMarkers: [],
+  weatherCanvas: null,
+};
+
+function initOverlayControls() {
+  const cbSh = $('ov-shelters');
+  const cbWx = $('ov-weather');
+  const wxLeg = $('weather-legend');
+  if (cbSh) {
+    cbSh.checked = overlayState.showShelters;
+    cbSh.addEventListener('change', () => {
+      overlayState.showShelters = !!cbSh.checked;
+      renderShelterMarkers();
+    });
+  }
+  if (cbWx) {
+    cbWx.checked = overlayState.showWeather;
+    cbWx.addEventListener('change', () => {
+      overlayState.showWeather = !!cbWx.checked;
+      if (wxLeg) wxLeg.classList.toggle('hidden', !overlayState.showWeather);
+      renderWeatherOverlay();
+    });
+  }
+}
+
+async function loadAndRenderShelters() {
+  try {
+    const resp = await fetch('/api/v1/live/shelters');
+    if (!resp.ok) return;
+    overlayState.shelterData = await resp.json();
+    renderShelterMarkers();
+  } catch (_) {}
+}
+
+function clearShelterMarkers() {
+  for (const mk of overlayState.shelterMarkers) {
+    try { mk.remove(); } catch (_) {}
+  }
+  overlayState.shelterMarkers = [];
+}
+
+function renderShelterMarkers() {
+  clearShelterMarkers();
+  const cntEl = $('ov-shelters-count');
+  const pts = (overlayState.shelterData && Array.isArray(overlayState.shelterData.points))
+    ? overlayState.shelterData.points
+    : [];
+  const active = pts.filter((p) => {
+    const lat = Number(p.latti ?? p.lat ?? 0);
+    const lon = Number(p.longi ?? p.lon ?? 0);
+    const occ = Number(p.mangsa ?? p.occupants ?? 0);
+    return Number.isFinite(lat) && Number.isFinite(lon) && lat !== 0 && lon !== 0 && occ > 0;
+  });
+  if (cntEl) cntEl.textContent = active.length > 0 ? String(active.length) : '';
+  if (!overlayState.showShelters || !map) return;
+
+  const updated = overlayState.shelterData?.fetched_utc || '';
+  const roofSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11L12 4l9 7"/><path d="M5 10v9h14v-9"/><path d="M9.5 19v-5h5v5"/></svg>';
+
+  for (const p of active) {
+    const lat = Number(p.latti ?? p.lat);
+    const lon = Number(p.longi ?? p.lon);
+    const occ = Number(p.mangsa ?? p.occupants ?? 0);
+    const fam = Number(p.keluarga ?? p.families ?? 0);
+    const capPct = Number(p.kapasiti ?? p.capacity_pct ?? 0);
+    const cls = capPct >= 95 ? 'cap-crit' : (capPct >= 70 ? 'cap-warn' : 'cap-ok');
+
+    const el = document.createElement('div');
+    el.className = `shelter-pin ${cls}`;
+    el.title = `${p.name || 'Relief Center'} (${occ})`;
+    el.innerHTML = roofSvg;
+
+    const name = escapeHtml(String(p.name || 'Relief Center'));
+    const area = escapeHtml([p.mukim, p.daerah, p.negeri].filter(Boolean).join(', '));
+    const hazard = escapeHtml(String(p.bencana || p.hazard || 'Flood'));
+    const capStr = Number.isFinite(capPct) && capPct > 0 ? `${Math.round(capPct)}%` : '—';
+    const updStr = updated ? `Updated ${escapeHtml(updated.replace('T', ' ').replace('Z', ' UTC'))}` : '';
+    const html = `
+      <div class="shelter-popup">
+        <div class="shelter-popup-title">${name}</div>
+        <div class="shelter-popup-sub">${area}</div>
+        <div class="shelter-popup-grid">
+          <div><div class="shelter-popup-k">Evacuees</div><div class="shelter-popup-v">${occ}</div></div>
+          <div><div class="shelter-popup-k">Families</div><div class="shelter-popup-v">${fam}</div></div>
+          <div><div class="shelter-popup-k">Capacity</div><div class="shelter-popup-v">${capStr}</div></div>
+          <div><div class="shelter-popup-k">Hazard</div><div class="shelter-popup-v">${hazard}</div></div>
+        </div>
+        <div class="shelter-popup-k">${updStr}</div>
+      </div>`;
+    const popup = new maplibregl.Popup({ offset: 14, closeButton: true, maxWidth: '250px' }).setHTML(html);
+    const mk = new maplibregl.Marker({ element: el, anchor: 'center' })
+      .setLngLat([lon, lat])
+      .setPopup(popup)
+      .addTo(map);
+    overlayState.shelterMarkers.push(mk);
+  }
+}
+
+function ecmwfRainRgba(mmHr) {
+  if (mmHr < 0.2) return null;
+  const stops = [
+    [0.2, 125, 211, 252,  55],
+    [1.0,  34, 211, 238, 105],
+    [3.0,  34, 197,  94, 130],
+    [7.0, 250, 204,  21, 150],
+    [15.0, 249, 115,  22, 175],
+    [30.0, 220,  38,  38, 195],
+  ];
+  if (mmHr >= stops[stops.length - 1][0]) {
+    const s = stops[stops.length - 1];
+    return [s[1], s[2], s[3], s[4]];
+  }
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i];
+    const b = stops[i + 1];
+    if (mmHr <= b[0]) {
+      const k = (mmHr - a[0]) / (b[0] - a[0]);
+      return [
+        Math.round(a[1] + k * (b[1] - a[1])),
+        Math.round(a[2] + k * (b[2] - a[2])),
+        Math.round(a[3] + k * (b[3] - a[3])),
+        Math.round(a[4] + k * (b[4] - a[4])),
+      ];
+    }
+  }
+  return null;
+}
+
+function ensureWeatherCanvas() {
+  if (!map) return null;
+  if (overlayState.weatherCanvas && overlayState.weatherCanvas.isConnected) return overlayState.weatherCanvas;
+  const container = map.getContainer();
+  if (!container) return null;
+  const cv = document.createElement('canvas');
+  cv.id = 'arus-weather-canvas';
+  container.appendChild(cv);
+  overlayState.weatherCanvas = cv;
+  map.on('move', renderWeatherOverlay);
+  map.on('resize', renderWeatherOverlay);
+  return cv;
+}
+
+function renderWeatherOverlay() {
+  const cv = ensureWeatherCanvas();
+  if (!cv || !map) return;
+  const rect = map.getContainer().getBoundingClientRect();
+  const w = Math.max(1, Math.round(rect.width));
+  const h = Math.max(1, Math.round(rect.height));
+  if (cv.width !== w || cv.height !== h) {
+    cv.width = w;
+    cv.height = h;
+  }
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, w, h);
+  if (!overlayState.showWeather) return;
+
+  const frameT = (state.frames && state.frames[state.frameIdx]) ? state.frames[state.frameIdx].t : 0;
+  const hrIdx = Math.max(0, Math.min(119, Math.round(frameT / 3600)));
+
+  const sources = [];
+  if (state.context && state.context.spatial_rain_grid && state.context.wgs84_bounds) {
+    sources.push(state.context);
+  }
+  if (state.secondaryBasins) {
+    for (const ov of Object.values(state.secondaryBasins)) {
+      if (ov && ov.context && ov.context.spatial_rain_grid && ov.context.wgs84_bounds) {
+        sources.push(ov.context);
+      }
+    }
+  }
+  if (!sources.length) return;
+
+  const windPts = [];
+  const stormPts = [];
+
+  for (const src of sources) {
+    const srg = src.spatial_rain_grid;
+    const b = src.wgs84_bounds;
+    const nx = Number(srg.nx || 4);
+    const ny = Number(srg.ny || 4);
+    const rainArr = srg.hourly_mm || [];
+    if (rainArr.length !== nx * ny) continue;
+    const [minLon, minLat, maxLon, maxLat] = b;
+    const nw = map.project([minLon, maxLat]);
+    const se = map.project([maxLon, minLat]);
+    if (se.x < 0 || nw.x > w || se.y < 0 || nw.y > h) continue;
+
+    // Render smooth bilinear rain grid onto offscreen 24x24 buffer and stretch softly
+    const bw = 24;
+    const bh = 24;
+    const off = document.createElement('canvas');
+    off.width = bw;
+    off.height = bh;
+    const octx = off.getContext('2d');
+    const img = octx.createImageData(bw, bh);
+    const data = img.data;
+    const vals = new Float32Array(nx * ny);
+    for (let i = 0; i < nx * ny; i++) {
+      const series = rainArr[i] || [];
+      vals[i] = Number(series[hrIdx] ?? series[series.length - 1] ?? 0);
+    }
+    for (let py = 0; py < bh; py++) {
+      const fy = (1 - (py + 0.5) / bh) * (ny - 1);
+      const iy = Math.min(ny - 2, Math.max(0, Math.floor(fy)));
+      const ty = fy - iy;
+      for (let px = 0; px < bw; px++) {
+        const fx = ((px + 0.5) / bw) * (nx - 1);
+        const ix = Math.min(nx - 2, Math.max(0, Math.floor(fx)));
+        const tx = fx - ix;
+        const mm = vals[iy * nx + ix] * (1 - tx) * (1 - ty)
+          + vals[iy * nx + ix + 1] * tx * (1 - ty)
+          + vals[(iy + 1) * nx + ix] * (1 - tx) * ty
+          + vals[(iy + 1) * nx + ix + 1] * tx * ty;
+        const rgba = ecmwfRainRgba(mm);
+        if (rgba) {
+          const idx = (py * bw + px) * 4;
+          data[idx] = rgba[0];
+          data[idx + 1] = rgba[1];
+          data[idx + 2] = rgba[2];
+          data[idx + 3] = rgba[3];
+        }
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.filter = 'blur(4px)';
+    ctx.drawImage(off, nw.x, nw.y, Math.max(1, se.x - nw.x), Math.max(1, se.y - nw.y));
+    ctx.restore();
+
+    // Collect wind & thunderstorm glyphs on 4x4 grid centers
+    const wspdArr = srg.wind_speed_kmh || [];
+    const wdirArr = srg.wind_dir_deg || [];
+    const wcodeArr = srg.weather_code || [];
+    for (let r = 0; r < ny; r++) {
+      const lat = minLat + ((r + 0.5) / ny) * (maxLat - minLat);
+      for (let c = 0; c < nx; c++) {
+        const lon = minLon + ((c + 0.5) / nx) * (maxLon - minLon);
+        const pt = map.project([lon, lat]);
+        if (pt.x < -10 || pt.x > w + 10 || pt.y < -10 || pt.y > h + 10) continue;
+        const i = r * nx + c;
+        const spd = wspdArr[i] ? Number(wspdArr[i][hrIdx] ?? 0) : 0;
+        const dir = wdirArr[i] ? Number(wdirArr[i][hrIdx] ?? 0) : 0;
+        const code = wcodeArr[i] ? Number(wcodeArr[i][hrIdx] ?? 0) : 0;
+        const rain = vals[i];
+        if (spd >= 2.0) windPts.push([pt.x, pt.y, spd, dir]);
+        if (code === 95 || code === 96 || code === 99 || rain >= 12.0) stormPts.push([pt.x, pt.y]);
+      }
+    }
+  }
+
+  // Draw clean wind direction arrows (spaced >= 38px apart)
+  const drawnWind = [];
+  ctx.save();
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.62)';
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.62)';
+  ctx.lineWidth = 1.5;
+  ctx.lineCap = 'round';
+  for (const [x, y, spd, dirDeg] of windPts) {
+    if (drawnWind.some(([dx, dy]) => (dx - x) * (dx - x) + (dy - y) * (dy - y) < 38 * 38)) continue;
+    drawnWind.push([x, y]);
+    // Meteorological wind_direction_10m is "from"; arrow points downwind (+180 deg)
+    const rad = ((dirDeg + 180) * Math.PI) / 180;
+    const len = Math.min(18, Math.max(9, 7 + spd * 0.45));
+    const ux = Math.sin(rad);
+    const uy = -Math.cos(rad);
+    const x0 = x - ux * (len * 0.5);
+    const y0 = y - uy * (len * 0.5);
+    const x1 = x + ux * (len * 0.5);
+    const y1 = y + uy * (len * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+    const ah = 4.2;
+    const a1 = rad + Math.PI * 0.78;
+    const a2 = rad - Math.PI * 0.78;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x1 + Math.sin(a1) * ah, y1 - Math.cos(a1) * ah);
+    ctx.lineTo(x1 + Math.sin(a2) * ah, y1 - Math.cos(a2) * ah);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Draw haloed gold thunderstorm glyphs (spaced >= 34px apart)
+  const drawnStorm = [];
+  ctx.save();
+  ctx.font = '700 15px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const [x, y] of stormPts) {
+    if (drawnStorm.some(([dx, dy]) => (dx - x) * (dx - x) + (dy - y) * (dy - y) < 34 * 34)) continue;
+    drawnStorm.push([x, y]);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.strokeText('⚡', x, y);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillText('⚡', x, y);
+  }
+  ctx.restore();
+}
