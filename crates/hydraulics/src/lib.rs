@@ -12,6 +12,7 @@ pub mod demo;
 pub mod drainage;
 pub mod frames;
 pub mod gauge_match;
+pub mod hand;
 pub mod pipes;
 pub mod pools;
 pub mod reach_extract;
@@ -57,13 +58,14 @@ pub use gauge_match::{
     GaugeDescriptor, GaugeMatch, GaugeStageEvaluation, MatchQuality, evaluate_gauge_stage,
     match_gauges_to_network,
 };
+pub use hand::{HandGrid, compute_hand_grid, project_overbank_to_hand};
 pub use reach_extract::{
     ChannelGeometryOverride, ExtractedBranch, ExtractedJunction, ExtractedMainstem,
     ExtractedReachCell, ExtractedRiverNetwork, GeometrySourceTier, HydraulicGeometryConfig,
     extract_mainstem_reach, extract_river_network,
 };
 pub use river_network::{
-    BranchCellHydrograph, BranchOutput, BranchReleaseSpec, FloodplainHotspot,
+    BranchCellHydrograph, BranchOutput, BranchReleaseSpec, BranchStageAnchor, FloodplainHotspot,
     RiverNetworkCheckpoint, RiverNetworkReport, RiverNetworkSpec, SurfaceFrameSnapshot,
     run_river_network,
 };

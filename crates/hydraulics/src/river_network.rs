@@ -83,6 +83,18 @@ pub struct RiverNetworkSpec {
     /// pervious 2D floodplain surface for combined fluvial + pluvial inundation.
     #[serde(default)]
     pub run_surface_rain_m_per_s: Option<Vec<Vec<f64>>>,
+    /// Optional one-time `t = 0` observed gauge stage anchors applied to initial branch volumes
+    /// before stepping. Leave empty on forecast horizons for strictly open-loop physics.
+    #[serde(default)]
+    pub initial_stage_anchors: Vec<BranchStageAnchor>,
+}
+
+/// Observed initial water-surface elevation anchor at one network node for `t = 0` assimilation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchStageAnchor {
+    pub branch_index: usize,
+    pub cell_index: usize,
+    pub observed_stage_m: f64,
 }
 
 /// Prescribed controlled release (e.g. dam spillway or barrage outflow) at one network node.
@@ -144,13 +156,16 @@ pub struct FloodplainHotspot {
     pub depth_m: f64,
 }
 
-/// Time-stamped 2D surface inundation frame combining floodplain depth and overbank channel excess.
+/// Time-stamped 2D surface inundation frame combining floodplain depth and 1D overbank excess.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SurfaceFrameSnapshot {
     pub time_s: f64,
     pub depth_m: Vec<f32>,
     pub vx_m_per_s: Vec<f32>,
     pub vy_m_per_s: Vec<f32>,
+    /// Sparse `(coarse_grid_cell, overbank_depth_m)` across all 1D branches for fine HAND projection.
+    #[serde(default)]
+    pub channel_overbank_m: Vec<(usize, f32)>,
 }
 
 /// Aggregate report emitted by [`run_river_network`].
@@ -366,6 +381,23 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                 }
             }
         }
+        // Apply optional one-time `t = 0` gauge stage anchors (smooth 1-cell taper).
+        for anchor in &spec.initial_stage_anchors {
+            if anchor.branch_index == b_idx && anchor.cell_index < m && anchor.observed_stage_m.is_finite() {
+                let ci = anchor.cell_index;
+                let c0 = &branch.cells[ci].spec;
+                let target_d = (anchor.observed_stage_m - c0.bed_elevation_m).clamp(0.1, c0.maximum_depth_m * 0.95);
+                let cur_d = init_vol[ci] / (c0.width_m * c0.length_m).max(1.0);
+                let delta_d = target_d - cur_d;
+                init_vol[ci] = target_d * c0.width_m * c0.length_m;
+                for nb_idx in [ci.checked_sub(1), if ci + 1 < m { Some(ci + 1) } else { None }].into_iter().flatten() {
+                    let cn = &branch.cells[nb_idx].spec;
+                    let nd = (init_vol[nb_idx] / (cn.width_m * cn.length_m).max(1.0) + 0.5 * delta_d)
+                        .clamp(0.1, cn.maximum_depth_m * 0.95);
+                    init_vol[nb_idx] = nd * cn.width_m * cn.length_m;
+                }
+            }
+        }
         let reach_def = ChannelReachDefinition {
             vertical_datum: spec.terrain.reference().vertical_datum.clone(),
             provenance: format!("network branch {}", branch.id),
@@ -401,10 +433,9 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     continue;
                 }
                 let z_surf = surf_beds[c.aquifer_cell];
-                // Cap canopy-biased DEM bank elevation conservatively to bare-earth bankfull + 1.2 m
-                // so normal/engineered urban channels stay in-bank while genuine extreme surges overbank.
+                // Bare-earth bankfull estimate without ad-hoc offset inflation.
                 let bare_bank_m =
-                    c.bed_elevation_m + (c.initial_depth_m / 0.45).clamp(2.5, 5.5) + 1.2;
+                    c.bed_elevation_m + (c.initial_depth_m / 0.45).clamp(2.2, 5.0);
                 let eff_surf_m = z_surf.min(bare_bank_m).max(c.bed_elevation_m + 0.5);
                 fp_cells_opt[c.aquifer_cell] = Some(eff_surf_m);
                 let mut crest_m = eff_surf_m.max(c.bed_elevation_m + c.initial_depth_m + 0.35);
@@ -579,11 +610,10 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     .collect();
                 (bnds, forcings)
             };
-            // Combined available-water-limited recession sink (evaporation + sub-grid valley/storm
-            // drainage = ~7.2 mm/hr, plus 1.8 mm/hr infiltration = ~21.6 cm/day when wet, 0 when dry).
+            // Physical open-water evaporation (~4.5 mm/day = 5.2e-8 m/s on active cells).
             let evap_vec: Vec<f64> = active
                 .iter()
-                .map(|&is_act| if is_act { 2.0e-6 } else { 0.0 })
+                .map(|&is_act| if is_act { 5.2e-8 } else { 0.0 })
                 .collect();
             let drain_vec = vec![0.0; n_2d];
             let surf_intervals: Vec<ForcingInterval> =
@@ -741,11 +771,13 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
     let mut surface_frames: Vec<SurfaceFrameSnapshot> = Vec::new();
     let frame_stride = spec.surface_frame_stride_steps.filter(|&s| s >= 1);
     let capture_surface_frame = |t_s: f64,
+                                 slots_ref: &[BranchSlot],
                                  batch_opt: &Option<SurfaceChannelBatch<ReferenceRuntime>>|
      -> Result<SurfaceFrameSnapshot> {
         let mut depth_m = vec![0.0_f32; n_2d];
         let mut vx_m_per_s = vec![0.0_f32; n_2d];
         let mut vy_m_per_s = vec![0.0_f32; n_2d];
+        let mut channel_overbank_m: Vec<(usize, f32)> = Vec::new();
         if let Some(batch) = batch_opt {
             let surf = batch
                 .surface()
@@ -762,15 +794,52 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                 }
             }
         }
+        for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+            let st = match &slots_ref[b_idx] {
+                BranchSlot::Standalone(r) => r.state(),
+                BranchSlot::Coupled { reach_id } => batch_opt
+                    .as_ref()
+                    .and_then(|b| b.reach(reach_id))
+                    .ok_or_else(|| ModelError::Engine("missing coupled reach".to_owned()))?
+                    .state(),
+            }
+            .map_err(|e| ModelError::Engine(e.to_string()))?;
+            let m = branch.cells.len();
+            for (ci, ec) in branch.cells.iter().enumerate() {
+                let c = &ec.spec;
+                let slope = if ci + 1 < m {
+                    ((c.bed_elevation_m - branch.cells[ci + 1].spec.bed_elevation_m)
+                        / c.length_m.max(1.0))
+                    .abs()
+                } else if ci > 0 {
+                    ((branch.cells[ci - 1].spec.bed_elevation_m - c.bed_elevation_m)
+                        / branch.cells[ci - 1].spec.length_m.max(1.0))
+                    .abs()
+                } else {
+                    0.0
+                };
+                if slope > 0.008 {
+                    continue;
+                }
+                if let Some(cs) = st.get(ci) {
+                    let bankfull_d = (c.initial_depth_m / 0.45).clamp(2.2, 5.0);
+                    let over = (cs.depth_m - bankfull_d).max(0.0) as f32;
+                    if over >= 0.05 {
+                        channel_overbank_m.push((c.aquifer_cell, over));
+                    }
+                }
+            }
+        }
         Ok(SurfaceFrameSnapshot {
             time_s: t_s,
             depth_m,
             vx_m_per_s,
             vy_m_per_s,
+            channel_overbank_m,
         })
     };
     if frame_stride.is_some() {
-        surface_frames.push(capture_surface_frame(0.0, &coupled_batch)?);
+        surface_frames.push(capture_surface_frame(0.0, &slots, &coupled_batch)?);
     }
     let mut pending_coupled_inflow_q: Vec<Vec<f64>> = spec
         .network
@@ -1052,7 +1121,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         if let Some(stride) = frame_stride {
             if (step_idx + 1) % stride == 0 || step_idx + 1 == n_steps {
                 let t_now = (step_idx + 1) as f64 * dt;
-                surface_frames.push(capture_surface_frame(t_now, &coupled_batch)?);
+                surface_frames.push(capture_surface_frame(t_now, &slots, &coupled_batch)?);
             }
         }
     }
@@ -1334,6 +1403,7 @@ mod tests {
             initial_checkpoint: None,
             surface_frame_stride_steps: Some(2),
             run_surface_rain_m_per_s: None,
+            initial_stage_anchors: Vec::new(),
         };
 
         let report = run_river_network(&spec).expect("multi-branch network run succeeds");
