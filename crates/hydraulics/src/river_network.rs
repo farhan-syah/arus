@@ -18,7 +18,8 @@ use hydr::coupling::{
 };
 use hydr::forcing::WaterAmount;
 use hydr::model::{CellState, FlowState};
-use hydr::soil::{LandModel, SoilState};
+use hydr::soil::{LandCell, LandModel, ModifiedGreenAmptParameters, SoilState};
+use std::collections::HashSet;
 use hydr::solver::{
     Axis, BoundaryConditions, BoundaryFace, BoundaryForcing, ExteriorBoundary, ExteriorState,
     ForcingInterval, ForcingSchedule, GroundwaterConfig, InitialState, RootZoneConfig,
@@ -299,21 +300,23 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         .sum::<f64>()
         * cell_area_m2;
 
-    enum BranchEngine {
-        Channel(ChannelReach<ReferenceRuntime>),
-        CoupledTrunk {
-            batch: SurfaceChannelBatch<ReferenceRuntime>,
-            reach_id: String,
-        },
+    enum BranchSlot {
+        Standalone(ChannelReach<ReferenceRuntime>),
+        Coupled { reach_id: String },
     }
 
     let total_run_s = (n_steps as f64 * spec.run_dt_s).max(spec.run_dt_s);
     let active = domain.active();
     let surf_beds = domain.bed();
 
-    // Construct one 1D ChannelReach per tributary branch, and optionally a 3-way SurfaceChannelBatch
-    // for the outlet trunk branch when `enable_trunk_floodplain_spill` is enabled.
-    let mut engines: Vec<BranchEngine> = Vec::with_capacity(nb);
+    // Construct standalone 1D ChannelReaches for order-1 headwater creeks, and one shared
+    // 3-way pervious SurfaceChannelBatch for all alluvial mainstem / order >= 2 branches
+    // when `enable_trunk_floodplain_spill` is enabled.
+    let mut slots: Vec<BranchSlot> = Vec::with_capacity(nb);
+    let mut coupled_reaches: Vec<SurfaceChannelReach> = Vec::new();
+    let mut coupled_init_reaches: Vec<(String, ChannelInitialState)> = Vec::new();
+    let mut coupled_bank_links: Vec<SurfaceChannelLink> = Vec::new();
+    let mut linked_surface_cells: HashSet<usize> = HashSet::new();
     let cols = grid.columns;
     let rows = grid.rows;
     for (b_idx, branch) in spec.network.branches.iter().enumerate() {
@@ -369,9 +372,94 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             },
         };
 
-        let is_trunk = branch.downstream_branch.is_none();
-        if spec.enable_trunk_floodplain_spill && is_trunk {
-            let land = LandModel::impervious(&domain);
+        let is_coupled = spec.enable_trunk_floodplain_spill
+            && (branch.downstream_branch.is_none() || branch.strahler_order >= 2);
+        if is_coupled {
+            let reach_id = branch.id.clone();
+            for (i, ec) in branch.cells.iter().enumerate() {
+                let c = &ec.spec;
+                if !active.get(c.aquifer_cell).copied().unwrap_or(false) {
+                    continue;
+                }
+                let slope = if i + 1 < m {
+                    ((c.bed_elevation_m - branch.cells[i + 1].spec.bed_elevation_m)
+                        / c.length_m.max(1.0))
+                    .abs()
+                } else if i > 0 {
+                    ((branch.cells[i - 1].spec.bed_elevation_m - c.bed_elevation_m)
+                        / branch.cells[i - 1].spec.length_m.max(1.0))
+                    .abs()
+                } else {
+                    0.0
+                };
+                if slope > 0.005 || !linked_surface_cells.insert(c.aquifer_cell) {
+                    continue;
+                }
+                let z_surf = surf_beds[c.aquifer_cell];
+                let crest_m = z_surf.max(c.bed_elevation_m + c.initial_depth_m + 0.25);
+                coupled_bank_links.push(SurfaceChannelLink {
+                    id: format!("bank-{}", c.id),
+                    surface_cell: c.aquifer_cell,
+                    reach_id: reach_id.clone(),
+                    channel_cell: i,
+                    crest_elevation_m: crest_m,
+                    crest_length_m: 2.0 * c.length_m,
+                    weir_coefficient: 1.45,
+                    applicability: WeirApplicability {
+                        coefficient_provenance: "broad-crested alluvial bank overflow".to_owned(),
+                        free_nappe_and_approach_assertion: "overbank floodplain spill".to_owned(),
+                        submergence_correction_assertion: "Villemonte submergence correction"
+                            .to_owned(),
+                        symmetric_reversal: true,
+                    },
+                    reach_tangent: [1.0, 0.0],
+                    mapping_evidence: "DEM-colocated alluvial bank link".to_owned(),
+                });
+            }
+            coupled_reaches.push(SurfaceChannelReach {
+                id: reach_id.clone(),
+                definition: reach_def,
+            });
+            coupled_init_reaches.push((
+                reach_id.clone(),
+                ChannelInitialState {
+                    time_s: 0.0,
+                    volume_m3: init_vol,
+                    longitudinal_momentum_m4_per_s: init_mom,
+                },
+            ));
+            slots.push(BranchSlot::Coupled { reach_id });
+        } else {
+            let reach = ChannelReach::<ReferenceRuntime>::new(
+                reference_cpu_client(),
+                reach_def,
+                ChannelInitialState {
+                    time_s: 0.0,
+                    volume_m3: init_vol,
+                    longitudinal_momentum_m4_per_s: init_mom,
+                },
+            )
+            .map_err(|e| ModelError::Engine(e.to_string()))?;
+            slots.push(BranchSlot::Standalone(reach));
+        }
+    }
+
+    let mut coupled_batch: Option<SurfaceChannelBatch<ReferenceRuntime>> =
+        if !coupled_reaches.is_empty() {
+            let ga_params = ModifiedGreenAmptParameters::from_si(0.15, 2.0e-6, 0.05)
+                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+            let land_cells: Vec<LandCell> = active
+                .iter()
+                .map(|&is_act| {
+                    if is_act {
+                        LandCell::ModifiedGreenAmpt(ga_params)
+                    } else {
+                        LandCell::Impervious
+                    }
+                })
+                .collect();
+            let land = LandModel::new(&domain, land_cells)
+                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
             let soil = SoilState::initialized(&land)
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
             let ckpt_h = spec
@@ -473,62 +561,12 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     start: 0.0,
                     end: total_run_s,
                     rain: vec![0.0; n_2d],
-                    potential_evaporation: vec![0.0; n_2d],
+                    potential_evaporation: vec![5.0e-8; n_2d],
                     withdrawal: vec![0.0; n_2d],
                     boundaries: bnd_forcings,
                 }],
             )
             .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-
-            let reach_id = branch.id.clone();
-            let bank_links: Vec<SurfaceChannelLink> = branch
-                .cells
-                .iter()
-                .enumerate()
-                .filter(|(i, ec)| {
-                    let c = &ec.spec;
-                    if !active.get(c.aquifer_cell).copied().unwrap_or(false) {
-                        return false;
-                    }
-                    let slope = if *i + 1 < m {
-                        ((c.bed_elevation_m - branch.cells[*i + 1].spec.bed_elevation_m)
-                            / c.length_m.max(1.0))
-                        .abs()
-                    } else if *i > 0 {
-                        ((branch.cells[*i - 1].spec.bed_elevation_m - c.bed_elevation_m)
-                            / branch.cells[*i - 1].spec.length_m.max(1.0))
-                        .abs()
-                    } else {
-                        0.0
-                    };
-                    slope <= 0.002
-                })
-                .map(|(i, ec)| {
-                    let c = &ec.spec;
-                    let z_surf = surf_beds[c.aquifer_cell];
-                    let crest_m = z_surf.max(c.bed_elevation_m + c.initial_depth_m + 0.25);
-                    SurfaceChannelLink {
-                        id: format!("bank-{}", c.id),
-                        surface_cell: c.aquifer_cell,
-                        reach_id: reach_id.clone(),
-                        channel_cell: i,
-                        crest_elevation_m: crest_m,
-                        crest_length_m: 2.0 * c.length_m,
-                        weir_coefficient: 1.45,
-                        applicability: WeirApplicability {
-                            coefficient_provenance: "broad-crested alluvial bank overflow"
-                                .to_owned(),
-                            free_nappe_and_approach_assertion: "overbank floodplain spill"
-                                .to_owned(),
-                            submergence_correction_assertion: "Villemonte submergence correction"
-                                .to_owned(),
-                            symmetric_reversal: true,
-                        },
-                        reach_tangent: [1.0, 0.0],
-                        mapping_evidence: "DEM-colocated trunk bank link".to_owned(),
-                    }
-                })
-                .collect();
 
             let setup = SurfaceChannelSetup {
                 surface: SolverSetup {
@@ -541,11 +579,8 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                         ..SolverConfig::default()
                     },
                 },
-                reaches: vec![SurfaceChannelReach {
-                    id: reach_id.clone(),
-                    definition: reach_def,
-                }],
-                links: bank_links,
+                reaches: coupled_reaches,
+                links: coupled_bank_links,
                 ports: Vec::new(),
                 pools: Vec::new(),
                 pool_support: Vec::new(),
@@ -560,7 +595,8 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                 pool_curve_schedules: Vec::new(),
                 surface_bed_schedules: Vec::new(),
                 channel_section_schedules: Vec::new(),
-                storage_exclusion_evidence: "incised 1D trunk below 2D floodplain bed".to_owned(),
+                storage_exclusion_evidence: "incised 1D alluvial network below 2D floodplain bed"
+                    .to_owned(),
                 config: SurfaceChannelConfig {
                     head_absolute_m: 1e-4,
                     head_relative: 1e-4,
@@ -582,14 +618,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     flow,
                     soil,
                 },
-                reaches: vec![(
-                    reach_id.clone(),
-                    ChannelInitialState {
-                        time_s: 0.0,
-                        volume_m3: init_vol,
-                        longitudinal_momentum_m4_per_s: init_mom,
-                    },
-                )],
+                reaches: coupled_init_reaches,
                 pools: Vec::new(),
                 runoff: Vec::new(),
             };
@@ -599,21 +628,10 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                 initial,
             )
             .map_err(|e| ModelError::Engine(e.to_string()))?;
-            engines.push(BranchEngine::CoupledTrunk { batch, reach_id });
+            Some(batch)
         } else {
-            let reach = ChannelReach::<ReferenceRuntime>::new(
-                reference_cpu_client(),
-                reach_def,
-                ChannelInitialState {
-                    time_s: 0.0,
-                    volume_m3: init_vol,
-                    longitudinal_momentum_m4_per_s: init_mom,
-                },
-            )
-            .map_err(|e| ModelError::Engine(e.to_string()))?;
-            engines.push(BranchEngine::Channel(reach));
-        }
-    }
+            None
+        };
 
     let zero_surf = vec![0.0; n_2d];
     let dt = spec.run_dt_s;
@@ -647,24 +665,24 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
 
     let mut surface_frames: Vec<SurfaceFrameSnapshot> = Vec::new();
     let frame_stride = spec.surface_frame_stride_steps.filter(|&s| s >= 1);
-    let capture_surface_frame = |t_s: f64, engines: &[BranchEngine]| -> Result<SurfaceFrameSnapshot> {
+    let capture_surface_frame = |t_s: f64,
+                                 batch_opt: &Option<SurfaceChannelBatch<ReferenceRuntime>>|
+     -> Result<SurfaceFrameSnapshot> {
         let mut depth_m = vec![0.0_f32; n_2d];
         let mut vx_m_per_s = vec![0.0_f32; n_2d];
         let mut vy_m_per_s = vec![0.0_f32; n_2d];
-        for eng in engines {
-            if let BranchEngine::CoupledTrunk { batch, .. } = eng {
-                let surf = batch
-                    .surface()
-                    .state()
-                    .map_err(|e| ModelError::Engine(e.to_string()))?;
-                for (idx, cell) in surf.cells().iter().enumerate() {
-                    let h = cell.h.max(0.0);
-                    if (h as f32) > depth_m[idx] {
-                        depth_m[idx] = h as f32;
-                        if h > 1e-4 {
-                            vx_m_per_s[idx] = (cell.qx / h) as f32;
-                            vy_m_per_s[idx] = (cell.qy / h) as f32;
-                        }
+        if let Some(batch) = batch_opt {
+            let surf = batch
+                .surface()
+                .state()
+                .map_err(|e| ModelError::Engine(e.to_string()))?;
+            for (idx, cell) in surf.cells().iter().enumerate() {
+                let h = cell.h.max(0.0);
+                if (h as f32) > depth_m[idx] {
+                    depth_m[idx] = h as f32;
+                    if h > 1e-4 {
+                        vx_m_per_s[idx] = (cell.qx / h) as f32;
+                        vy_m_per_s[idx] = (cell.qy / h) as f32;
                     }
                 }
             }
@@ -677,8 +695,14 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         })
     };
     if frame_stride.is_some() {
-        surface_frames.push(capture_surface_frame(0.0, &engines)?);
+        surface_frames.push(capture_surface_frame(0.0, &coupled_batch)?);
     }
+    let mut pending_coupled_inflow_q: Vec<Vec<f64>> = spec
+        .network
+        .branches
+        .iter()
+        .map(|b| vec![0.0; b.cells.len()])
+        .collect();
 
     for step_idx in 0..n_steps {
         // 1. Advance the shared 2D unconfined aquifer and route hillslope exfiltration.
@@ -716,11 +740,12 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         let mut all_stages = Vec::with_capacity(total_links);
         let mut all_avail_vols = Vec::with_capacity(total_links);
         for (b_idx, branch) in spec.network.branches.iter().enumerate() {
-            let state = match &engines[b_idx] {
-                BranchEngine::Channel(r) => r.state(),
-                BranchEngine::CoupledTrunk { batch, reach_id } => batch
-                    .reach(reach_id)
-                    .ok_or_else(|| ModelError::Engine("missing trunk reach".to_owned()))?
+            let state = match &slots[b_idx] {
+                BranchSlot::Standalone(r) => r.state(),
+                BranchSlot::Coupled { reach_id } => coupled_batch
+                    .as_ref()
+                    .and_then(|b| b.reach(reach_id))
+                    .ok_or_else(|| ModelError::Engine("missing coupled reach".to_owned()))?
                     .state(),
             }
             .map_err(|e| ModelError::Engine(e.to_string()))?;
@@ -740,17 +765,24 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             .filter(|v| v.is_finite())
             .unwrap_or(spec.downstream_stage_m);
 
-        // 3. Advance branches in topological order across `n_sub` junction-synchronization slices.
+        // 3. Advance branches across `n_sub` junction-synchronization slices:
+        //    standalone order-1 creeks first, then the shared 3-way alluvial batch.
         for sub_idx in 0..n_sub {
-            let mut junction_inflow_q: Vec<Vec<f64>> = spec
-                .network
-                .branches
-                .iter()
-                .map(|b| vec![0.0; b.cells.len()])
-                .collect();
+            let mut junction_inflow_q = std::mem::replace(
+                &mut pending_coupled_inflow_q,
+                spec.network
+                    .branches
+                    .iter()
+                    .map(|b| vec![0.0; b.cells.len()])
+                    .collect(),
+            );
             let target_s = step_idx as f64 * dt + (sub_idx + 1) as f64 * sub_dt;
 
+            // 3a. Standalone headwater branches in topological order
             for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+                let BranchSlot::Standalone(reach) = &mut slots[b_idx] else {
+                    continue;
+                };
                 let m = branch.cells.len();
                 let off = branch_link_offsets[b_idx];
                 let mut lateral_inputs = Vec::with_capacity(2 * m);
@@ -786,65 +818,29 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                         },
                     });
                 }
-
                 let last_cell = &branch.cells[m - 1].spec;
                 let rd = if branch.downstream_branch.is_none() {
                     (outlet_stage_m - last_cell.bed_elevation_m).max(0.1)
                 } else {
                     last_cell.initial_depth_m.max(0.25)
                 };
-
-                let cur_out = match &mut engines[b_idx] {
-                    BranchEngine::Channel(reach) => {
-                        while reach.time() < target_s - 1e-9 {
-                            let forcing = ChannelForcingInterval {
-                                start_s: reach.time(),
-                                end_s: target_s,
-                                left: ChannelBoundary::Wall,
-                                right: ChannelBoundary::Exterior {
-                                    depth_m: rd,
-                                    velocity_m_per_s: 0.0,
-                                },
-                                lateral_inputs: lateral_inputs.clone(),
-                            };
-                            *reach = reach
-                                .step(target_s, &forcing)
-                                .map_err(|e| ModelError::Engine(e.to_string()))?
-                                .next;
-                        }
-                        reach.ledger().boundary_out_m3
-                    }
-                    BranchEngine::CoupledTrunk { batch, reach_id } => {
-                        while batch.time() < target_s - 1e-9 {
-                            let forcing = SurfaceChannelForcingInterval {
-                                start_s: batch.time(),
-                                end_s: target_s,
-                                reaches: vec![SurfaceChannelReachForcing {
-                                    reach_id: reach_id.clone(),
-                                    left: Some(ChannelBoundary::Wall),
-                                    right: Some(ChannelBoundary::Exterior {
-                                        depth_m: rd,
-                                        velocity_m_per_s: 0.0,
-                                    }),
-                                    lateral_inputs: lateral_inputs.clone(),
-                                }],
-                                pool_sources: None,
-                                pool_inflows: Vec::new(),
-                                runoff: Vec::new(),
-                            };
-                            *batch = batch
-                                .trial_to(target_s, &forcing)
-                                .map_err(|e| ModelError::Engine(e.to_string()))?
-                                .into_next();
-                        }
-                        batch
-                            .reach(reach_id)
-                            .ok_or_else(|| ModelError::Engine("missing trunk reach".to_owned()))?
-                            .ledger()
-                            .boundary_out_m3
-                    }
-                };
-
+                while reach.time() < target_s - 1e-9 {
+                    let forcing = ChannelForcingInterval {
+                        start_s: reach.time(),
+                        end_s: target_s,
+                        left: ChannelBoundary::Wall,
+                        right: ChannelBoundary::Exterior {
+                            depth_m: rd,
+                            velocity_m_per_s: 0.0,
+                        },
+                        lateral_inputs: lateral_inputs.clone(),
+                    };
+                    *reach = reach
+                        .step(target_s, &forcing)
+                        .map_err(|e| ModelError::Engine(e.to_string()))?
+                        .next;
+                }
+                let cur_out = reach.ledger().boundary_out_m3;
                 let dv_out = (cur_out - prev_boundary_out[b_idx]).max(0.0);
                 prev_boundary_out[b_idx] = cur_out;
                 if let (Some(parent_b), Some(conf_c)) =
@@ -856,17 +852,114 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     }
                 }
             }
+
+            // 3b. Shared 3-way alluvial mainstem + pervious 2D floodplain batch
+            if let Some(batch) = &mut coupled_batch {
+                let mut reach_forcings = Vec::new();
+                for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+                    let BranchSlot::Coupled { reach_id } = &slots[b_idx] else {
+                        continue;
+                    };
+                    let m = branch.cells.len();
+                    let off = branch_link_offsets[b_idx];
+                    let mut lateral_inputs = Vec::with_capacity(2 * m);
+                    for (i, ec) in branch.cells.iter().enumerate() {
+                        let c = &ec.spec;
+                        let tr = &transfers[off + i];
+                        let rel_q: f64 = spec
+                            .controlled_releases
+                            .iter()
+                            .filter(|rel| rel.branch_index == b_idx && rel.cell_index == i)
+                            .filter_map(|rel| rel.release_m3_per_s.get(step_idx).copied())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .sum();
+                        let q_in_raw = spec.run_runoff_q_m3_s[step_idx][b_idx][i].max(0.0)
+                            + rel_q
+                            + trib_exfil_q[b_idx][i]
+                            + junction_inflow_q[b_idx][i]
+                            + tr.groundwater_to_river_m3 / dt;
+                        let q_out_raw = tr.river_to_groundwater_m3 / dt;
+                        let q_in = if q_in_raw > 1.0e-6 { q_in_raw } else { 0.0 };
+                        let q_out = if q_out_raw > 1.0e-6 { q_out_raw } else { 0.0 };
+                        lateral_inputs.push(ChannelLateralInput::Inflow {
+                            boundary_id: format!("in-{}", c.id),
+                            amount: WaterAmount::Rate {
+                                rate_m3_per_s: q_in,
+                            },
+                            longitudinal_velocity_m_per_s: 0.0,
+                        });
+                        lateral_inputs.push(ChannelLateralInput::Withdrawal {
+                            boundary_id: format!("out-{}", c.id),
+                            amount: WaterAmount::Rate {
+                                rate_m3_per_s: q_out,
+                            },
+                        });
+                    }
+                    let last_cell = &branch.cells[m - 1].spec;
+                    let rd = if branch.downstream_branch.is_none() {
+                        (outlet_stage_m - last_cell.bed_elevation_m).max(0.1)
+                    } else {
+                        last_cell.initial_depth_m.max(0.25)
+                    };
+                    reach_forcings.push(SurfaceChannelReachForcing {
+                        reach_id: reach_id.clone(),
+                        left: Some(ChannelBoundary::Wall),
+                        right: Some(ChannelBoundary::Exterior {
+                            depth_m: rd,
+                            velocity_m_per_s: 0.0,
+                        }),
+                        lateral_inputs,
+                    });
+                }
+
+                while batch.time() < target_s - 1e-9 {
+                    let forcing = SurfaceChannelForcingInterval {
+                        start_s: batch.time(),
+                        end_s: target_s,
+                        reaches: reach_forcings.clone(),
+                        pool_sources: None,
+                        pool_inflows: Vec::new(),
+                        runoff: Vec::new(),
+                    };
+                    *batch = batch
+                        .trial_to(target_s, &forcing)
+                        .map_err(|e| ModelError::Engine(e.to_string()))?
+                        .into_next();
+                }
+
+                for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+                    let BranchSlot::Coupled { reach_id } = &slots[b_idx] else {
+                        continue;
+                    };
+                    let cur_out = batch
+                        .reach(reach_id)
+                        .ok_or_else(|| ModelError::Engine("missing coupled reach".to_owned()))?
+                        .ledger()
+                        .boundary_out_m3;
+                    let dv_out = (cur_out - prev_boundary_out[b_idx]).max(0.0);
+                    prev_boundary_out[b_idx] = cur_out;
+                    if let (Some(parent_b), Some(conf_c)) =
+                        (branch.downstream_branch, branch.confluence_cell)
+                    {
+                        if parent_b < nb && conf_c < pending_coupled_inflow_q[parent_b].len() {
+                            pending_coupled_inflow_q[parent_b][conf_c] += dv_out / sub_dt;
+                            total_junction_transfer_m3 += dv_out;
+                        }
+                    }
+                }
+            }
         }
 
         // Record hourly hydrograph samples at requested probe cells.
         if !hydrographs.is_empty() {
             let t_now = (step_idx + 1) as f64 * dt;
             for h in &mut hydrographs {
-                let state = match &engines[h.branch_index] {
-                    BranchEngine::Channel(r) => r.state(),
-                    BranchEngine::CoupledTrunk { batch, reach_id } => batch
-                        .reach(reach_id)
-                        .ok_or_else(|| ModelError::Engine("missing trunk reach".to_owned()))?
+                let state = match &slots[h.branch_index] {
+                    BranchSlot::Standalone(r) => r.state(),
+                    BranchSlot::Coupled { reach_id } => coupled_batch
+                        .as_ref()
+                        .and_then(|b| b.reach(reach_id))
+                        .ok_or_else(|| ModelError::Engine("missing coupled reach".to_owned()))?
                         .state(),
                 }
                 .map_err(|e| ModelError::Engine(e.to_string()))?;
@@ -884,7 +977,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         if let Some(stride) = frame_stride {
             if (step_idx + 1) % stride == 0 || step_idx + 1 == n_steps {
                 let t_now = (step_idx + 1) as f64 * dt;
-                surface_frames.push(capture_surface_frame(t_now, &engines)?);
+                surface_frames.push(capture_surface_frame(t_now, &coupled_batch)?);
             }
         }
     }
@@ -913,69 +1006,79 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
     let mut ckpt_fp_qy: Option<Vec<f64>> = None;
     let mut accepted_time_s = 0.0;
 
+    if let Some(batch) = &coupled_batch {
+        let bank_ledgers = batch
+            .link_ledgers()
+            .map_err(|e| ModelError::Engine(e.to_string()))?;
+        total_channel_to_floodplain_m3 += bank_ledgers
+            .iter()
+            .map(|l| l.channel_to_surface_m3)
+            .sum::<f64>();
+        total_floodplain_to_channel_m3 += bank_ledgers
+            .iter()
+            .map(|l| l.surface_to_channel_m3)
+            .sum::<f64>();
+        let surf = batch
+            .surface()
+            .state()
+            .map_err(|e| ModelError::Engine(e.to_string()))?;
+        let mut h_vec = Vec::with_capacity(n_2d);
+        let mut qx_vec = Vec::with_capacity(n_2d);
+        let mut qy_vec = Vec::with_capacity(n_2d);
+        for (cell_idx, cell) in surf.cells().iter().enumerate() {
+            h_vec.push(cell.h);
+            qx_vec.push(cell.qx);
+            qy_vec.push(cell.qy);
+            if cell.h >= 0.05 {
+                floodplain_wet_cells += 1;
+                floodplain_hotspots.push(FloodplainHotspot {
+                    grid_cell: cell_idx,
+                    column: cell_idx % cols,
+                    row: cell_idx / cols,
+                    bed_elevation_m: surf_beds[cell_idx],
+                    depth_m: cell.h,
+                });
+            }
+            if cell.h > floodplain_max_depth_m {
+                floodplain_max_depth_m = cell.h;
+            }
+        }
+        ckpt_fp_h = Some(h_vec);
+        ckpt_fp_qx = Some(qx_vec);
+        ckpt_fp_qy = Some(qy_vec);
+        floodplain_hotspots.sort_by(|a, b| b.depth_m.total_cmp(&a.depth_m));
+        floodplain_hotspots.truncate(25);
+        let batch_res = batch
+            .ledger()
+            .map_err(|e| ModelError::Engine(e.to_string()))?
+            .residual_m3
+            .abs();
+        if batch_res > max_branch_residual_m3 {
+            max_branch_residual_m3 = batch_res;
+        }
+    }
+
     for (b_idx, branch) in spec.network.branches.iter().enumerate() {
         let off = branch_link_offsets[b_idx];
-        let (final_state, steps, res, b_out, t_acc) = match &engines[b_idx] {
-            BranchEngine::Channel(r) => (
+        let (final_state, steps, res, b_out, t_acc) = match &slots[b_idx] {
+            BranchSlot::Standalone(r) => (
                 r.state().map_err(|e| ModelError::Engine(e.to_string()))?,
                 r.accepted_steps(),
                 r.ledger().residual_m3,
                 r.ledger().boundary_out_m3,
                 r.time(),
             ),
-            BranchEngine::CoupledTrunk { batch, reach_id } => {
+            BranchSlot::Coupled { reach_id } => {
+                let batch = coupled_batch
+                    .as_ref()
+                    .ok_or_else(|| ModelError::Engine("missing coupled batch".to_owned()))?;
                 let r = batch
                     .reach(reach_id)
-                    .ok_or_else(|| ModelError::Engine("missing trunk reach".to_owned()))?;
-                let bank_ledgers = batch
-                    .link_ledgers()
-                    .map_err(|e| ModelError::Engine(e.to_string()))?;
-                total_channel_to_floodplain_m3 += bank_ledgers
-                    .iter()
-                    .map(|l| l.channel_to_surface_m3)
-                    .sum::<f64>();
-                total_floodplain_to_channel_m3 += bank_ledgers
-                    .iter()
-                    .map(|l| l.surface_to_channel_m3)
-                    .sum::<f64>();
-                let surf = batch
-                    .surface()
-                    .state()
-                    .map_err(|e| ModelError::Engine(e.to_string()))?;
-                let mut h_vec = Vec::with_capacity(n_2d);
-                let mut qx_vec = Vec::with_capacity(n_2d);
-                let mut qy_vec = Vec::with_capacity(n_2d);
-                for (cell_idx, cell) in surf.cells().iter().enumerate() {
-                    h_vec.push(cell.h);
-                    qx_vec.push(cell.qx);
-                    qy_vec.push(cell.qy);
-                    if cell.h >= 0.05 {
-                        floodplain_wet_cells += 1;
-                        floodplain_hotspots.push(FloodplainHotspot {
-                            grid_cell: cell_idx,
-                            column: cell_idx % cols,
-                            row: cell_idx / cols,
-                            bed_elevation_m: surf_beds[cell_idx],
-                            depth_m: cell.h,
-                        });
-                    }
-                    if cell.h > floodplain_max_depth_m {
-                        floodplain_max_depth_m = cell.h;
-                    }
-                }
-                ckpt_fp_h = Some(h_vec);
-                ckpt_fp_qx = Some(qx_vec);
-                ckpt_fp_qy = Some(qy_vec);
-                floodplain_hotspots.sort_by(|a, b| b.depth_m.total_cmp(&a.depth_m));
-                floodplain_hotspots.truncate(25);
-                let res = batch
-                    .ledger()
-                    .map_err(|e| ModelError::Engine(e.to_string()))?
-                    .residual_m3;
+                    .ok_or_else(|| ModelError::Engine("missing coupled reach".to_owned()))?;
                 (
                     r.state().map_err(|e| ModelError::Engine(e.to_string()))?,
                     batch.accepted_steps(),
-                    res,
+                    r.ledger().residual_m3,
                     r.ledger().boundary_out_m3,
                     batch.time(),
                 )
