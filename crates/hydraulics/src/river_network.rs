@@ -20,8 +20,9 @@ use hydr::forcing::WaterAmount;
 use hydr::model::{CellState, FlowState};
 use hydr::soil::{LandModel, SoilState};
 use hydr::solver::{
-    BoundaryConditions, ForcingInterval, ForcingSchedule, GroundwaterConfig, InitialState,
-    RootZoneConfig, SolverConfig, SolverSetup, UnconfinedAquifer,
+    Axis, BoundaryConditions, BoundaryFace, BoundaryForcing, ExteriorBoundary, ExteriorState,
+    ForcingInterval, ForcingSchedule, GroundwaterConfig, InitialState, RootZoneConfig,
+    SolverConfig, SolverSetup, UnconfinedAquifer,
 };
 use hydr::storage::LevelPoolConfig;
 use hydr::structures::WeirApplicability;
@@ -64,6 +65,41 @@ pub struct RiverNetworkSpec {
     /// are recorded in [`RiverNetworkReport::hydrographs`].
     #[serde(default)]
     pub probe_cells: Vec<(usize, usize)>,
+    /// Optional controlled reservoir/dam or structure release hydrographs injected at specific
+    /// `(branch_index, cell_index)` nodes.
+    #[serde(default)]
+    pub controlled_releases: Vec<BranchReleaseSpec>,
+    /// Optional warm-start checkpoint from a prior [`RiverNetworkReport::final_checkpoint`].
+    /// When supplied, bypasses `spin_up` and resumes aquifer, root-zone, 1D branches, and 2D
+    /// floodplain state directly for fast incremental stepping.
+    #[serde(default)]
+    pub initial_checkpoint: Option<RiverNetworkCheckpoint>,
+}
+
+/// Prescribed controlled release (e.g. dam spillway or barrage outflow) at one network node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchReleaseSpec {
+    pub branch_index: usize,
+    pub cell_index: usize,
+    pub release_m3_per_s: Vec<f64>,
+    #[serde(default)]
+    pub provenance: String,
+}
+
+/// Portable coupled state checkpoint enabling fast incremental hourly network resumption.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RiverNetworkCheckpoint {
+    pub aquifer_storage_m: Vec<f64>,
+    #[serde(default)]
+    pub root_zone_storage_m: Option<Vec<f64>>,
+    pub branch_volumes_m3: Vec<Vec<f64>>,
+    pub branch_momenta_m4_per_s: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub floodplain_depths_m: Option<Vec<f64>>,
+    #[serde(default)]
+    pub floodplain_qx_m2_per_s: Option<Vec<f64>>,
+    #[serde(default)]
+    pub floodplain_qy_m2_per_s: Option<Vec<f64>>,
 }
 
 /// Time-series stage and discharge hydrograph recorded at one probed network cell.
@@ -127,6 +163,7 @@ pub struct RiverNetworkReport {
     pub floodplain_hotspots: Vec<FloodplainHotspot>,
     #[serde(default)]
     pub hydrographs: Vec<BranchCellHydrograph>,
+    pub final_checkpoint: RiverNetworkCheckpoint,
     pub branches: Vec<BranchOutput>,
 }
 
@@ -179,7 +216,25 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         .map_err(|e| ModelError::InvalidInput(e.to_string()))
     };
 
-    if !spec.spin_up_infiltration_m.is_empty() {
+    if let Some(ckpt) = &spec.initial_checkpoint {
+        if ckpt.aquifer_storage_m.len() != n_2d {
+            return Err(ModelError::InvalidInput(format!(
+                "checkpoint aquifer_storage_m len {} != terrain cell count {n_2d}",
+                ckpt.aquifer_storage_m.len()
+            )));
+        }
+        let heads: Vec<f64> = ckpt
+            .aquifer_storage_m
+            .iter()
+            .zip(&gw.aquifer_bottom_m)
+            .zip(&gw.specific_yield)
+            .map(|((&s_m, &zb), &sy)| zb + s_m / sy.max(1e-6))
+            .collect();
+        gw.initial_head_m = Some(heads);
+        if let (Some(rz_cfg), Some(rz_moist)) = (&mut gw.root_zone, &ckpt.root_zone_storage_m) {
+            rz_cfg.initial_moisture_m = Some(rz_moist.clone());
+        }
+    } else if !spec.spin_up_infiltration_m.is_empty() {
         let spin_aq = build_aq(&gw)?;
         let (heads, rz) = spin_aq
             .spin_up(
@@ -244,7 +299,9 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
     // Construct one 1D ChannelReach per tributary branch, and optionally a 3-way SurfaceChannelBatch
     // for the outlet trunk branch when `enable_trunk_floodplain_spill` is enabled.
     let mut engines: Vec<BranchEngine> = Vec::with_capacity(nb);
-    for branch in &spec.network.branches {
+    let cols = grid.columns;
+    let rows = grid.rows;
+    for (b_idx, branch) in spec.network.branches.iter().enumerate() {
         let m = branch.cells.len();
         let mut rect_cells = Vec::with_capacity(m);
         let mut bindings = Vec::with_capacity(2 * m);
@@ -273,6 +330,19 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             });
             init_vol.push(c.initial_depth_m.max(0.0) * c.width_m * c.length_m);
         }
+        let mut init_mom = vec![0.0; m];
+        if let Some(ckpt) = &spec.initial_checkpoint {
+            if let Some(v) = ckpt.branch_volumes_m3.get(b_idx) {
+                if v.len() == m {
+                    init_vol = v.clone();
+                }
+            }
+            if let Some(q) = ckpt.branch_momenta_m4_per_s.get(b_idx) {
+                if q.len() == m {
+                    init_mom = q.clone();
+                }
+            }
+        }
         let reach_def = ChannelReachDefinition {
             vertical_datum: spec.terrain.reference().vertical_datum.clone(),
             provenance: format!("network branch {}", branch.id),
@@ -289,17 +359,101 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             let land = LandModel::impervious(&domain);
             let soil = SoilState::initialized(&land)
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+            let ckpt_h = spec
+                .initial_checkpoint
+                .as_ref()
+                .and_then(|c| c.floodplain_depths_m.as_ref())
+                .filter(|v| v.len() == n_2d);
+            let ckpt_qx = spec
+                .initial_checkpoint
+                .as_ref()
+                .and_then(|c| c.floodplain_qx_m2_per_s.as_ref())
+                .filter(|v| v.len() == n_2d);
+            let ckpt_qy = spec
+                .initial_checkpoint
+                .as_ref()
+                .and_then(|c| c.floodplain_qy_m2_per_s.as_ref())
+                .filter(|v| v.len() == n_2d);
             let flow_cells: Vec<CellState> = active
                 .iter()
-                .map(|_| CellState {
-                    h: 0.0,
-                    qx: 0.0,
-                    qy: 0.0,
+                .enumerate()
+                .map(|(idx, &is_act)| {
+                    if !is_act {
+                        CellState {
+                            h: 0.0,
+                            qx: 0.0,
+                            qy: 0.0,
+                        }
+                    } else {
+                        CellState {
+                            h: ckpt_h.map_or(0.0, |v| v[idx].max(0.0)),
+                            qx: ckpt_qx.map_or(0.0, |v| v[idx]),
+                            qy: ckpt_qy.map_or(0.0, |v| v[idx]),
+                        }
+                    }
                 })
                 .collect();
             let flow = FlowState::new(&domain, flow_cells)
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-            let boundaries = BoundaryConditions::impermeable_walls();
+
+            // Open coastal sea-outfall boundaries on active land faces bordering nodata ocean cells
+            // or low coastal domain edges (bed < 3.0 m) so spilled floodplain water drains to sea.
+            let mut open_faces: Vec<BoundaryFace> = Vec::new();
+            for r in 0..rows {
+                for c in 0..cols {
+                    let idx = r * cols + c;
+                    if !active[idx] {
+                        continue;
+                    }
+                    let low_coast = surf_beds[idx] < 3.0;
+                    if (c == 0 && low_coast) || (c > 0 && !active[r * cols + (c - 1)]) {
+                        open_faces.push(BoundaryFace {
+                            axis: Axis::X,
+                            column: c,
+                            row: r,
+                        });
+                    }
+                    if (c + 1 == cols && low_coast) || (c + 1 < cols && !active[r * cols + (c + 1)])
+                    {
+                        open_faces.push(BoundaryFace {
+                            axis: Axis::X,
+                            column: c + 1,
+                            row: r,
+                        });
+                    }
+                    if (r == 0 && low_coast) || (r > 0 && !active[(r - 1) * cols + c]) {
+                        open_faces.push(BoundaryFace {
+                            axis: Axis::Y,
+                            column: c,
+                            row: r,
+                        });
+                    }
+                    if (r + 1 == rows && low_coast) || (r + 1 < rows && !active[(r + 1) * cols + c])
+                    {
+                        open_faces.push(BoundaryFace {
+                            axis: Axis::Y,
+                            column: c,
+                            row: r + 1,
+                        });
+                    }
+                }
+            }
+            let (boundaries, bnd_forcings) = if open_faces.is_empty() {
+                (BoundaryConditions::impermeable_walls(), Vec::new())
+            } else {
+                let bnds = BoundaryConditions::with_open_faces(&domain, open_faces.clone())
+                    .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+                let forcings = open_faces
+                    .into_iter()
+                    .map(|face| {
+                        BoundaryForcing::Exterior(ExteriorBoundary {
+                            face,
+                            state: ExteriorState::Dry,
+                        })
+                    })
+                    .collect();
+                (bnds, forcings)
+            };
             let surf_forcing = ForcingSchedule::new(
                 &domain,
                 &boundaries,
@@ -309,7 +463,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     rain: vec![0.0; n_2d],
                     potential_evaporation: vec![0.0; n_2d],
                     withdrawal: vec![0.0; n_2d],
-                    boundaries: Vec::new(),
+                    boundaries: bnd_forcings,
                 }],
             )
             .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
@@ -421,7 +575,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     ChannelInitialState {
                         time_s: 0.0,
                         volume_m3: init_vol,
-                        longitudinal_momentum_m4_per_s: vec![0.0; m],
+                        longitudinal_momentum_m4_per_s: init_mom,
                     },
                 )],
                 pools: Vec::new(),
@@ -441,7 +595,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                 ChannelInitialState {
                     time_s: 0.0,
                     volume_m3: init_vol,
-                    longitudinal_momentum_m4_per_s: vec![0.0; m],
+                    longitudinal_momentum_m4_per_s: init_mom,
                 },
             )
             .map_err(|e| ModelError::Engine(e.to_string()))?;
@@ -556,7 +710,15 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                 for (i, ec) in branch.cells.iter().enumerate() {
                     let c = &ec.spec;
                     let tr = &transfers[off + i];
+                    let rel_q: f64 = spec
+                        .controlled_releases
+                        .iter()
+                        .filter(|rel| rel.branch_index == b_idx && rel.cell_index == i)
+                        .filter_map(|rel| rel.release_m3_per_s.get(step_idx).copied())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .sum();
                     let q_in_raw = spec.run_runoff_q_m3_s[step_idx][b_idx][i].max(0.0)
+                        + rel_q
                         + trib_exfil_q[b_idx][i]
                         + junction_inflow_q[b_idx][i]
                         + tr.groundwater_to_river_m3 / dt;
@@ -690,7 +852,11 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
     let mut floodplain_wet_cells = 0usize;
     let mut floodplain_max_depth_m = 0.0f64;
     let mut floodplain_hotspots: Vec<FloodplainHotspot> = Vec::new();
-    let cols = grid.columns;
+    let mut ckpt_branch_volumes: Vec<Vec<f64>> = Vec::with_capacity(nb);
+    let mut ckpt_branch_momenta: Vec<Vec<f64>> = Vec::with_capacity(nb);
+    let mut ckpt_fp_h: Option<Vec<f64>> = None;
+    let mut ckpt_fp_qx: Option<Vec<f64>> = None;
+    let mut ckpt_fp_qy: Option<Vec<f64>> = None;
     let mut accepted_time_s = 0.0;
 
     for (b_idx, branch) in spec.network.branches.iter().enumerate() {
@@ -722,7 +888,13 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     .surface()
                     .state()
                     .map_err(|e| ModelError::Engine(e.to_string()))?;
+                let mut h_vec = Vec::with_capacity(n_2d);
+                let mut qx_vec = Vec::with_capacity(n_2d);
+                let mut qy_vec = Vec::with_capacity(n_2d);
                 for (cell_idx, cell) in surf.cells().iter().enumerate() {
+                    h_vec.push(cell.h);
+                    qx_vec.push(cell.qx);
+                    qy_vec.push(cell.qy);
                     if cell.h >= 0.05 {
                         floodplain_wet_cells += 1;
                         floodplain_hotspots.push(FloodplainHotspot {
@@ -737,6 +909,9 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                         floodplain_max_depth_m = cell.h;
                     }
                 }
+                ckpt_fp_h = Some(h_vec);
+                ckpt_fp_qx = Some(qx_vec);
+                ckpt_fp_qy = Some(qy_vec);
                 floodplain_hotspots.sort_by(|a, b| b.depth_m.total_cmp(&a.depth_m));
                 floodplain_hotspots.truncate(25);
                 let res = batch
@@ -753,6 +928,13 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             }
         };
 
+        ckpt_branch_volumes.push(final_state.iter().map(|s| s.volume_m3).collect());
+        ckpt_branch_momenta.push(
+            final_state
+                .iter()
+                .map(|s| s.longitudinal_momentum_m4_per_s)
+                .collect(),
+        );
         let final_cells: Vec<ReachCellOutput> = branch
             .cells
             .iter()
@@ -794,6 +976,16 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         });
     }
 
+    let final_checkpoint = RiverNetworkCheckpoint {
+        aquifer_storage_m: coupler.aquifer_storage_m().to_vec(),
+        root_zone_storage_m: coupler.snapshot_data().root_zone_storage_m,
+        branch_volumes_m3: ckpt_branch_volumes,
+        branch_momenta_m4_per_s: ckpt_branch_momenta,
+        floodplain_depths_m: ckpt_fp_h,
+        floodplain_qx_m2_per_s: ckpt_fp_qx,
+        floodplain_qy_m2_per_s: ckpt_fp_qy,
+    };
+
     Ok(RiverNetworkReport {
         accepted_time_s,
         branch_count: branch_outputs.len(),
@@ -814,6 +1006,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         floodplain_max_depth_m,
         floodplain_hotspots,
         hydrographs,
+        final_checkpoint,
         branches: branch_outputs,
     })
 }
@@ -904,6 +1097,8 @@ mod tests {
             downstream_stage_series_m: None,
             enable_trunk_floodplain_spill: false,
             probe_cells: vec![(0, 0)],
+            controlled_releases: Vec::new(),
+            initial_checkpoint: None,
         };
 
         let report = run_river_network(&spec).expect("multi-branch network run succeeds");
@@ -957,6 +1152,45 @@ mod tests {
         assert!(
             rep_3w.total_channel_to_floodplain_m3 > 0.0,
             "overbank trunk stage must spill onto 2D floodplain"
+        );
+
+        // Verify checkpoint save/resume continuity (2h + 2h incremental resume matches 4h uninterrupted).
+        let mut spec_h1 = spec.clone();
+        spec_h1.run_infiltration_m.truncate(2);
+        spec_h1.run_pet_m.truncate(2);
+        spec_h1.run_runoff_q_m3_s.truncate(2);
+        let rep_h1 = run_river_network(&spec_h1).expect("first 2h succeeds");
+
+        let mut spec_h2 = spec.clone();
+        spec_h2.spin_up_infiltration_m.clear();
+        spec_h2.spin_up_pet_m.clear();
+        spec_h2.run_infiltration_m = spec.run_infiltration_m[2..4].to_vec();
+        spec_h2.run_pet_m = spec.run_pet_m[2..4].to_vec();
+        spec_h2.run_runoff_q_m3_s = spec.run_runoff_q_m3_s[2..4].to_vec();
+        spec_h2.initial_checkpoint = Some(rep_h1.final_checkpoint);
+        let rep_h2 = run_river_network(&spec_h2).expect("resumed 2h succeeds");
+
+        let trunk_4h = report
+            .branches
+            .iter()
+            .find(|b| b.downstream_branch.is_none())
+            .unwrap()
+            .final_cells
+            .last()
+            .unwrap()
+            .stage_m;
+        let trunk_resumed = rep_h2
+            .branches
+            .iter()
+            .find(|b| b.downstream_branch.is_none())
+            .unwrap()
+            .final_cells
+            .last()
+            .unwrap()
+            .stage_m;
+        assert!(
+            (trunk_4h - trunk_resumed).abs() < 1e-3,
+            "resumed trunk stage {trunk_resumed} diverged from uninterrupted {trunk_4h}"
         );
     }
 }
