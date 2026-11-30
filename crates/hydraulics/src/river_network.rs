@@ -646,6 +646,8 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     forcing: surf_forcing,
                     config: SolverConfig {
                         max_step: 300.0,
+                        max_cumulative_water_adjustment_m3: (n_2d as f64 * cell_area_m2 * 1e-12)
+                            .max(1e-3),
                         ..SolverConfig::default()
                     },
                 },
