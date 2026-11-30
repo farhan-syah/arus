@@ -8079,7 +8079,7 @@ async function ensureGlobalWeatherMeta() {
       wxAnim.meta = await resp.json();
       const noteEl = $('weather-legend-note');
       if (noteEl && Array.isArray(wxAnim.meta.sources) && wxAnim.meta.sources.length) {
-        noteEl.textContent = `${wxAnim.meta.sources.join(' + ')} · Wind flow · ⚡`;
+        noteEl.textContent = `${wxAnim.meta.sources.join(' + ')} · Wind & storms`;
       }
     }
   } catch (_) {}
@@ -8208,7 +8208,13 @@ function renderWeatherOverlay(force) {
   const vMin = wxAnim.meta.v_range_ms ? wxAnim.meta.v_range_ms[0] : -40;
   const vSpan = wxAnim.meta.v_range_ms ? (wxAnim.meta.v_range_ms[1] - vMin) : 80;
   const tpMax = Number(wxAnim.meta.tp3h_max_mm || 60);
-  const stormPts = [];
+  const stormOff = document.createElement('canvas');
+  stormOff.width = gw;
+  stormOff.height = gh;
+  const soctx = stormOff.getContext('2d');
+  const stormImg = soctx.createImageData(gw, gh);
+  const stormOut = stormImg.data;
+  let hasStorm = false;
 
   for (let gy = 0; gy < gh; gy++) {
     const sy = ((gy + 0.5) / gh) * h;
@@ -8256,8 +8262,13 @@ function renderWeatherOverlay(force) {
         out[pi + 1] = rgba[1];
         out[pi + 2] = rgba[2];
         out[pi + 3] = rgba[3];
-        if (mmHr >= 4.0 && (gx % 5 === 0) && (gy % 5 === 0)) {
-          stormPts.push([sx, sy]);
+        if (mmHr >= 2.5) {
+          hasStorm = true;
+          const intensity = Math.min(1.0, (mmHr - 2.5) / 5.5);
+          stormOut[pi] = 255;
+          stormOut[pi + 1] = 255;
+          stormOut[pi + 2] = 235;
+          stormOut[pi + 3] = Math.round(intensity * 215);
         }
       }
     }
@@ -8273,22 +8284,46 @@ function renderWeatherOverlay(force) {
   rctx.drawImage(off, 0, 0, w, h);
   rctx.restore();
 
-  // Compact lightning bolts inside intense convective rain cores (>= 4 mm/hr)
-  const drawnStorm = [];
-  rctx.save();
-  rctx.font = '700 11px system-ui, sans-serif';
-  rctx.textAlign = 'center';
-  rctx.textBaseline = 'middle';
-  for (const [x, y] of stormPts) {
-    if (drawnStorm.some(([dx, dy]) => (dx - x) * (dx - x) + (dy - y) * (dy - y) < 22 * 22)) continue;
-    drawnStorm.push([x, y]);
-    rctx.lineWidth = 2.2;
-    rctx.strokeStyle = 'rgba(15, 23, 42, 0.65)';
-    rctx.strokeText('⚡', x, y);
-    rctx.fillStyle = '#fde047';
-    rctx.fillText('⚡', x, y);
+  // Tiled fine monochrome lightning hatch masked smoothly by convective intensity (>= 2.5 mm/hr)
+  if (hasStorm) {
+    if (!wxAnim.boltTile) {
+      const tile = document.createElement('canvas');
+      tile.width = 18;
+      tile.height = 18;
+      const tctx = tile.getContext('2d');
+      const drawBolt = (ox, oy) => {
+        tctx.beginPath();
+        tctx.moveTo(ox + 2.6, oy + 0.2);
+        tctx.lineTo(ox + 0.3, oy + 4.3);
+        tctx.lineTo(ox + 2.3, oy + 4.3);
+        tctx.lineTo(ox + 1.2, oy + 8.0);
+        tctx.lineTo(ox + 4.3, oy + 3.5);
+        tctx.lineTo(ox + 2.3, oy + 3.5);
+        tctx.closePath();
+        tctx.fill();
+      };
+      tctx.fillStyle = 'rgba(255, 255, 236, 0.92)';
+      drawBolt(2, 1);
+      drawBolt(11, 10);
+      wxAnim.boltTile = tile;
+    }
+    soctx.putImageData(stormImg, 0, 0);
+    const sc = document.createElement('canvas');
+    sc.width = w;
+    sc.height = h;
+    const sctx = sc.getContext('2d');
+    sctx.imageSmoothingEnabled = true;
+    sctx.filter = 'blur(3px)';
+    sctx.drawImage(stormOff, 0, 0, w, h);
+    sctx.filter = 'none';
+    sctx.globalCompositeOperation = 'source-in';
+    const pat = sctx.createPattern(wxAnim.boltTile, 'repeat');
+    if (pat) {
+      sctx.fillStyle = pat;
+      sctx.fillRect(0, 0, w, h);
+      rctx.drawImage(sc, 0, 0);
+    }
   }
-  rctx.restore();
 
   wxAnim.field = { gw, gh, u: uField, v: vField, w, h };
   if (wxAnim.particles.length === 0) {
