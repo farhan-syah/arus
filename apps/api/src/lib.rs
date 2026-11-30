@@ -131,6 +131,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/boundaries", get(get_boundaries))
         .route("/api/v1/live/basins", get(list_live_basins))
         .route("/api/v1/live/shelters", get(get_live_shelters))
+        .route("/api/v1/weather/global/meta", get(get_weather_global_meta))
+        .route("/api/v1/weather/global/{step}", get(get_weather_global_step))
+        .route("/api/v1/weather/point", get(get_weather_point))
         .route("/api/v1/live/{basin}/grid", get(get_live_basin_grid))
         .route(
             "/api/v1/live/{basin}/frames.bin",
@@ -1095,6 +1098,222 @@ async fn get_live_shelters(State(state): State<ApiState>) -> Response {
         .header(header::CACHE_CONTROL, "public, max-age=120")
         .body(Body::from(body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn resolve_weather_global_dir(state: &ApiState) -> Option<std::path::PathBuf> {
+    if let Ok(env_dir) = std::env::var("ARUS_WEATHER_GLOBAL_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        let p = std::path::PathBuf::from(env_dir.trim());
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let dir = state.context_dir.as_ref()?;
+    let direct = dir.join("weather-global");
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    dir.parent()
+        .map(|p| p.join("data").join("weather-global"))
+        .filter(|p| p.is_dir())
+}
+
+async fn get_weather_global_meta(State(state): State<ApiState>) -> Response {
+    let Some(wdir) = resolve_weather_global_dir(&state) else {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"error":"global weather dataset not configured"}"#))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    };
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(wdir.join("meta.json")).ok())
+        .await
+        .ok()
+        .flatten();
+    match bytes {
+        Some(b) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "public, max-age=300")
+            .body(Body::from(b))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"error":"global weather metadata unavailable"}"#))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    }
+}
+
+async fn get_weather_global_step(
+    State(state): State<ApiState>,
+    Path(step_raw): Path<String>,
+) -> Response {
+    let step_clean = step_raw.trim_end_matches(".png");
+    let Ok(step_h) = step_clean.parse::<u32>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if step_h > 240 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(wdir) = resolve_weather_global_dir(&state) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let fname = format!("step_{step_h:03}.png");
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(wdir.join(fname)).ok())
+        .await
+        .ok()
+        .flatten();
+    match bytes {
+        Some(b) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(header::CACHE_CONTROL, "public, max-age=1800")
+            .body(Body::from(b))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WeatherGlobalMeta {
+    run_utc: String,
+    resolution_deg: f64,
+    u_range_ms: [f32; 2],
+    v_range_ms: [f32; 2],
+    tp3h_max_mm: f32,
+    steps_h: Vec<u32>,
+    sources: Vec<String>,
+}
+
+fn sample_weather_rgba(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    lat: f64,
+    lon: f64,
+    meta: &WeatherGlobalMeta,
+) -> (f32, f32, f32) {
+    let lon_w = ((lon + 180.0).rem_euclid(360.0)) / 360.0 * width as f64;
+    let lat_n = ((90.0 - lat.clamp(-90.0, 90.0)) / 180.0) * (height - 1) as f64;
+    let c0 = (lon_w.floor() as usize) % width;
+    let c1 = (c0 + 1) % width;
+    let r0 = (lat_n.floor() as usize).min(height - 1);
+    let r1 = (r0 + 1).min(height - 1);
+    let tx = (lon_w - lon_w.floor()) as f32;
+    let ty = (lat_n - lat_n.floor()) as f32;
+    let read = |r: usize, c: usize| -> (f32, f32, f32) {
+        let i = (r * width + c) * 4;
+        let u = meta.u_range_ms[0]
+            + (f32::from(rgba[i]) / 255.0) * (meta.u_range_ms[1] - meta.u_range_ms[0]);
+        let v = meta.v_range_ms[0]
+            + (f32::from(rgba[i + 1]) / 255.0) * (meta.v_range_ms[1] - meta.v_range_ms[0]);
+        let f = f32::from(rgba[i + 2]) / 255.0;
+        let p = f * f * meta.tp3h_max_mm;
+        (u, v, p)
+    };
+    let (u00, v00, p00) = read(r0, c0);
+    let (u10, v10, p10) = read(r0, c1);
+    let (u01, v01, p01) = read(r1, c0);
+    let (u11, v11, p11) = read(r1, c1);
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    (
+        u00 * w00 + u10 * w10 + u01 * w01 + u11 * w11,
+        v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11,
+        p00 * w00 + p10 * w10 + p01 * w01 + p11 * w11,
+    )
+}
+
+#[derive(Deserialize)]
+struct WeatherPointQuery {
+    lat: f64,
+    lon: f64,
+}
+
+async fn get_weather_point(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<WeatherPointQuery>,
+) -> Response {
+    if let Ok(expected) = std::env::var("ARUS_WEATHER_API_KEY")
+        && !expected.is_empty()
+    {
+        let provided = headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if provided != expected {
+            return Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"error":"missing or invalid x-api-key"}"#))
+                .unwrap_or_else(|_| StatusCode::UNAUTHORIZED.into_response());
+        }
+    }
+    if !q.lat.is_finite() || !q.lon.is_finite() || q.lat.abs() > 90.0 || q.lon.abs() > 180.0 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(wdir) = resolve_weather_global_dir(&state) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let lat = q.lat;
+    let lon = q.lon;
+    let out = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let meta_raw = std::fs::read_to_string(wdir.join("meta.json"))
+            .map_err(|e| format!("read meta: {e}"))?;
+        let meta: WeatherGlobalMeta =
+            serde_json::from_str(&meta_raw).map_err(|e| format!("parse meta: {e}"))?;
+        let mut series = Vec::with_capacity(meta.steps_h.len());
+        for &step_h in &meta.steps_h {
+            let p = wdir.join(format!("step_{step_h:03}.png"));
+            let Ok(file) = std::fs::File::open(&p) else {
+                continue;
+            };
+            let decoder = png::Decoder::new(std::io::BufReader::new(file));
+            let Ok(mut reader) = decoder.read_info() else {
+                continue;
+            };
+            let mut buf = vec![0u8; reader.output_buffer_size()];
+            let Ok(info) = reader.next_frame(&mut buf) else {
+                continue;
+            };
+            let (u, v, tp3h) = sample_weather_rgba(
+                &buf[..info.buffer_size()],
+                info.width as usize,
+                info.height as usize,
+                lat,
+                lon,
+                &meta,
+            );
+            let spd_kmh = (u.hypot(v) * 3.6 * 10.0).round() / 10.0;
+            let dir_deg = ((-u).atan2(-v).to_degrees().rem_euclid(360.0)).round();
+            series.push(serde_json::json!({
+                "step_h": step_h,
+                "u10_ms": (u * 100.0).round() / 100.0,
+                "v10_ms": (v * 100.0).round() / 100.0,
+                "wind_speed_kmh": spd_kmh,
+                "wind_dir_deg": dir_deg,
+                "rain_3h_mm": (tp3h * 100.0).round() / 100.0,
+            }));
+        }
+        Ok(serde_json::json!({
+            "run_utc": meta.run_utc,
+            "lat": lat,
+            "lon": lon,
+            "resolution_deg": meta.resolution_deg,
+            "sources": meta.sources,
+            "steps": series,
+        }))
+    })
+    .await;
+    match out {
+        Ok(Ok(val)) => Json(val).into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn get_live_basin_grid(

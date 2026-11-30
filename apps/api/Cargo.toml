@@ -33,6 +33,7 @@ arus-scenarios.workspace = true
 arus-storage.workspace = true
 arus-web.workspace = true
 axum.workspace = true
+png = "0.17"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

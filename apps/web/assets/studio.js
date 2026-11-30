@@ -7863,25 +7863,25 @@ function renderShelterMarkers() {
   }
 }
 
-function ecmwfRainRgba(mmHr) {
-  if (mmHr < 0.05) return null;
+function ecmwfRain3hRgba(mm3h) {
+  if (mm3h < 0.1) return null;
   const stops = [
-    [0.05,  42,  92, 162,  82], // soft cloud/drizzle blue
-    [0.35,  32, 132, 214, 132], // light rain rich blue
-    [1.50,  34, 197,  94, 168], // moderate rain emerald
-    [4.00, 250, 204,  21, 195], // heavy rain yellow
+    [0.1,   42,  95, 172,  80], // light drizzle blue
+    [0.5,   30, 144, 224, 130], // light rain rich blue
+    [2.0,   34, 197,  94, 168], // moderate rain emerald
+    [5.0,  250, 204,  21, 196], // heavy rain yellow
     [10.0, 239,  68,  68, 218], // intense core red
-    [20.0, 192,  38, 211, 232], // extreme magenta
+    [25.0, 192,  38, 211, 234], // extreme magenta
   ];
-  if (mmHr >= stops[stops.length - 1][0]) {
+  if (mm3h >= stops[stops.length - 1][0]) {
     const s = stops[stops.length - 1];
     return [s[1], s[2], s[3], s[4]];
   }
   for (let i = 0; i < stops.length - 1; i++) {
     const a = stops[i];
     const b = stops[i + 1];
-    if (mmHr <= b[0]) {
-      const k = (mmHr - a[0]) / (b[0] - a[0]);
+    if (mm3h <= b[0]) {
+      const k = (mm3h - a[0]) / (b[0] - a[0]);
       return [
         Math.round(a[1] + k * (b[1] - a[1])),
         Math.round(a[2] + k * (b[2] - a[2])),
@@ -7901,7 +7901,11 @@ const wxAnim = {
   rafId: null,
   lastKey: '',
   moving: false,
-  moveRef: null,     // { lng, lat, zoom, originX, originY }
+  moveRef: null,
+  meta: null,
+  metaLoading: false,
+  stepCache: new Map(), // stepH -> { width, height, data: Uint8ClampedArray }
+  stepLoading: new Set(),
 };
 
 function resetWeatherTransform() {
@@ -7984,21 +7988,19 @@ function startWindLoop() {
       return;
     }
     if (wxAnim.moving) {
-      // Hold existing particles frozen on the basemap during drag/zoom
       wxAnim.rafId = requestAnimationFrame(step);
       return;
     }
     const { gw, gh, u, v, w, h } = wxAnim.field;
     const ctx = wxAnim.windCanvas.getContext('2d');
-    // Fade previous trails smoothly for silky flowing streamline tails
     ctx.save();
     ctx.globalCompositeOperation = 'destination-in';
     ctx.fillStyle = 'rgba(0, 0, 0, 0.90)';
     ctx.fillRect(0, 0, w, h);
     ctx.restore();
 
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
-    ctx.lineWidth = 1.15;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.80)';
+    ctx.lineWidth = 1.1;
     ctx.lineCap = 'round';
     ctx.beginPath();
     for (const p of wxAnim.particles) {
@@ -8015,7 +8017,7 @@ function startWindLoop() {
       const ux = u[i00]*(1-tx)*(1-ty) + u[i10]*tx*(1-ty) + u[i01]*(1-tx)*ty + u[i11]*tx*ty;
       const vy = v[i00]*(1-tx)*(1-ty) + v[i10]*tx*(1-ty) + v[i01]*(1-tx)*ty + v[i11]*tx*ty;
       const spd = Math.hypot(ux, vy);
-      if (spd < 0.08 || p.age <= 0 || p.x < 0 || p.x > w || p.y < 0 || p.y > h) {
+      if (spd < 0.06 || p.age <= 0 || p.x < 0 || p.x > w || p.y < 0 || p.y > h) {
         p.x = Math.random() * w;
         p.y = Math.random() * h;
         p.age = 35 + Math.random() * 55;
@@ -8033,6 +8035,64 @@ function startWindLoop() {
     wxAnim.rafId = requestAnimationFrame(step);
   };
   wxAnim.rafId = requestAnimationFrame(step);
+}
+
+async function ensureGlobalWeatherMeta() {
+  if (wxAnim.meta || wxAnim.metaLoading) return wxAnim.meta;
+  wxAnim.metaLoading = true;
+  try {
+    const resp = await fetch(apiUrl('api/v1/weather/global/meta'));
+    if (resp.ok) {
+      wxAnim.meta = await resp.json();
+      const noteEl = $('weather-legend-note');
+      if (noteEl && Array.isArray(wxAnim.meta.sources) && wxAnim.meta.sources.length) {
+        noteEl.textContent = `${wxAnim.meta.sources.join(' + ')} · Wind flow · ⚡`;
+      }
+    }
+  } catch (_) {}
+  wxAnim.metaLoading = false;
+  if (wxAnim.meta && overlayState.showWeather) renderWeatherOverlay(true);
+  return wxAnim.meta;
+}
+
+async function ensureGlobalWeatherStep(stepH) {
+  if (wxAnim.stepCache.has(stepH) || wxAnim.stepLoading.has(stepH)) return;
+  wxAnim.stepLoading.add(stepH);
+  try {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = reject;
+      img.src = apiUrl(`api/v1/weather/global/${stepH}.png`);
+    });
+    const off = document.createElement('canvas');
+    off.width = img.width;
+    off.height = img.height;
+    const octx = off.getContext('2d', { willReadFrequently: true });
+    octx.drawImage(img, 0, 0);
+    const idata = octx.getImageData(0, 0, img.width, img.height);
+    wxAnim.stepCache.set(stepH, { width: img.width, height: img.height, data: idata.data });
+  } catch (_) {}
+  wxAnim.stepLoading.delete(stepH);
+  if (overlayState.showWeather) renderWeatherOverlay(true);
+}
+
+function pickGlobalStepH(meta) {
+  const steps = Array.isArray(meta?.steps_h) && meta.steps_h.length ? meta.steps_h : [0];
+  const runMs = Date.parse(meta.run_utc || '') || Date.now();
+  const fr = (state.frames && state.frames[state.frameIdx]) ? state.frames[state.frameIdx] : null;
+  const offsetSec = Number(fr ? (fr.time_s ?? fr.time ?? fr.t ?? (state.frameIdx * 3 * 3600)) : 0);
+  const baseMs = Date.parse(state.serverContext?.context?.fetched_at_utc || '') || Date.now();
+  const targetMs = baseMs + (Number.isFinite(offsetSec) ? offsetSec * 1000 : 0);
+  const wantH = Math.max(0, (targetMs - runMs) / 3600000);
+  let best = steps[0];
+  let bestDiff = Math.abs(steps[0] - wantH);
+  for (const s of steps) {
+    const d = Math.abs(s - wantH);
+    if (d < bestDiff) { bestDiff = d; best = s; }
+  }
+  return best;
 }
 
 function renderWeatherOverlay(force) {
@@ -8055,74 +8115,25 @@ function renderWeatherOverlay(force) {
     return;
   }
 
-  const fr = (state.frames && state.frames[state.frameIdx]) ? state.frames[state.frameIdx] : null;
-  const rawT = Number(fr ? (fr.time_s ?? fr.time ?? fr.t ?? (state.frameIdx * 3 * 3600)) : 0);
-  const hrIdx = Number.isFinite(rawT) ? Math.max(0, Math.min(119, Math.round(rawT / 3600))) : 0;
-
-  const sources = [];
-  if (state.liveOverlays && typeof state.liveOverlays.values === 'function') {
-    for (const ov of state.liveOverlays.values()) {
-      const b = ov?.grid?.metadata?.wgs84_bounds;
-      if (ov && ov.rainGrid && Array.isArray(b) && b.length === 4) {
-        sources.push({ spatial_rain_grid: ov.rainGrid, wgs84_bounds: b });
-      }
-    }
+  if (!wxAnim.meta) {
+    ensureGlobalWeatherMeta();
+    return;
   }
-  if (!sources.length) {
-    const srg = state.serverContext?.context?.spatial_rain_grid || state.spatialRainGrid;
-    const b = state.serverContext?.context?.wgs84_bounds || state.grid?.metadata?.wgs84_bounds;
-    if (srg && Array.isArray(b) && b.length === 4) {
-      sources.push({ spatial_rain_grid: srg, wgs84_bounds: b });
-    }
+  const stepH = pickGlobalStepH(wxAnim.meta);
+  const tex = wxAnim.stepCache.get(stepH);
+  if (!tex) {
+    ensureGlobalWeatherStep(stepH);
+    return;
   }
-  if (!sources.length) return;
 
   const ctr = map.getCenter();
-  const key = `${hrIdx}:${sources.length}:${ctr.lng.toFixed(3)}:${ctr.lat.toFixed(3)}:${map.getZoom().toFixed(2)}:${w}x${h}`;
+  const key = `g:${stepH}:${ctr.lng.toFixed(3)}:${ctr.lat.toFixed(3)}:${map.getZoom().toFixed(2)}:${w}x${h}`;
   if (!force && wxAnim.lastKey === key) return;
   wxAnim.lastKey = key;
 
-  // Collect all regional weather sample points in screen space for seamless interpolation
-  const samples = [];
-  const stormPts = [];
-  for (const src of sources) {
-    const srg = src.spatial_rain_grid;
-    const [minLon, minLat, maxLon, maxLat] = src.wgs84_bounds;
-    const nx = Number(srg.nx || 4);
-    const ny = Number(srg.ny || 4);
-    const rainArr = srg.hourly_mm || [];
-    if (rainArr.length !== nx * ny) continue;
-    const wspdArr = srg.wind_speed_kmh || [];
-    const wdirArr = srg.wind_dir_deg || [];
-    const wcodeArr = srg.weather_code || [];
-    for (let r = 0; r < ny; r++) {
-      const lat = minLat + ((r + 0.5) / ny) * (maxLat - minLat);
-      for (let c = 0; c < nx; c++) {
-        const lon = minLon + ((c + 0.5) / nx) * (maxLon - minLon);
-        const pt = map.project([lon, lat]);
-        if (pt.x < -180 || pt.x > w + 180 || pt.y < -180 || pt.y > h + 180) continue;
-        const i = r * nx + c;
-        const rain = Number((rainArr[i] && rainArr[i][hrIdx]) ?? 0);
-        const spd = Number((wspdArr[i] && wspdArr[i][hrIdx]) ?? 0);
-        const dir = Number((wdirArr[i] && wdirArr[i][hrIdx]) ?? 0);
-        const code = Number((wcodeArr[i] && wcodeArr[i][hrIdx]) ?? 0);
-        const rad = ((dir + 180) * Math.PI) / 180;
-        // Screen-space wind velocity vector (px/frame) proportional to km/h
-        const vMag = Math.min(2.8, Math.max(0.25, spd * 0.12));
-        const ux = spd > 0.2 ? Math.sin(rad) * vMag : 0;
-        const vy = spd > 0.2 ? -Math.cos(rad) * vMag : 0;
-        samples.push({ x: pt.x, y: pt.y, rain, ux, vy, hasWind: spd > 0.2 });
-        if (code === 95 || code === 96 || code === 99 || rain >= 6.0) {
-          stormPts.push([pt.x, pt.y]);
-        }
-      }
-    }
-  }
-  if (!samples.length) return;
-
-  // Build seamless regional rain/cloud + wind field on a 96x60 screen-space mesh (IDW with Gaussian kernel)
-  const gw = 96;
-  const gh = 60;
+  // True geographic (lon, lat) projection from the 0.25-deg global RGBA texture
+  const gw = 200;
+  const gh = 125;
   const uField = new Float32Array(gw * gh);
   const vField = new Float32Array(gw * gh);
   const off = document.createElement('canvas');
@@ -8130,74 +8141,90 @@ function renderWeatherOverlay(force) {
   off.height = gh;
   const octx = off.getContext('2d');
   const img = octx.createImageData(gw, gh);
-  const data = img.data;
-  const rainSigma2 = Math.pow(Math.max(22, Math.min(48, w * 0.028)), 2);
-  const windSigma2 = Math.pow(Math.max(80, Math.min(220, w * 0.12)), 2);
+  const out = img.data;
+
+  const tw = tex.width;
+  const th = tex.height;
+  const td = tex.data;
+  const uMin = wxAnim.meta.u_range_ms ? wxAnim.meta.u_range_ms[0] : -40;
+  const uSpan = wxAnim.meta.u_range_ms ? (wxAnim.meta.u_range_ms[1] - uMin) : 80;
+  const vMin = wxAnim.meta.v_range_ms ? wxAnim.meta.v_range_ms[0] : -40;
+  const vSpan = wxAnim.meta.v_range_ms ? (wxAnim.meta.v_range_ms[1] - vMin) : 80;
+  const tpMax = Number(wxAnim.meta.tp3h_max_mm || 60);
+  const stormPts = [];
 
   for (let gy = 0; gy < gh; gy++) {
     const sy = ((gy + 0.5) / gh) * h;
     for (let gx = 0; gx < gw; gx++) {
       const sx = ((gx + 0.5) / gw) * w;
-      let rNum = 0, rDen = 0, rMaxW = 0;
-      let uNum = 0, vNum = 0, wDen = 0;
-      for (let k = 0; k < samples.length; k++) {
-        const s = samples[k];
-        const dx = sx - s.x;
-        const dy = sy - s.y;
-        const d2 = dx * dx + dy * dy;
-        if (d2 < rainSigma2 * 6) {
-          const rw = Math.exp(-d2 / (2 * rainSigma2));
-          rNum += s.rain * rw;
-          rDen += rw;
-          if (rw > rMaxW) rMaxW = rw;
-        }
-        if (s.hasWind && d2 < windSigma2 * 6) {
-          const ww = Math.exp(-d2 / (2 * windSigma2));
-          uNum += s.ux * ww;
-          vNum += s.vy * ww;
-          wDen += ww;
-        }
-      }
+      const ll = map.unproject([sx, sy]);
+      if (ll.lat > 85.0 || ll.lat < -85.0) continue;
+      const lonNorm = ((((ll.lng + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
+      const latNorm = ((90.0 - Math.max(-90.0, Math.min(90.0, ll.lat))) / 180.0) * (th - 1);
+      const c0 = Math.floor(lonNorm) % tw;
+      const c1 = (c0 + 1) % tw;
+      const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
+      const r1 = Math.min(th - 1, r0 + 1);
+      const tx = lonNorm - Math.floor(lonNorm);
+      const ty = latNorm - r0;
+
+      const i00 = (r0 * tw + c0) * 4;
+      const i10 = (r0 * tw + c1) * 4;
+      const i01 = (r1 * tw + c0) * 4;
+      const i11 = (r1 * tw + c1) * 4;
+      const w00 = (1 - tx) * (1 - ty);
+      const w10 = tx * (1 - ty);
+      const w01 = (1 - tx) * ty;
+      const w11 = tx * ty;
+
+      const rB = td[i00]*w00 + td[i10]*w10 + td[i01]*w01 + td[i11]*w11;
+      const gB = td[i00+1]*w00 + td[i10+1]*w10 + td[i01+1]*w01 + td[i11+1]*w11;
+      const bB = td[i00+2]*w00 + td[i10+2]*w10 + td[i01+2]*w01 + td[i11+2]*w11;
+
+      const uMs = uMin + (rB / 255.0) * uSpan;
+      const vMs = vMin + (gB / 255.0) * vSpan;
+      const f = bB / 255.0;
+      const mm3h = f * f * tpMax;
+
+      // Exact screen-space velocity: +u = east (+x), +v = north (-y)
       const gi = gy * gw + gx;
-      if (wDen > 0.01) {
-        uField[gi] = uNum / wDen;
-        vField[gi] = vNum / wDen;
-      }
-      if (rDen > 0.02 && rMaxW > 0.04) {
-        const mm = (rNum / rDen) * Math.min(1, rMaxW * 2.2);
-        const rgba = ecmwfRainRgba(mm);
-        if (rgba) {
-          const pi = gi * 4;
-          data[pi] = rgba[0];
-          data[pi + 1] = rgba[1];
-          data[pi + 2] = rgba[2];
-          data[pi + 3] = rgba[3];
+      uField[gi] = uMs * 0.22;
+      vField[gi] = -vMs * 0.22;
+
+      const rgba = ecmwfRain3hRgba(mm3h);
+      if (rgba) {
+        const pi = gi * 4;
+        out[pi] = rgba[0];
+        out[pi + 1] = rgba[1];
+        out[pi + 2] = rgba[2];
+        out[pi + 3] = rgba[3];
+        if (mm3h >= 8.0 && (gx % 5 === 0) && (gy % 5 === 0)) {
+          stormPts.push([sx, sy]);
         }
       }
     }
   }
   octx.putImageData(img, 0, 0);
 
-  // Draw atmospheric contrast wash + smooth rain/cloud field
   rctx.clearRect(0, 0, w, h);
-  rctx.fillStyle = 'rgba(15, 23, 42, 0.22)';
+  rctx.fillStyle = 'rgba(15, 23, 42, 0.24)';
   rctx.fillRect(0, 0, w, h);
   rctx.save();
   rctx.imageSmoothingEnabled = true;
-  rctx.filter = 'blur(6px)';
+  rctx.filter = 'blur(2px)';
   rctx.drawImage(off, 0, 0, w, h);
   rctx.restore();
 
-  // Draw crisp, compact white-yellow lightning bolts inside thunderstorm cores
+  // Compact lightning bolts inside intense convective rain cores (>= 8 mm/3h)
   const drawnStorm = [];
   rctx.save();
-  rctx.font = '700 12px system-ui, sans-serif';
+  rctx.font = '700 11px system-ui, sans-serif';
   rctx.textAlign = 'center';
   rctx.textBaseline = 'middle';
   for (const [x, y] of stormPts) {
-    if (drawnStorm.some(([dx, dy]) => (dx - x) * (dx - x) + (dy - y) * (dy - y) < 28 * 28)) continue;
+    if (drawnStorm.some(([dx, dy]) => (dx - x) * (dx - x) + (dy - y) * (dy - y) < 22 * 22)) continue;
     drawnStorm.push([x, y]);
-    rctx.lineWidth = 2.5;
+    rctx.lineWidth = 2.2;
     rctx.strokeStyle = 'rgba(15, 23, 42, 0.65)';
     rctx.strokeText('⚡', x, y);
     rctx.fillStyle = '#fde047';
@@ -8205,10 +8232,9 @@ function renderWeatherOverlay(force) {
   }
   rctx.restore();
 
-  // Update animated wind particle field & launch continuous streamline animation
   wxAnim.field = { gw, gh, u: uField, v: vField, w, h };
   if (wxAnim.particles.length === 0) {
-    const count = Math.min(480, Math.max(240, Math.round((w * h) / 2800)));
+    const count = Math.min(540, Math.max(280, Math.round((w * h) / 2400)));
     for (let i = 0; i < count; i++) {
       wxAnim.particles.push({
         x: Math.random() * w,
