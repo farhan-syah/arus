@@ -79,6 +79,10 @@ pub struct RiverNetworkSpec {
     /// (`depth_m`, `vx_m_per_s`, `vy_m_per_s`) in [`RiverNetworkReport::surface_frames`].
     #[serde(default)]
     pub surface_frame_stride_steps: Option<usize>,
+    /// Optional hourly 2D rain-on-grid forcing `[step][cell]` (`m/s`) applied directly to the
+    /// pervious 2D floodplain surface for combined fluvial + pluvial inundation.
+    #[serde(default)]
+    pub run_surface_rain_m_per_s: Option<Vec<Vec<f64>>>,
 }
 
 /// Prescribed controlled release (e.g. dam spillway or barrage outflow) at one network node.
@@ -403,7 +407,12 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     c.bed_elevation_m + (c.initial_depth_m / 0.45).clamp(2.5, 5.5) + 0.5;
                 let eff_surf_m = z_surf.min(bare_bank_m).max(c.bed_elevation_m + 0.5);
                 fp_cells_opt[c.aquifer_cell] = Some(eff_surf_m);
-                let crest_m = eff_surf_m.max(c.bed_elevation_m + c.initial_depth_m + 0.35);
+                let mut crest_m = eff_surf_m.max(c.bed_elevation_m + c.initial_depth_m + 0.35);
+                // Enforce a minimum coastal levee/bund crest (2.2 m MSL) on tidal lowland cells
+                // so normal daily high tides stay in-channel while storm surges overtop.
+                if z_surf <= 2.0 {
+                    crest_m = crest_m.max(2.2);
+                }
                 coupled_bank_links.push(SurfaceChannelLink {
                     id: format!("bank-{}", c.id),
                     surface_cell: c.aquifer_cell,
@@ -570,22 +579,64 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     .collect();
                 (bnds, forcings)
             };
-            let surf_forcing = ForcingSchedule::new(
-                &fp_domain,
-                &boundaries,
-                vec![ForcingInterval {
-                    start: 0.0,
-                    end: total_run_s,
-                    rain: vec![0.0; n_2d],
-                    potential_evaporation: active
-                        .iter()
-                        .map(|&is_act| if is_act { 5.0e-8 } else { 0.0 })
-                        .collect(),
-                    withdrawal: vec![0.0; n_2d],
-                    boundaries: bnd_forcings,
-                }],
-            )
-            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+            let evap_vec: Vec<f64> = active
+                .iter()
+                .map(|&is_act| if is_act { 5.0e-8 } else { 0.0 })
+                .collect();
+            let surf_intervals: Vec<ForcingInterval> =
+                if let Some(rain_steps) = &spec.run_surface_rain_m_per_s {
+                    if rain_steps.len() == n_steps {
+                        rain_steps
+                            .iter()
+                            .enumerate()
+                            .map(|(si, r_grid)| {
+                                let rain_masked: Vec<f64> = active
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, &is_act)| {
+                                        if is_act {
+                                            r_grid
+                                                .get(idx)
+                                                .copied()
+                                                .filter(|v| v.is_finite() && *v > 0.0)
+                                                .unwrap_or(0.0)
+                                        } else {
+                                            0.0
+                                        }
+                                    })
+                                    .collect();
+                                ForcingInterval {
+                                    start: si as f64 * spec.run_dt_s,
+                                    end: (si + 1) as f64 * spec.run_dt_s,
+                                    rain: rain_masked,
+                                    potential_evaporation: evap_vec.clone(),
+                                    withdrawal: vec![0.0; n_2d],
+                                    boundaries: bnd_forcings.clone(),
+                                }
+                            })
+                            .collect()
+                    } else {
+                        vec![ForcingInterval {
+                            start: 0.0,
+                            end: total_run_s,
+                            rain: vec![0.0; n_2d],
+                            potential_evaporation: evap_vec,
+                            withdrawal: vec![0.0; n_2d],
+                            boundaries: bnd_forcings,
+                        }]
+                    }
+                } else {
+                    vec![ForcingInterval {
+                        start: 0.0,
+                        end: total_run_s,
+                        rain: vec![0.0; n_2d],
+                        potential_evaporation: evap_vec,
+                        withdrawal: vec![0.0; n_2d],
+                        boundaries: bnd_forcings,
+                    }]
+                };
+            let surf_forcing = ForcingSchedule::new(&fp_domain, &boundaries, surf_intervals)
+                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
             let setup = SurfaceChannelSetup {
                 surface: SolverSetup {
@@ -1277,6 +1328,7 @@ mod tests {
             controlled_releases: Vec::new(),
             initial_checkpoint: None,
             surface_frame_stride_steps: Some(2),
+            run_surface_rain_m_per_s: None,
         };
 
         let report = run_river_network(&spec).expect("multi-branch network run succeeds");
