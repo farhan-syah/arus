@@ -2205,7 +2205,12 @@ function renderSiteVerdict(isFrameTick = false) {
   const peakDisp = isFlooded ? fmtDepth(rawPeakM, 2) : `< ${Math.round(cut * 100)} cm`;
   const padBtn = $('btn-sv-raise');
   if (padBtn) padBtn.style.display = state.profile === 'public' ? 'none' : '';
-  const pointRain = samplePointRainMmHr(hit.rainGrid, grid.metadata.wgs84_bounds, lon, lat);
+  const globalRain = (overlayState.showWeather && typeof sampleGlobalRainMmHr === 'function')
+    ? sampleGlobalRainMmHr(lon, lat)
+    : null;
+  const pointRain = (globalRain !== null && Number.isFinite(globalRain))
+    ? globalRain
+    : samplePointRainMmHr(hit.rainGrid, grid.metadata.wgs84_bounds, lon, lat);
   $('sv-stats').innerHTML = `
     <div class="mini-stat"><div class="mini-k">Current Depth</div><div class="mini-v">${nowDisp}</div></div>
     <div class="mini-stat"><div class="mini-k">Peak (5d)</div><div class="mini-v">${peakDisp}</div></div>
@@ -7795,6 +7800,10 @@ async function loadAndRenderShelters() {
 }
 
 function clearShelterMarkers() {
+  if (overlayState.activeShelterPopup) {
+    try { overlayState.activeShelterPopup.remove(); } catch (_) {}
+    overlayState.activeShelterPopup = null;
+  }
   for (const mk of overlayState.shelterMarkers) {
     try { mk.remove(); } catch (_) {}
   }
@@ -7855,24 +7864,47 @@ function renderShelterMarkers() {
         </div>
         <div class="shelter-popup-k">${updStr}</div>
       </div>`;
-    const popup = new maplibregl.Popup({ offset: 14, closeButton: true, maxWidth: '250px' }).setHTML(html);
+    el.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (overlayState.activeShelterPopup) {
+        try { overlayState.activeShelterPopup.remove(); } catch (_) {}
+        overlayState.activeShelterPopup = null;
+      }
+      const popup = new maplibregl.Popup({ offset: 14, closeButton: true, closeOnClick: true, maxWidth: '250px' })
+        .setLngLat([lon, lat])
+        .setHTML(html)
+        .addTo(map);
+      overlayState.activeShelterPopup = popup;
+      popup.on('close', () => {
+        if (overlayState.activeShelterPopup === popup) overlayState.activeShelterPopup = null;
+      });
+      const closeBtn = popup.getElement()?.querySelector('.maplibregl-popup-close-button');
+      if (closeBtn) {
+        closeBtn.addEventListener('click', (ce) => {
+          ce.stopPropagation();
+          popup.remove();
+        });
+      }
+    });
     const mk = new maplibregl.Marker({ element: el, anchor: 'center' })
       .setLngLat([lon, lat])
-      .setPopup(popup)
       .addTo(map);
     overlayState.shelterMarkers.push(mk);
   }
 }
 
 function ecmwfRainHrRgba(mmHr) {
-  if (mmHr < 0.1) return null;
+  if (mmHr < 0.08) return null;
   const stops = [
-    [0.1,   42,  95, 172,  82], // light drizzle blue
-    [0.5,   30, 144, 224, 132], // light rain sky-blue
-    [2.0,   34, 197,  94, 168], // moderate rain emerald
-    [5.0,  250, 204,  21, 196], // heavy rain yellow
-    [10.0, 239,  68,  68, 218], // intense core red
-    [15.0, 192,  38, 211, 234], // extreme magenta
+    [0.08,  60, 116, 160,   0], // transparent edge (zero-rain stays clear)
+    [0.2,   60, 116, 160, 132], // 0.6 mm/3h: light rain steel-blue
+    [2.0,   59, 161, 161, 162], // 6 mm/3h: steady blue-teal bucket
+    [2.67,  59, 161,  61, 182], // 8 mm/3h: moderate rain green
+    [3.33, 130, 161,  59, 198], // 10 mm/3h: yellow-green
+    [5.0,  161, 161,  59, 212], // 15 mm/3h: heavy rain olive-yellow
+    [6.67, 161,  59,  59, 224], // 20 mm/3h: intense crimson
+    [10.33,161,  59, 161, 236], // 31 mm/3h: extreme magenta
+    [16.67,168, 168, 168, 244], // 50 mm/3h: extreme silver-white core
   ];
   if (mmHr >= stops[stops.length - 1][0]) {
     const s = stops[stops.length - 1];
@@ -8082,10 +8114,7 @@ async function ensureGlobalWeatherStep(stepH) {
 function pickGlobalStepH(meta) {
   const steps = Array.isArray(meta?.steps_h) && meta.steps_h.length ? meta.steps_h : [0];
   const runMs = Date.parse(meta.run_utc || '') || Date.now();
-  const fr = (state.frames && state.frames[state.frameIdx]) ? state.frames[state.frameIdx] : null;
-  const offsetSec = Number(fr ? (fr.time_s ?? fr.time ?? fr.t ?? (state.frameIdx * 3 * 3600)) : 0);
-  const baseMs = Date.parse(state.serverContext?.context?.fetched_at_utc || '') || Date.now();
-  const targetMs = baseMs + (Number.isFinite(offsetSec) ? offsetSec * 1000 : 0);
+  const targetMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : Date.now();
   const wantH = Math.max(0, (targetMs - runMs) / 3600000);
   let best = steps[0];
   let bestDiff = Math.abs(steps[0] - wantH);
@@ -8094,6 +8123,33 @@ function pickGlobalStepH(meta) {
     if (d < bestDiff) { bestDiff = d; best = s; }
   }
   return best;
+}
+
+function sampleGlobalRainMmHr(lon, lat) {
+  if (!wxAnim.meta) return null;
+  const stepH = pickGlobalStepH(wxAnim.meta);
+  const tex = wxAnim.stepCache.get(stepH);
+  if (!tex) return null;
+  const tw = tex.width;
+  const th = tex.height;
+  const td = tex.data;
+  const lonNorm = ((((lon + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
+  const latNorm = ((90.0 - Math.max(-90.0, Math.min(90.0, lat))) / 180.0) * (th - 1);
+  const c0 = Math.floor(lonNorm) % tw;
+  const c1 = (c0 + 1) % tw;
+  const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
+  const r1 = Math.min(th - 1, r0 + 1);
+  const tx = lonNorm - Math.floor(lonNorm);
+  const ty = latNorm - r0;
+  const i00 = (r0 * tw + c0) * 4;
+  const i10 = (r0 * tw + c1) * 4;
+  const i01 = (r1 * tw + c0) * 4;
+  const i11 = (r1 * tw + c1) * 4;
+  const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+  const bB = td[i00 + 2] * w00 + td[i10 + 2] * w10 + td[i01 + 2] * w01 + td[i11 + 2] * w11;
+  const f = bB / 255.0;
+  const tpMax = Number(wxAnim.meta.tp3h_max_mm || 60);
+  return (f * f * tpMax) / 3.0;
 }
 
 function renderWeatherOverlay(force) {

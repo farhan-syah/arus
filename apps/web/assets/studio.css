@@ -2366,7 +2366,7 @@ body.pin-drop-mode .maplibregl-canvas-container {
 .weather-bar {
   height: 7px;
   border-radius: 4px;
-  background: linear-gradient(90deg, #2a5fac 0%, #1e90e0 25%, #22c55e 50%, #facc15 75%, #ef4444 90%, #c026d3 100%);
+  background: linear-gradient(90deg, #3c74a0 0%, #3ba1a1 28%, #3ba13d 42%, #82a13b 52%, #a1a13b 64%, #a13b3b 78%, #a13ba1 94%, #a8a8a8 100%);
   margin-bottom: 3px;
 }
 
