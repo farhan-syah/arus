@@ -2663,7 +2663,7 @@ async function loadAllPrecomputedLiveBasins(primaryBasinId) {
         const [gResp, bResp, cResp] = await Promise.all([
           fetch(apiUrl(`api/v1/live/${encodeURIComponent(id)}/grid`)),
           fetch(apiUrl(`api/v1/live/${encodeURIComponent(id)}/frames.bin`)),
-          fetch(apiUrl(`api/v1/live-context?basin=${encodeURIComponent(id)}`)).catch(() => null),
+          fetch(apiUrl(`api/v1/context?basin=${encodeURIComponent(id)}`)).catch(() => null),
         ]);
         if (!gResp.ok || !bResp.ok) return;
         const grid = await gResp.json();
@@ -7814,7 +7814,9 @@ function renderShelterMarkers() {
     const lat = Number(p.latti ?? p.lat ?? 0);
     const lon = Number(p.longi ?? p.lon ?? 0);
     const occ = Number(p.mangsa ?? p.occupants ?? 0);
-    return Number.isFinite(lat) && Number.isFinite(lon) && lat !== 0 && lon !== 0 && occ > 0;
+    const haz = String(p.bencana ?? p.hazard ?? '').toLowerCase();
+    const isFlood = !haz || haz.includes('banjir') || haz.includes('flood');
+    return isFlood && Number.isFinite(lat) && Number.isFinite(lon) && lat !== 0 && lon !== 0 && occ > 0;
   });
   if (cntEl) cntEl.textContent = active.length > 0 ? String(active.length) : '';
   if (!overlayState.showShelters || !map) return;
@@ -7862,14 +7864,14 @@ function renderShelterMarkers() {
 }
 
 function ecmwfRainRgba(mmHr) {
-  if (mmHr < 0.2) return null;
+  if (mmHr < 0.1) return null;
   const stops = [
-    [0.2, 125, 211, 252,  55],
-    [1.0,  34, 211, 238, 105],
-    [3.0,  34, 197,  94, 130],
-    [7.0, 250, 204,  21, 150],
-    [15.0, 249, 115,  22, 175],
-    [30.0, 220,  38,  38, 195],
+    [0.1, 125, 211, 252,  95],
+    [0.5,  56, 189, 248, 135],
+    [2.0,  34, 197,  94, 165],
+    [5.0, 250, 204,  21, 185],
+    [10.0, 249, 115,  22, 205],
+    [20.0, 220,  38,  38, 225],
   ];
   if (mmHr >= stops[stops.length - 1][0]) {
     const s = stops[stops.length - 1];
@@ -7919,8 +7921,9 @@ function renderWeatherOverlay() {
   ctx.clearRect(0, 0, w, h);
   if (!overlayState.showWeather) return;
 
-  const frameT = (state.frames && state.frames[state.frameIdx]) ? state.frames[state.frameIdx].t : 0;
-  const hrIdx = Math.max(0, Math.min(119, Math.round(frameT / 3600)));
+  const fr = (state.frames && state.frames[state.frameIdx]) ? state.frames[state.frameIdx] : null;
+  const rawT = Number(fr ? (fr.time_s ?? fr.time ?? fr.t ?? (state.frameIdx * 3 * 3600)) : 0);
+  const hrIdx = Number.isFinite(rawT) ? Math.max(0, Math.min(119, Math.round(rawT / 3600))) : 0;
 
   const sources = [];
   if (state.liveOverlays && typeof state.liveOverlays.values === 'function') {
@@ -7983,11 +7986,14 @@ function renderWeatherOverlay() {
           + vals[(iy + 1) * nx + ix + 1] * tx * ty;
         const rgba = ecmwfRainRgba(mm);
         if (rgba) {
+          const ex = Math.min((px + 0.5) / (bw * 0.18), (bw - px - 0.5) / (bw * 0.18), 1);
+          const ey = Math.min((py + 0.5) / (bh * 0.18), (bh - py - 0.5) / (bh * 0.18), 1);
+          const feather = Math.max(0, Math.min(1, ex * ey));
           const idx = (py * bw + px) * 4;
           data[idx] = rgba[0];
           data[idx + 1] = rgba[1];
           data[idx + 2] = rgba[2];
-          data[idx + 3] = rgba[3];
+          data[idx + 3] = Math.round(rgba[3] * feather);
         }
       }
     }
@@ -8019,36 +8025,49 @@ function renderWeatherOverlay() {
     }
   }
 
-  // Draw clean wind direction arrows (spaced >= 38px apart)
+  // Draw crisp white-haloed wind direction arrows (spaced >= 42px apart)
   const drawnWind = [];
   ctx.save();
-  ctx.strokeStyle = 'rgba(15, 23, 42, 0.62)';
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.62)';
-  ctx.lineWidth = 1.5;
   ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
   for (const [x, y, spd, dirDeg] of windPts) {
-    if (drawnWind.some(([dx, dy]) => (dx - x) * (dx - x) + (dy - y) * (dy - y) < 38 * 38)) continue;
+    if (drawnWind.some(([dx, dy]) => (dx - x) * (dx - x) + (dy - y) * (dy - y) < 42 * 42)) continue;
     drawnWind.push([x, y]);
     // Meteorological wind_direction_10m is "from"; arrow points downwind (+180 deg)
     const rad = ((dirDeg + 180) * Math.PI) / 180;
-    const len = Math.min(18, Math.max(9, 7 + spd * 0.45));
+    const len = Math.min(22, Math.max(13, 11 + spd * 0.55));
     const ux = Math.sin(rad);
     const uy = -Math.cos(rad);
     const x0 = x - ux * (len * 0.5);
     const y0 = y - uy * (len * 0.5);
     const x1 = x + ux * (len * 0.5);
     const y1 = y + uy * (len * 0.5);
+    const ah = 5.5;
+    const a1 = rad + Math.PI * 0.78;
+    const a2 = rad - Math.PI * 0.78;
+    const hx1 = x1 + Math.sin(a1) * ah;
+    const hy1 = y1 - Math.cos(a1) * ah;
+    const hx2 = x1 + Math.sin(a2) * ah;
+    const hy2 = y1 - Math.cos(a2) * ah;
+    // White halo
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 3.6;
     ctx.beginPath();
     ctx.moveTo(x0, y0);
     ctx.lineTo(x1, y1);
     ctx.stroke();
-    const ah = 4.2;
-    const a1 = rad + Math.PI * 0.78;
-    const a2 = rad - Math.PI * 0.78;
+    // Dark slate arrow shaft + head
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.82)';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+    ctx.lineWidth = 1.9;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
     ctx.beginPath();
     ctx.moveTo(x1, y1);
-    ctx.lineTo(x1 + Math.sin(a1) * ah, y1 - Math.cos(a1) * ah);
-    ctx.lineTo(x1 + Math.sin(a2) * ah, y1 - Math.cos(a2) * ah);
+    ctx.lineTo(hx1, hy1);
+    ctx.lineTo(hx2, hy2);
     ctx.closePath();
     ctx.fill();
   }

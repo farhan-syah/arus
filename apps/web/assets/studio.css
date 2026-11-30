@@ -116,7 +116,7 @@ button, input, select, textarea {
 }
 
 /* MapLibre native controls */
-.maplibregl-ctrl-top-right { top: 348px !important; right: 12px !important; }
+.maplibregl-ctrl-top-right { top: 432px !important; right: 12px !important; }
 .maplibregl-ctrl-bottom-left { bottom: 62px !important; left: 12px !important; }
 .maplibregl-ctrl-bottom-right { display: none !important; }
 .maplibregl-ctrl-group {
@@ -2415,11 +2415,12 @@ body.pin-drop-mode .maplibregl-canvas-container {
 }
 .shelter-popup-k { color: #64748b; font-size: 10px; }
 .shelter-popup-v { font-weight: 600; font-family: "JetBrains Mono", monospace; font-size: 11px; }
+.maplibregl-popup { z-index: 40 !important; }
 #arus-weather-canvas {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   pointer-events: none;
-  z-index: 2;
+  z-index: 3;
 }

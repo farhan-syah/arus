@@ -494,6 +494,12 @@ pub struct SpatialRainGrid {
     /// saturation-excess infiltration.
     #[serde(default)]
     pub soil_moisture_init: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wind_speed_kmh: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wind_dir_deg: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weather_code: Vec<Vec<u16>>,
 }
 
 /// Request body for `POST /api/v1/simulations` and `POST /api/v1/compare`.
