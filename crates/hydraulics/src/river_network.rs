@@ -561,7 +561,10 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     start: 0.0,
                     end: total_run_s,
                     rain: vec![0.0; n_2d],
-                    potential_evaporation: vec![5.0e-8; n_2d],
+                    potential_evaporation: active
+                        .iter()
+                        .map(|&is_act| if is_act { 5.0e-8 } else { 0.0 })
+                        .collect(),
                     withdrawal: vec![0.0; n_2d],
                     boundaries: bnd_forcings,
                 }],
