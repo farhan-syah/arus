@@ -396,44 +396,41 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             let flow = FlowState::new(&domain, flow_cells)
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
-            // Open coastal sea-outfall boundaries on active land faces bordering nodata ocean cells
-            // or low coastal domain edges (bed < 3.0 m) so spilled floodplain water drains to sea.
+            // Open coastal sea-outfall boundaries on active low-elevation outer domain edges
+            // (bed < 3.0 m) so spilled coastal floodplain water drains naturally to sea.
             let mut open_faces: Vec<BoundaryFace> = Vec::new();
             for r in 0..rows {
                 for c in 0..cols {
                     let idx = r * cols + c;
-                    if !active[idx] {
+                    if !active[idx] || surf_beds[idx] >= 3.0 {
                         continue;
                     }
-                    let low_coast = surf_beds[idx] < 3.0;
-                    if (c == 0 && low_coast) || (c > 0 && !active[r * cols + (c - 1)]) {
+                    if c == 0 {
                         open_faces.push(BoundaryFace {
                             axis: Axis::X,
-                            column: c,
+                            column: 0,
                             row: r,
                         });
                     }
-                    if (c + 1 == cols && low_coast) || (c + 1 < cols && !active[r * cols + (c + 1)])
-                    {
+                    if c + 1 == cols {
                         open_faces.push(BoundaryFace {
                             axis: Axis::X,
-                            column: c + 1,
+                            column: cols,
                             row: r,
                         });
                     }
-                    if (r == 0 && low_coast) || (r > 0 && !active[(r - 1) * cols + c]) {
+                    if r == 0 {
                         open_faces.push(BoundaryFace {
                             axis: Axis::Y,
                             column: c,
-                            row: r,
+                            row: 0,
                         });
                     }
-                    if (r + 1 == rows && low_coast) || (r + 1 < rows && !active[(r + 1) * cols + c])
-                    {
+                    if r + 1 == rows {
                         open_faces.push(BoundaryFace {
                             axis: Axis::Y,
                             column: c,
-                            row: r + 1,
+                            row: rows,
                         });
                     }
                 }
