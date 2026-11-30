@@ -7864,25 +7864,25 @@ function renderShelterMarkers() {
   }
 }
 
-function ecmwfRain3hRgba(mm3h) {
-  if (mm3h < 0.1) return null;
+function ecmwfRainHrRgba(mmHr) {
+  if (mmHr < 0.1) return null;
   const stops = [
-    [0.1,   42,  95, 172,  80], // light drizzle blue
-    [0.5,   30, 144, 224, 130], // light rain rich blue
+    [0.1,   42,  95, 172,  82], // light drizzle blue
+    [0.5,   30, 144, 224, 132], // light rain sky-blue
     [2.0,   34, 197,  94, 168], // moderate rain emerald
     [5.0,  250, 204,  21, 196], // heavy rain yellow
     [10.0, 239,  68,  68, 218], // intense core red
-    [25.0, 192,  38, 211, 234], // extreme magenta
+    [15.0, 192,  38, 211, 234], // extreme magenta
   ];
-  if (mm3h >= stops[stops.length - 1][0]) {
+  if (mmHr >= stops[stops.length - 1][0]) {
     const s = stops[stops.length - 1];
     return [s[1], s[2], s[3], s[4]];
   }
   for (let i = 0; i < stops.length - 1; i++) {
     const a = stops[i];
     const b = stops[i + 1];
-    if (mm3h <= b[0]) {
-      const k = (mm3h - a[0]) / (b[0] - a[0]);
+    if (mmHr <= b[0]) {
+      const k = (mmHr - a[0]) / (b[0] - a[0]);
       return [
         Math.round(a[1] + k * (b[1] - a[1])),
         Math.round(a[2] + k * (b[2] - a[2])),
@@ -8185,7 +8185,7 @@ function renderWeatherOverlay(force) {
       const uMs = uMin + (rB / 255.0) * uSpan;
       const vMs = vMin + (gB / 255.0) * vSpan;
       const f = bB / 255.0;
-      const mm3h = f * f * tpMax;
+      const mmHr = (f * f * tpMax) / 3.0;
 
       // Exact screen-space velocity scaled calmly by zoom: +u = east (+x), +v = north (-y)
       const spdScale = Math.min(0.15, Math.max(0.05, 0.035 + map.getZoom() * 0.014));
@@ -8193,14 +8193,14 @@ function renderWeatherOverlay(force) {
       uField[gi] = uMs * spdScale;
       vField[gi] = -vMs * spdScale;
 
-      const rgba = ecmwfRain3hRgba(mm3h);
+      const rgba = ecmwfRainHrRgba(mmHr);
       if (rgba) {
         const pi = gi * 4;
         out[pi] = rgba[0];
         out[pi + 1] = rgba[1];
         out[pi + 2] = rgba[2];
         out[pi + 3] = rgba[3];
-        if (mm3h >= 8.0 && (gx % 5 === 0) && (gy % 5 === 0)) {
+        if (mmHr >= 4.0 && (gx % 5 === 0) && (gy % 5 === 0)) {
           stormPts.push([sx, sy]);
         }
       }
@@ -8217,7 +8217,7 @@ function renderWeatherOverlay(force) {
   rctx.drawImage(off, 0, 0, w, h);
   rctx.restore();
 
-  // Compact lightning bolts inside intense convective rain cores (>= 8 mm/3h)
+  // Compact lightning bolts inside intense convective rain cores (>= 4 mm/hr)
   const drawnStorm = [];
   rctx.save();
   rctx.font = '700 11px system-ui, sans-serif';
