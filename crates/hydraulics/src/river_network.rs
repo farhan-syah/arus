@@ -471,7 +471,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
             let fp_domain = domain_from_terrain(&fp_terrain, vec![0.04; n_2d])?;
             let fp_beds = fp_domain.bed();
-            let ga_params = ModifiedGreenAmptParameters::from_si(0.15, 2.0e-6, 0.05)
+            let ga_params = ModifiedGreenAmptParameters::from_si(0.15, 5.0e-7, 0.005)
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
             let land_cells: Vec<LandCell> = active
                 .iter()
