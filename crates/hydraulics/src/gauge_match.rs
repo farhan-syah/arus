@@ -24,6 +24,9 @@ pub struct GaugeDescriptor {
     /// Optional known upstream drainage area at the gauge (km²).
     #[serde(default)]
     pub expected_area_km2: Option<f64>,
+    /// Optional catchment identifier restricting matching to the gauge's own watershed.
+    #[serde(default)]
+    pub catchment_id: Option<String>,
 }
 
 /// Qualitative reliability band derived from the composite matching confidence score.
@@ -188,6 +191,129 @@ pub fn match_gauges_to_network(
         .collect()
 }
 
+/// Strict catchment-constrained on-network gauge matching.
+///
+/// Rejects gauges belonging to a different `catchment_id`, gauges falling outside `catchment_mask`,
+/// and any candidate farther than `max_search_distance_m` (never jumping across drainage divides).
+pub fn match_gauges_to_catchment_network(
+    gauges: &[GaugeDescriptor],
+    network: &ExtractedRiverNetwork,
+    terrain: &TerrainGrid,
+    catchment_id: Option<&str>,
+    catchment_mask: Option<&[bool]>,
+    max_search_distance_m: f64,
+) -> Vec<GaugeMatch> {
+    let grid = terrain.grid();
+    let dx = grid.dx_m;
+    let dy = grid.dy_m;
+    let cols = grid.columns;
+    let rows = grid.rows;
+    let cell_scale = 0.5 * (dx + dy);
+
+    gauges
+        .iter()
+        .map(|g| {
+            let unmatched = || GaugeMatch {
+                gauge_id: g.id.clone(),
+                branch_index: None,
+                branch_id: None,
+                cell_index: None,
+                grid_cell: None,
+                distance_m: f64::INFINITY,
+                elevation_diff_m: None,
+                contributing_area_km2: 0.0,
+                confidence: 0.0,
+                quality: MatchQuality::Unmatched,
+            };
+
+            if let (Some(req), Some(got)) = (catchment_id, g.catchment_id.as_deref())
+                && !req.eq_ignore_ascii_case(got)
+            {
+                return unmatched();
+            }
+            if let Some(mask) = catchment_mask {
+                let gx = (g.x_m / dx).floor() as isize;
+                let gy = (g.y_m / dy).floor() as isize;
+                if gx < 0 || gx >= cols as isize || gy < 0 || gy >= rows as isize {
+                    return unmatched();
+                }
+                let gidx = gy as usize * cols + gx as usize;
+                if gidx >= mask.len() || !mask[gidx] {
+                    return unmatched();
+                }
+            }
+
+            let mut best: Option<(f64, usize, usize, f64, Option<f64>, f64)> = None;
+            for (b_idx, branch) in network.branches.iter().enumerate() {
+                for (c_idx, cell) in branch.cells.iter().enumerate() {
+                    if let Some(mask) = catchment_mask
+                        && (cell.grid_cell >= mask.len() || !mask[cell.grid_cell])
+                    {
+                        continue;
+                    }
+                    let cx = (cell.column as f64 + 0.5) * dx;
+                    let cy = (cell.row as f64 + 0.5) * dy;
+                    let dist_m = (g.x_m - cx).hypot(g.y_m - cy);
+                    if dist_m > max_search_distance_m {
+                        continue;
+                    }
+                    let dist_score = (-dist_m / (2.0 * cell_scale)).exp();
+                    let elev_diff = g
+                        .reference_elevation_m
+                        .map(|ref_z| (cell.floodplain_elevation_m - ref_z).abs());
+                    let elev_score = match elev_diff {
+                        Some(dz) => (-dz / 15.0).exp(),
+                        None => 1.0,
+                    };
+                    let area_km2 = cell.contributing_area_m2 / 1.0e6;
+                    let area_score = match g.expected_area_km2 {
+                        Some(exp_a) if exp_a > 0.0 && area_km2 > 0.0 => {
+                            let log_err = (area_km2 / exp_a).log10().abs();
+                            (-log_err / 0.5).exp()
+                        }
+                        _ => 1.0,
+                    };
+                    let conf = (0.50 * dist_score + 0.30 * area_score + 0.20 * elev_score)
+                        .clamp(0.0, 1.0);
+                    let replace = match best {
+                        None => true,
+                        Some((best_conf, _, _, _, _, _)) => conf > best_conf,
+                    };
+                    if replace {
+                        best = Some((conf, b_idx, c_idx, dist_m, elev_diff, area_km2));
+                    }
+                }
+            }
+
+            match best {
+                Some((confidence, b_idx, c_idx, distance_m, elevation_diff_m, area_km2)) => {
+                    let quality = if confidence >= 0.75 {
+                        MatchQuality::High
+                    } else if confidence >= 0.45 {
+                        MatchQuality::Medium
+                    } else {
+                        MatchQuality::Low
+                    };
+                    let branch = &network.branches[b_idx];
+                    GaugeMatch {
+                        gauge_id: g.id.clone(),
+                        branch_index: Some(b_idx),
+                        branch_id: Some(branch.id.clone()),
+                        cell_index: Some(c_idx),
+                        grid_cell: Some(branch.cells[c_idx].grid_cell),
+                        distance_m,
+                        elevation_diff_m,
+                        contributing_area_km2: area_km2,
+                        confidence,
+                        quality,
+                    }
+                }
+                None => unmatched(),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use arus_domain::{GridSpec, SpatialReference};
@@ -247,6 +373,7 @@ mod tests {
                 y_m: 4_500.0,
                 reference_elevation_m: Some(16.0),
                 expected_area_km2: Some(85.0),
+                catchment_id: None,
             },
             GaugeDescriptor {
                 id: "g_far".to_owned(),
@@ -255,6 +382,7 @@ mod tests {
                 y_m: 50_000.0,
                 reference_elevation_m: None,
                 expected_area_km2: None,
+                catchment_id: None,
             },
         ];
 
@@ -268,5 +396,90 @@ mod tests {
         assert!((eval.observed_anomaly_m - 2.26).abs() < 1e-6);
         assert!((eval.model_anomaly_m - 1.95).abs() < 1e-6);
         assert!((eval.anomaly_error_m - (-0.31)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn strict_catchment_matching_rejects_cross_divide_and_foreign_catchment_gauges() {
+        let cols = 9;
+        let rows = 5;
+        let mut cells = vec![None; cols * rows];
+        let mut mask_a = vec![false; cols * rows];
+        for r in 0..rows {
+            let z_floor = 20.0 - r as f64 * 1.5;
+            for c in 0..cols {
+                let z = if c <= 4 {
+                    z_floor + (c as isize - 1).unsigned_abs() as f64 * 6.0
+                } else {
+                    z_floor + (c as isize - 7).unsigned_abs() as f64 * 6.0
+                };
+                cells[r * cols + c] = Some(z);
+                if c <= 4 {
+                    mask_a[r * cols + c] = true;
+                }
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec { columns: cols, rows, dx_m: 1_000.0, dy_m: 1_000.0 },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "strict-catchment",
+            cells,
+        )
+        .unwrap();
+
+        let cfg = HydraulicGeometryConfig {
+            min_drainage_area_km2: 3.0,
+            catchment_mask: Some(mask_a.clone()),
+            ..HydraulicGeometryConfig::default()
+        };
+        let net = extract_river_network(&terrain, &cfg).unwrap();
+
+        let gauges = vec![
+            // Inside Valley A, right on channel col=1
+            GaugeDescriptor {
+                id: "g_valid".to_owned(),
+                name: "Valley A Gauge".to_owned(),
+                x_m: 1_500.0,
+                y_m: 2_500.0,
+                reference_elevation_m: None,
+                expected_area_km2: None,
+                catchment_id: Some("valley-a".to_owned()),
+            },
+            // Inside Valley A geographically, but tagged to foreign catchment
+            GaugeDescriptor {
+                id: "g_foreign".to_owned(),
+                name: "Foreign Tag".to_owned(),
+                x_m: 1_500.0,
+                y_m: 2_500.0,
+                reference_elevation_m: None,
+                expected_area_km2: None,
+                catchment_id: Some("valley-b".to_owned()),
+            },
+            // Across the ridge in Valley B (col=6)
+            GaugeDescriptor {
+                id: "g_cross_divide".to_owned(),
+                name: "Valley B Gauge".to_owned(),
+                x_m: 6_500.0,
+                y_m: 2_500.0,
+                reference_elevation_m: None,
+                expected_area_km2: None,
+                catchment_id: Some("valley-a".to_owned()),
+            },
+        ];
+
+        let matches = match_gauges_to_catchment_network(
+            &gauges,
+            &net,
+            &terrain,
+            Some("valley-a"),
+            Some(&mask_a),
+            1_500.0,
+        );
+        assert_eq!(matches[0].quality, MatchQuality::High);
+        assert_eq!(matches[1].quality, MatchQuality::Unmatched);
+        assert_eq!(matches[2].quality, MatchQuality::Unmatched);
     }
 }

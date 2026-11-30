@@ -56,13 +56,15 @@ pub use pools::{
 };
 pub use gauge_match::{
     GaugeDescriptor, GaugeMatch, GaugeStageEvaluation, MatchQuality, evaluate_gauge_stage,
-    match_gauges_to_network,
+    match_gauges_to_catchment_network, match_gauges_to_network,
 };
-pub use hand::{HandGrid, compute_hand_grid, project_overbank_to_hand};
+pub use hand::{
+    HandGrid, compute_hand_grid, project_overbank_to_hand, project_overbank_to_hand_connected,
+};
 pub use reach_extract::{
     ChannelGeometryOverride, ExtractedBranch, ExtractedJunction, ExtractedMainstem,
     ExtractedReachCell, ExtractedRiverNetwork, GeometrySourceTier, HydraulicGeometryConfig,
-    extract_mainstem_reach, extract_river_network,
+    aggregate_thalweg_from_fine_dem, extract_mainstem_reach, extract_river_network,
 };
 pub use river_network::{
     BranchCellHydrograph, BranchOutput, BranchReleaseSpec, BranchStageAnchor, FloodplainHotspot,

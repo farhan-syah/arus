@@ -93,6 +93,15 @@ pub struct HydraulicGeometryConfig {
     /// `min_drainage_area_km2` inside the DEM rather than only the single largest outlet basin.
     #[serde(default)]
     pub include_all_outlets: bool,
+    /// Optional per-cell minimum channel thalweg elevation in metres (`len == rows * columns`),
+    /// typically aggregated from high-resolution (`30 m`) DEM data. When supplied, reach valley-floor
+    /// and bed elevations use the thalweg instead of the coarse cell mean.
+    #[serde(default)]
+    pub thalweg_elevation_m: Option<Vec<f64>>,
+    /// Optional per-cell topographic catchment mask (`len == rows * columns`). Cells with `false`
+    /// are treated as inactive nodata during depression filling, D8 routing, and reach extraction.
+    #[serde(default)]
+    pub catchment_mask: Option<Vec<bool>>,
 }
 
 impl Default for HydraulicGeometryConfig {
@@ -114,8 +123,57 @@ impl Default for HydraulicGeometryConfig {
             geometry_overrides: Vec::new(),
             preserved_cells: Vec::new(),
             include_all_outlets: false,
+            thalweg_elevation_m: None,
+            catchment_mask: None,
         }
     }
+}
+
+/// Aggregates a fine-resolution DEM (e.g. `30 m`) onto a coarse solver grid (`coarse_rows x coarse_cols`)
+/// by taking the low `percentile` (`0.0` = exact minimum, e.g. `0.05` = 5th percentile) of valid fine
+/// elevations inside each coarse cell, preserving narrow valley thalwegs without ridge averaging.
+pub fn aggregate_thalweg_from_fine_dem(
+    fine: &TerrainGrid,
+    coarse_rows: usize,
+    coarse_cols: usize,
+    percentile: f64,
+) -> Result<Vec<f64>> {
+    if coarse_rows == 0 || coarse_cols == 0 {
+        return Err(ModelError::InvalidInput(
+            "coarse_rows and coarse_cols must be positive".to_owned(),
+        ));
+    }
+    if !percentile.is_finite() || !(0.0..=0.5).contains(&percentile) {
+        return Err(ModelError::InvalidInput(
+            "percentile must be finite and within [0.0, 0.5]".to_owned(),
+        ));
+    }
+    let fg = fine.grid();
+    let frows = fg.rows;
+    let fcols = fg.columns;
+    let fcells = fine.cells();
+    let mut buckets: Vec<Vec<f64>> = vec![Vec::new(); coarse_rows * coarse_cols];
+    for r in 0..frows {
+        let cr = ((r * coarse_rows) / frows).min(coarse_rows - 1);
+        for c in 0..fcols {
+            if let Some(z) = fcells[r * fcols + c] {
+                if z.is_finite() {
+                    let cc = ((c * coarse_cols) / fcols).min(coarse_cols - 1);
+                    buckets[cr * coarse_cols + cc].push(z);
+                }
+            }
+        }
+    }
+    let mut out = vec![f64::NAN; coarse_rows * coarse_cols];
+    for (idx, mut vals) in buckets.into_iter().enumerate() {
+        if vals.is_empty() {
+            continue;
+        }
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let k = ((vals.len() - 1) as f64 * percentile).round() as usize;
+        out[idx] = vals[k.min(vals.len() - 1)];
+    }
+    Ok(out)
 }
 
 /// Extracted geometric and hydrologic attributes for one 1D mainstem cell.
@@ -215,7 +273,38 @@ pub fn extract_mainstem_reach(
     let cols = grid.columns;
     let rows = grid.rows;
     let n = cols * rows;
-    let raw = terrain.cells();
+    if let Some(ref mask) = config.catchment_mask {
+        if mask.len() != n {
+            return Err(ModelError::InvalidInput(format!(
+                "catchment_mask length {} does not match terrain cell count {n}",
+                mask.len()
+            )));
+        }
+    }
+    if let Some(ref th) = config.thalweg_elevation_m {
+        if th.len() != n {
+            return Err(ModelError::InvalidInput(format!(
+                "thalweg_elevation_m length {} does not match terrain cell count {n}",
+                th.len()
+            )));
+        }
+    }
+    let raw_terrain = terrain.cells();
+    let raw: Vec<Option<f64>> = (0..n)
+        .map(|idx| {
+            let in_mask = config.catchment_mask.as_ref().map_or(true, |m| m[idx]);
+            if !in_mask {
+                return None;
+            }
+            let z_dem = raw_terrain[idx]?;
+            let z_use = config
+                .thalweg_elevation_m
+                .as_ref()
+                .and_then(|th| th[idx].is_finite().then_some(th[idx]))
+                .map_or(z_dem, |zt| zt.min(z_dem));
+            Some(z_use)
+        })
+        .collect();
     let cell_area_m2 = grid.dx_m * grid.dy_m;
     let diag_m = grid.dx_m.hypot(grid.dy_m);
 
@@ -574,7 +663,22 @@ pub fn extract_river_network(
     let cols = grid.columns;
     let rows = grid.rows;
     let n = cols * rows;
-    let raw = terrain.cells();
+    let raw_terrain = terrain.cells();
+    let raw: Vec<Option<f64>> = (0..n)
+        .map(|idx| {
+            let in_mask = config.catchment_mask.as_ref().map_or(true, |m| m[idx]);
+            if !in_mask {
+                return None;
+            }
+            let z_dem = raw_terrain[idx]?;
+            let z_use = config
+                .thalweg_elevation_m
+                .as_ref()
+                .and_then(|th| th[idx].is_finite().then_some(th[idx]))
+                .map_or(z_dem, |zt| zt.min(z_dem));
+            Some(z_use)
+        })
+        .collect();
     let filled = main.filled_elevation_m;
     let area_m2 = main.contributing_area_m2;
     let cell_area_m2 = grid.dx_m * grid.dy_m;
@@ -1142,5 +1246,146 @@ mod tests {
                 .any(|c| c.grid_cell == head_cell),
             "preserved headwater cell must be included in extracted network"
         );
+    }
+
+    #[test]
+    fn v_valley_thalweg_preserves_channel_bed_and_avoids_ridge_averaging() {
+        // Fine 30 m DEM: narrow V-valley channel at row=15 (z=80 m sloping gently east to 75 m)
+        // flanked by 300 m steep mountain ridges.
+        let fcols = 40;
+        let frows = 30;
+        let mut fcells = vec![None; fcols * frows];
+        for r in 0..frows {
+            let dist_from_ch = (r as isize - 15).unsigned_abs() as f64;
+            for c in 0..fcols {
+                let z_ch = 80.0 - 0.12 * c as f64;
+                let z = if dist_from_ch <= 1.0 {
+                    z_ch
+                } else {
+                    (z_ch + 20.0 * dist_from_ch).min(300.0)
+                };
+                fcells[r * fcols + c] = Some(z);
+            }
+        }
+        let fine = TerrainGrid::new(
+            GridSpec { columns: fcols, rows: frows, dx_m: 30.0, dy_m: 30.0 },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "v-valley-fine",
+            fcells,
+        )
+        .unwrap();
+
+        // Coarse 4x3 grid (~300 m cells): cell-mean averages ridge walls to >170 m,
+        // while thalweg aggregation preserves the true ~80 m channel floor.
+        let ccols = 4;
+        let crows = 3;
+        let mut mean_cells = vec![None; ccols * crows];
+        for cr in 0..crows {
+            for cc in 0..ccols {
+                let mut sum = 0.0;
+                let mut cnt = 0usize;
+                for r in (cr * frows / crows)..((cr + 1) * frows / crows) {
+                    for c in (cc * fcols / ccols)..((cc + 1) * fcols / ccols) {
+                        if let Some(z) = fine.cells()[r * fcols + c] {
+                            sum += z;
+                            cnt += 1;
+                        }
+                    }
+                }
+                mean_cells[cr * ccols + cc] = Some(sum / cnt as f64);
+            }
+        }
+        let coarse = TerrainGrid::new(
+            GridSpec { columns: ccols, rows: crows, dx_m: 1_000.0, dy_m: 1_000.0 },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "v-valley-coarse",
+            mean_cells,
+        )
+        .unwrap();
+
+        let thalweg = aggregate_thalweg_from_fine_dem(&fine, crows, ccols, 0.0).unwrap();
+        let cfg_mean = HydraulicGeometryConfig {
+            min_drainage_area_km2: 2.0,
+            ..HydraulicGeometryConfig::default()
+        };
+        let cfg_thalweg = HydraulicGeometryConfig {
+            min_drainage_area_km2: 2.0,
+            thalweg_elevation_m: Some(thalweg),
+            ..HydraulicGeometryConfig::default()
+        };
+        let net_mean = extract_river_network(&coarse, &cfg_mean).unwrap();
+        let net_thalweg = extract_river_network(&coarse, &cfg_thalweg).unwrap();
+
+        let head_mean = net_mean.branches[0].cells[0].floodplain_elevation_m;
+        let head_thalweg = net_thalweg.branches[0].cells[0].floodplain_elevation_m;
+        assert!(head_mean > 120.0, "coarse mean should be inflated by ridges, got {head_mean}");
+        assert!(
+            (head_thalweg - 79.0).abs() < 3.0,
+            "thalweg must preserve true ~80m valley floor, got {head_thalweg}"
+        );
+    }
+
+    #[test]
+    fn catchment_mask_isolates_parallel_valleys_and_prevents_cross_divide_bleed() {
+        let cols = 9;
+        let rows = 5;
+        let mut cells = vec![None; cols * rows];
+        let mut mask_valley_a = vec![false; cols * rows];
+        for r in 0..rows {
+            let z_floor = 20.0 - r as f64 * 1.5;
+            for c in 0..cols {
+                let z = if c <= 4 {
+                    z_floor + (c as isize - 1).unsigned_abs() as f64 * 6.0
+                } else {
+                    z_floor + (c as isize - 7).unsigned_abs() as f64 * 6.0
+                };
+                cells[r * cols + c] = Some(z);
+                if c <= 4 {
+                    mask_valley_a[r * cols + c] = true;
+                }
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec { columns: cols, rows, dx_m: 1_000.0, dy_m: 1_000.0 },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "parallel-valleys-mask",
+            cells,
+        )
+        .unwrap();
+
+        let cfg = HydraulicGeometryConfig {
+            min_drainage_area_km2: 3.0,
+            include_all_outlets: true,
+            catchment_mask: Some(mask_valley_a),
+            ..HydraulicGeometryConfig::default()
+        };
+        let net = extract_river_network(&terrain, &cfg).unwrap();
+        assert!(!net.branches.is_empty());
+        for b in &net.branches {
+            for cell in &b.cells {
+                assert!(
+                    cell.column <= 4,
+                    "masked extraction must not include Valley B cell col={}",
+                    cell.column
+                );
+            }
+        }
+        for r in 0..rows {
+            for c in 5..cols {
+                assert!(net.cell_to_branch[r * cols + c].is_none());
+            }
+        }
     }
 }

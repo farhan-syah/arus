@@ -192,6 +192,46 @@ pub fn project_overbank_to_hand(hand: &HandGrid, drain_overbank_m: &[(usize, f64
     depth
 }
 
+/// Projects 1D overbank flood depths onto the `HAND` grid with strict 8-connected hydraulic
+/// flood-fill from active overbank drainage cells. Isolated low depressions behind levees or
+/// ridges that are not contiguous with a flooded channel remain dry (`0.0`).
+pub fn project_overbank_to_hand_connected(
+    hand: &HandGrid,
+    drain_overbank_m: &[(usize, f64)],
+) -> Vec<f32> {
+    let cols = hand.columns;
+    let rows = hand.rows;
+    let n = cols * rows;
+    let cand = project_overbank_to_hand(hand, drain_overbank_m);
+    let mut visited = vec![false; n];
+    let mut queue = std::collections::VecDeque::new();
+    for &(d_idx, h_over) in drain_overbank_m {
+        if d_idx < n && h_over.is_finite() && h_over > 0.0 && cand[d_idx] > 0.0 && !visited[d_idx] {
+            visited[d_idx] = true;
+            queue.push_back(d_idx);
+        }
+    }
+    let mut out = vec![0.0_f32; n];
+    while let Some(idx) = queue.pop_front() {
+        out[idx] = cand[idx];
+        let r = idx / cols;
+        let c = idx % cols;
+        for &(dc, dr, _) in &D8_OFFSETS {
+            let nc = c as isize + dc;
+            let nr = r as isize + dr;
+            if nc < 0 || nc >= cols as isize || nr < 0 || nr >= rows as isize {
+                continue;
+            }
+            let nidx = nr as usize * cols + nc as usize;
+            if !visited[nidx] && cand[nidx] > 0.0 {
+                visited[nidx] = true;
+                queue.push_back(nidx);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use arus_domain::{GridSpec, SpatialReference};
@@ -257,5 +297,25 @@ mod tests {
             assert_eq!(depth[r * cols + 6], 0.0, "ridge must isolate Valley B");
             assert_eq!(depth[r * cols + 7], 0.0, "ridge must isolate Valley B");
         }
+    }
+
+    #[test]
+    fn connected_hand_blocks_isolated_pit_behind_levee() {
+        // 1D row of 5 cells: col=0 is channel (HAND=0), col=1 is floodplain (HAND=1),
+        // col=2 is levee crest (HAND=5), col=3 is low pit behind levee (HAND=0.5, draining to col=0).
+        let hand = HandGrid {
+            columns: 4,
+            rows: 1,
+            hand_m: vec![Some(0.0), Some(1.0), Some(5.0), Some(0.5)],
+            nearest_drain_cell: vec![Some(0), Some(0), Some(0), Some(0)],
+        };
+        let overbank = vec![(0usize, 3.0_f64)];
+        let raw = project_overbank_to_hand(&hand, &overbank);
+        let conn = project_overbank_to_hand_connected(&hand, &overbank);
+        assert!(raw[3] > 2.0, "unconnected HAND floods behind levee");
+        assert!((conn[0] - 3.0).abs() < 1e-5);
+        assert!((conn[1] - 2.0).abs() < 1e-5);
+        assert_eq!(conn[2], 0.0, "levee crest stays dry");
+        assert_eq!(conn[3], 0.0, "disconnected pit behind levee must stay dry");
     }
 }
