@@ -371,11 +371,11 @@ fn StudioShell() -> Element {
                 div { id: "weather-legend", class: "weather-legend hidden",
                     div { class: "weather-bar" }
                     div { class: "legend-ticks",
-                        span { "0.2" }
-                        span { "2" }
-                        span { "3.5" }
-                        span { "7" }
-                        span { "10+ mm/hr" }
+                        span { "0" }
+                        span { "0.6" }
+                        span { "6" }
+                        span { "15" }
+                        span { "30+ mm/hr" }
                     }
                     div { id: "weather-legend-note", class: "legend-note", "Global rain (mm/hr) · Wind flow · ⚡" }
                 }

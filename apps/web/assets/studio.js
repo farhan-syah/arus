@@ -7894,27 +7894,27 @@ function renderShelterMarkers() {
 }
 
 function ecmwfRainHrRgba(mmHr) {
-  if (mmHr < 0.08) return null;
+  const v = Math.max(0, mmHr);
   const stops = [
-    [0.08,  60, 116, 160,   0], // transparent edge (zero-rain stays clear)
-    [0.2,   60, 116, 160, 132], // 0.6 mm/3h: light rain steel-blue
-    [2.0,   59, 161, 161, 162], // 6 mm/3h: steady blue-teal bucket
-    [2.67,  59, 161,  61, 182], // 8 mm/3h: moderate rain green
-    [3.33, 130, 161,  59, 198], // 10 mm/3h: yellow-green
-    [5.0,  161, 161,  59, 212], // 15 mm/3h: heavy rain olive-yellow
-    [6.67, 161,  59,  59, 224], // 20 mm/3h: intense crimson
-    [10.33,161,  59, 161, 236], // 31 mm/3h: extreme magenta
-    [16.67,168, 168, 168, 244], // 50 mm/3h: extreme silver-white core
+    [0.0,  111, 111, 111,  85],
+    [0.6,   60, 116, 160, 165],
+    [6.0,   59, 161, 161, 185],
+    [8.0,   59, 161,  61, 205],
+    [10.0, 130, 161,  59, 215],
+    [15.0, 161, 161,  59, 225],
+    [20.0, 161,  59,  59, 232],
+    [31.0, 161,  59, 161, 240],
+    [50.0, 168, 168, 168, 245],
   ];
-  if (mmHr >= stops[stops.length - 1][0]) {
+  if (v >= stops[stops.length - 1][0]) {
     const s = stops[stops.length - 1];
     return [s[1], s[2], s[3], s[4]];
   }
   for (let i = 0; i < stops.length - 1; i++) {
     const a = stops[i];
     const b = stops[i + 1];
-    if (mmHr <= b[0]) {
-      const k = (mmHr - a[0]) / (b[0] - a[0]);
+    if (v <= b[0]) {
+      const k = (v - a[0]) / (b[0] - a[0]);
       return [
         Math.round(a[1] + k * (b[1] - a[1])),
         Math.round(a[2] + k * (b[2] - a[2])),
