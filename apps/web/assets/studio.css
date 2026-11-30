@@ -2381,9 +2381,9 @@ body.pin-drop-mode .maplibregl-canvas-container {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: transform 0.14s ease;
 }
-.shelter-pin:hover { transform: scale(1.16); }
+.shelter-pin svg { transition: transform 0.12s ease; }
+.shelter-pin:hover svg { transform: scale(1.15); }
 .shelter-pin.cap-ok { background: #0d9488; }
 .shelter-pin.cap-warn { background: #d97706; }
 .shelter-pin.cap-crit { background: #dc2626; }

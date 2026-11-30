@@ -7900,7 +7900,32 @@ const wxAnim = {
   particles: [],
   rafId: null,
   lastKey: '',
+  moving: false,
+  moveRef: null,     // { lng, lat, zoom, originX, originY }
 };
+
+function resetWeatherTransform() {
+  if (wxAnim.rainCanvas) wxAnim.rainCanvas.style.transform = '';
+  if (wxAnim.windCanvas) wxAnim.windCanvas.style.transform = '';
+}
+
+function applyWeatherMoveTransform() {
+  if (!map || !wxAnim.moveRef || !overlayState.showWeather) return;
+  const { lng, lat, zoom, originX, originY } = wxAnim.moveRef;
+  const cur = map.project([lng, lat]);
+  const scale = Math.pow(2, map.getZoom() - zoom);
+  const dx = cur.x - originX;
+  const dy = cur.y - originY;
+  const tf = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px) scale(${scale.toFixed(4)})`;
+  if (wxAnim.rainCanvas) {
+    wxAnim.rainCanvas.style.transformOrigin = `${originX.toFixed(1)}px ${originY.toFixed(1)}px`;
+    wxAnim.rainCanvas.style.transform = tf;
+  }
+  if (wxAnim.windCanvas) {
+    wxAnim.windCanvas.style.transformOrigin = `${originX.toFixed(1)}px ${originY.toFixed(1)}px`;
+    wxAnim.windCanvas.style.transform = tf;
+  }
+}
 
 function ensureWeatherCanvases() {
   if (!map) return null;
@@ -7916,8 +7941,26 @@ function ensureWeatherCanvases() {
     wcv.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:4;';
     container.appendChild(wcv);
     wxAnim.windCanvas = wcv;
-    map.on('move', () => renderWeatherOverlay(true));
-    map.on('resize', () => renderWeatherOverlay(true));
+    map.on('movestart', () => {
+      if (!overlayState.showWeather) return;
+      wxAnim.moving = true;
+      const c = map.getCenter();
+      const pt = map.project([c.lng, c.lat]);
+      wxAnim.moveRef = { lng: c.lng, lat: c.lat, zoom: map.getZoom(), originX: pt.x, originY: pt.y };
+    });
+    map.on('move', () => {
+      if (wxAnim.moving) applyWeatherMoveTransform();
+    });
+    map.on('moveend', () => {
+      wxAnim.moving = false;
+      wxAnim.moveRef = null;
+      resetWeatherTransform();
+      if (overlayState.showWeather) renderWeatherOverlay(true);
+    });
+    map.on('resize', () => {
+      resetWeatherTransform();
+      renderWeatherOverlay(true);
+    });
   }
   return wxAnim;
 }
@@ -7938,6 +7981,11 @@ function startWindLoop() {
   const step = () => {
     if (!overlayState.showWeather || !wxAnim.field || !wxAnim.windCanvas) {
       wxAnim.rafId = null;
+      return;
+    }
+    if (wxAnim.moving) {
+      // Hold existing particles frozen on the basemap during drag/zoom
+      wxAnim.rafId = requestAnimationFrame(step);
       return;
     }
     const { gw, gh, u, v, w, h } = wxAnim.field;
