@@ -64,7 +64,8 @@ pub use reach_extract::{
 };
 pub use river_network::{
     BranchCellHydrograph, BranchOutput, BranchReleaseSpec, FloodplainHotspot,
-    RiverNetworkCheckpoint, RiverNetworkReport, RiverNetworkSpec, run_river_network,
+    RiverNetworkCheckpoint, RiverNetworkReport, RiverNetworkSpec, SurfaceFrameSnapshot,
+    run_river_network,
 };
 pub use river_reach::{
     ReachCellOutput, ReachCellSpec, RiverReachAquiferReport, RiverReachAquiferSpec,

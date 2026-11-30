@@ -74,6 +74,10 @@ pub struct RiverNetworkSpec {
     /// floodplain state directly for fast incremental stepping.
     #[serde(default)]
     pub initial_checkpoint: Option<RiverNetworkCheckpoint>,
+    /// Optional stride (in run steps) for recording 2D surface inundation frames
+    /// (`depth_m`, `vx_m_per_s`, `vy_m_per_s`) in [`RiverNetworkReport::surface_frames`].
+    #[serde(default)]
+    pub surface_frame_stride_steps: Option<usize>,
 }
 
 /// Prescribed controlled release (e.g. dam spillway or barrage outflow) at one network node.
@@ -135,6 +139,15 @@ pub struct FloodplainHotspot {
     pub depth_m: f64,
 }
 
+/// Time-stamped 2D surface inundation frame combining floodplain depth and overbank channel excess.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceFrameSnapshot {
+    pub time_s: f64,
+    pub depth_m: Vec<f32>,
+    pub vx_m_per_s: Vec<f32>,
+    pub vy_m_per_s: Vec<f32>,
+}
+
 /// Aggregate report emitted by [`run_river_network`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RiverNetworkReport {
@@ -163,6 +176,8 @@ pub struct RiverNetworkReport {
     pub floodplain_hotspots: Vec<FloodplainHotspot>,
     #[serde(default)]
     pub hydrographs: Vec<BranchCellHydrograph>,
+    #[serde(default)]
+    pub surface_frames: Vec<SurfaceFrameSnapshot>,
     pub final_checkpoint: RiverNetworkCheckpoint,
     pub branches: Vec<BranchOutput>,
 }
@@ -630,6 +645,58 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         })
         .collect();
 
+    let mut surface_frames: Vec<SurfaceFrameSnapshot> = Vec::new();
+    let frame_stride = spec.surface_frame_stride_steps.filter(|&s| s >= 1);
+    let capture_surface_frame = |t_s: f64, engines: &[BranchEngine]| -> Result<SurfaceFrameSnapshot> {
+        let mut depth_m = vec![0.0_f32; n_2d];
+        let mut vx_m_per_s = vec![0.0_f32; n_2d];
+        let mut vy_m_per_s = vec![0.0_f32; n_2d];
+        for (b_idx, eng) in engines.iter().enumerate() {
+            let st = match eng {
+                BranchEngine::Channel(r) => r.state().map_err(|e| ModelError::Engine(e.to_string()))?,
+                BranchEngine::CoupledTrunk { batch, reach_id } => {
+                    let surf = batch
+                        .surface()
+                        .state()
+                        .map_err(|e| ModelError::Engine(e.to_string()))?;
+                    for (idx, cell) in surf.cells().iter().enumerate() {
+                        let h = cell.h.max(0.0);
+                        if (h as f32) > depth_m[idx] {
+                            depth_m[idx] = h as f32;
+                            if h > 1e-4 {
+                                vx_m_per_s[idx] = (cell.qx / h) as f32;
+                                vy_m_per_s[idx] = (cell.qy / h) as f32;
+                            }
+                        }
+                    }
+                    batch
+                        .reach(reach_id)
+                        .ok_or_else(|| ModelError::Engine("missing trunk reach".to_owned()))?
+                        .state()
+                        .map_err(|e| ModelError::Engine(e.to_string()))?
+                }
+            };
+            for (c_idx, ec) in spec.network.branches[b_idx].cells.iter().enumerate() {
+                if let Some(cs) = st.get(c_idx) {
+                    let stage = cs.stage_m.unwrap_or(ec.spec.bed_elevation_m);
+                    let overbank = (stage - surf_beds[ec.spec.aquifer_cell]).max(0.0) as f32;
+                    if overbank > depth_m[ec.spec.aquifer_cell] {
+                        depth_m[ec.spec.aquifer_cell] = overbank;
+                    }
+                }
+            }
+        }
+        Ok(SurfaceFrameSnapshot {
+            time_s: t_s,
+            depth_m,
+            vx_m_per_s,
+            vy_m_per_s,
+        })
+    };
+    if frame_stride.is_some() {
+        surface_frames.push(capture_surface_frame(0.0, &engines)?);
+    }
+
     for step_idx in 0..n_steps {
         // 1. Advance the shared 2D unconfined aquifer and route hillslope exfiltration.
         total_infiltration_m3 += spec.run_infiltration_m[step_idx]
@@ -830,6 +897,13 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                 }
             }
         }
+
+        if let Some(stride) = frame_stride {
+            if (step_idx + 1) % stride == 0 || step_idx + 1 == n_steps {
+                let t_now = (step_idx + 1) as f64 * dt;
+                surface_frames.push(capture_surface_frame(t_now, &engines)?);
+            }
+        }
     }
 
     let aquifer_final_storage_m3: f64 = coupler
@@ -1003,6 +1077,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         floodplain_max_depth_m,
         floodplain_hotspots,
         hydrographs,
+        surface_frames,
         final_checkpoint,
         branches: branch_outputs,
     })
@@ -1096,12 +1171,15 @@ mod tests {
             probe_cells: vec![(0, 0)],
             controlled_releases: Vec::new(),
             initial_checkpoint: None,
+            surface_frame_stride_steps: Some(2),
         };
 
         let report = run_river_network(&spec).expect("multi-branch network run succeeds");
         assert!((report.accepted_time_s - 4.0 * 3_600.0).abs() < 1e-6);
         assert_eq!(report.hydrographs.len(), 1);
         assert_eq!(report.hydrographs[0].stages_m.len(), 4);
+        assert_eq!(report.surface_frames.len(), 3);
+        assert_eq!(report.surface_frames[0].depth_m.len(), n_2d);
         assert!(report.max_branch_residual_m3 < 1e-2);
         assert!(report.total_outlet_outflow_m3 > 0.0);
         assert!(
