@@ -367,6 +367,7 @@ fn StudioShell() -> Element {
                 }
                 button { id: "btn-sv-close", class: "btn btn-xs", "aria-label": "Close site verdict", "✕" }
             }
+            div { id: "sv-coords", class: "sv-coords", title: "Click to copy coordinates", "" }
             div { id: "sv-summary", class: "sv-summary", "" }
             div { id: "sv-stats", class: "mini-stats" }
             div { class: "sv-actions",

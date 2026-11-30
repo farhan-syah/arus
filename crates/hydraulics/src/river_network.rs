@@ -501,7 +501,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     } else {
                         0.0
                     };
-                    slope <= 0.01
+                    slope <= 0.002
                 })
                 .map(|(i, ec)| {
                     let c = &ec.spec;

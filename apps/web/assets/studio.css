@@ -1539,6 +1539,18 @@ body.has-forecast-bar .site-verdict {
   align-items: center;
   gap: 8px;
 }
+.sv-coords {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--ink-3, #64748b);
+  margin: -4px 0 4px;
+  user-select: all;
+  cursor: pointer;
+}
+.sv-coords:hover {
+  color: var(--ink-1, #0f172a);
+}
 .sv-summary {
   font-size: 12px;
   line-height: 1.45;

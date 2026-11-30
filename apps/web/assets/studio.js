@@ -2109,6 +2109,22 @@ function renderSiteVerdict(isFrameTick = false) {
     state.verdictMarker = m;
   };
 
+  const coordText = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+  const svCoordsEl = $('sv-coords');
+  if (svCoordsEl) {
+    svCoordsEl.textContent = coordText;
+    svCoordsEl.onclick = () => {
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(coordText).then(() => {
+          svCoordsEl.textContent = `${coordText} · Copied`;
+          setTimeout(() => {
+            if (svCoordsEl.textContent.startsWith(coordText)) svCoordsEl.textContent = coordText;
+          }, 1200);
+        }).catch(() => {});
+      }
+    };
+  }
+
   if (!hit || !hit.active) {
     if (!isFrameTick) $('sv-title').textContent = `${lat.toFixed(4)}°, ${lon.toFixed(4)}°`;
     $('sv-badge').className = 'lm-badge low';
