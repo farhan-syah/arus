@@ -2415,6 +2415,8 @@ body.pin-drop-mode .maplibregl-canvas-container {
 }
 .shelter-popup-k { color: #64748b; font-size: 10px; }
 .shelter-popup-v { font-weight: 600; font-family: "JetBrains Mono", monospace; font-size: 11px; }
+.maplibregl-marker { z-index: 10; }
+.maplibregl-control-container { position: relative; z-index: 15 !important; }
 .maplibregl-popup { z-index: 40 !important; }
 #arus-weather-canvas {
   position: absolute;
@@ -2422,5 +2424,5 @@ body.pin-drop-mode .maplibregl-canvas-container {
   width: 100%;
   height: 100%;
   pointer-events: none;
-  z-index: 3;
+  z-index: 1;
 }

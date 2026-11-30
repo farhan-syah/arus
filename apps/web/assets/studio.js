@@ -7942,7 +7942,7 @@ function ensureWeatherCanvases() {
     wxAnim.rainCanvas = rcv;
     const wcv = document.createElement('canvas');
     wcv.id = 'arus-wind-canvas';
-    wcv.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:4;';
+    wcv.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:2;';
     container.appendChild(wcv);
     wxAnim.windCanvas = wcv;
     map.on('movestart', () => {
