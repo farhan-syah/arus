@@ -377,7 +377,7 @@ fn StudioShell() -> Element {
                         span { "10" }
                         span { "20+ mm/h" }
                     }
-                    div { class: "legend-note", "Arus QPF rain · Wind arrows · ⚡ Storms" }
+                    div { class: "legend-note", "Arus QPF rain · Wind flow · ⚡ Storms" }
                 }
             }
         }
