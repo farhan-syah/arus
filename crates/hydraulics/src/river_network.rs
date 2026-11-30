@@ -433,9 +433,9 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     continue;
                 }
                 let z_surf = surf_beds[c.aquifer_cell];
-                // Bare-earth bankfull estimate without ad-hoc offset inflation.
+                // Bare-earth bankfull estimate calibrated to monsoon river channel capacity.
                 let bare_bank_m =
-                    c.bed_elevation_m + (c.initial_depth_m / 0.45).clamp(2.2, 5.0);
+                    c.bed_elevation_m + (c.initial_depth_m / 0.30).clamp(3.2, 7.5);
                 let eff_surf_m = z_surf.min(bare_bank_m).max(c.bed_elevation_m + 0.5);
                 fp_cells_opt[c.aquifer_cell] = Some(eff_surf_m);
                 let mut crest_m = eff_surf_m.max(c.bed_elevation_m + c.initial_depth_m + 0.35);
@@ -502,7 +502,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
             let fp_domain = domain_from_terrain(&fp_terrain, vec![0.04; n_2d])?;
             let fp_beds = fp_domain.bed();
-            let ga_params = ModifiedGreenAmptParameters::from_si(0.15, 5.0e-7, 0.005)
+            let ga_params = ModifiedGreenAmptParameters::from_si(0.15, 1.2e-6, 0.005)
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
             let land_cells: Vec<LandCell> = active
                 .iter()
@@ -822,7 +822,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     continue;
                 }
                 if let Some(cs) = st.get(ci) {
-                    let bankfull_d = (c.initial_depth_m / 0.45).clamp(2.2, 5.0);
+                    let bankfull_d = (c.initial_depth_m / 0.30).clamp(3.2, 7.5);
                     let over = (cs.depth_m - bankfull_d).max(0.0) as f32;
                     if over >= 0.05 {
                         channel_overbank_m.push((c.aquifer_cell, over));
