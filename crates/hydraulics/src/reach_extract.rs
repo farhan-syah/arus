@@ -84,6 +84,11 @@ pub struct HydraulicGeometryConfig {
     /// Optional per-cell physical geometry and datum overrides, applied by highest priority tier.
     #[serde(default)]
     pub geometry_overrides: Vec<ChannelGeometryOverride>,
+    /// Optional 2D DEM cell indices (e.g. monitored gauges, dams, critical settlements) whose
+    /// downstream drainage path must be preserved in the extracted river network regardless of
+    /// `min_drainage_area_km2`.
+    #[serde(default)]
+    pub preserved_cells: Vec<usize>,
 }
 
 impl Default for HydraulicGeometryConfig {
@@ -103,6 +108,7 @@ impl Default for HydraulicGeometryConfig {
             min_bed_drop_m: 0.02,
             outlet_cell: None,
             geometry_overrides: Vec::new(),
+            preserved_cells: Vec::new(),
         }
     }
 }
@@ -628,12 +634,25 @@ pub fn extract_river_network(
         }
     }
 
-    // Stream cells are watershed cells meeting the drainage area threshold (plus the outlet).
+    // Stream cells are watershed cells meeting the drainage area threshold (plus the outlet)
+    // and the downstream drainage paths of any caller-preserved feature cells (e.g. headwater gauges).
     let min_area_m2 = config.min_drainage_area_km2 * 1.0e6;
     let mut is_stream = vec![false; n];
     for idx in 0..n {
         if in_watershed[idx] && (area_m2[idx] >= min_area_m2 || idx == outlet) {
             is_stream[idx] = true;
+        }
+    }
+    for &pcell in &config.preserved_cells {
+        if pcell < n && in_watershed[pcell] {
+            let mut cur = pcell;
+            while !is_stream[cur] {
+                is_stream[cur] = true;
+                match flow_dir[cur] {
+                    Some(down) if in_watershed[down] => cur = down,
+                    _ => break,
+                }
+            }
         }
     }
 
@@ -1052,5 +1071,63 @@ mod tests {
         assert!((matched.spec.width_m - 125.0).abs() < 1e-6);
         assert!((matched.spec.manning_n - 0.028).abs() < 1e-6);
         assert!((matched.bankfull_depth_m - 4.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preserved_headwater_cells_extend_network_below_area_threshold() {
+        let cols = 10;
+        let rows = 5;
+        let mut cells = vec![None; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let z = 30.0 - 2.5 * c as f64 + 3.0 * (r as f64 - 2.0).abs();
+                cells[r * cols + c] = Some(z.max(1.0));
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: cols,
+                rows,
+                dx_m: 1_000.0,
+                dy_m: 1_000.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "preserved-headwater-test",
+            cells,
+        )
+        .unwrap();
+
+        let head_cell = 2 * cols; // col=0, row=2 (area = 1 km2, well below 30 km2 threshold)
+        let cfg_without = HydraulicGeometryConfig {
+            min_drainage_area_km2: 30.0,
+            ..HydraulicGeometryConfig::default()
+        };
+        let net_without = extract_river_network(&terrain, &cfg_without).unwrap();
+        assert!(
+            !net_without
+                .branches
+                .iter()
+                .flat_map(|b| &b.cells)
+                .any(|c| c.grid_cell == head_cell)
+        );
+
+        let cfg_with = HydraulicGeometryConfig {
+            min_drainage_area_km2: 30.0,
+            preserved_cells: vec![head_cell],
+            ..HydraulicGeometryConfig::default()
+        };
+        let net_with = extract_river_network(&terrain, &cfg_with).unwrap();
+        assert!(
+            net_with
+                .branches
+                .iter()
+                .flat_map(|b| &b.cells)
+                .any(|c| c.grid_cell == head_cell),
+            "preserved headwater cell must be included in extracted network"
+        );
     }
 }

@@ -63,7 +63,7 @@ pub use reach_extract::{
     extract_mainstem_reach, extract_river_network,
 };
 pub use river_network::{
-    BranchOutput, RiverNetworkReport, RiverNetworkSpec, run_river_network,
+    BranchOutput, FloodplainHotspot, RiverNetworkReport, RiverNetworkSpec, run_river_network,
 };
 pub use river_reach::{
     ReachCellOutput, ReachCellSpec, RiverReachAquiferReport, RiverReachAquiferSpec,

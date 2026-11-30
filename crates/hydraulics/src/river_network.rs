@@ -74,6 +74,16 @@ pub struct BranchOutput {
     pub final_cells: Vec<ReachCellOutput>,
 }
 
+/// Wet 2D floodplain cell recorded for spatial inundation auditing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FloodplainHotspot {
+    pub grid_cell: usize,
+    pub column: usize,
+    pub row: usize,
+    pub bed_elevation_m: f64,
+    pub depth_m: f64,
+}
+
 /// Aggregate report emitted by [`run_river_network`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RiverNetworkReport {
@@ -98,6 +108,8 @@ pub struct RiverNetworkReport {
     pub floodplain_wet_cells: usize,
     #[serde(default)]
     pub floodplain_max_depth_m: f64,
+    #[serde(default)]
+    pub floodplain_hotspots: Vec<FloodplainHotspot>,
     pub branches: Vec<BranchOutput>,
 }
 
@@ -622,6 +634,8 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
     let mut total_floodplain_to_channel_m3 = 0.0;
     let mut floodplain_wet_cells = 0usize;
     let mut floodplain_max_depth_m = 0.0f64;
+    let mut floodplain_hotspots: Vec<FloodplainHotspot> = Vec::new();
+    let cols = grid.columns;
     let mut accepted_time_s = 0.0;
 
     for (b_idx, branch) in spec.network.branches.iter().enumerate() {
@@ -653,14 +667,23 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     .surface()
                     .state()
                     .map_err(|e| ModelError::Engine(e.to_string()))?;
-                for cell in surf.cells() {
+                for (cell_idx, cell) in surf.cells().iter().enumerate() {
                     if cell.h >= 0.05 {
                         floodplain_wet_cells += 1;
+                        floodplain_hotspots.push(FloodplainHotspot {
+                            grid_cell: cell_idx,
+                            column: cell_idx % cols,
+                            row: cell_idx / cols,
+                            bed_elevation_m: surf_beds[cell_idx],
+                            depth_m: cell.h,
+                        });
                     }
                     if cell.h > floodplain_max_depth_m {
                         floodplain_max_depth_m = cell.h;
                     }
                 }
+                floodplain_hotspots.sort_by(|a, b| b.depth_m.total_cmp(&a.depth_m));
+                floodplain_hotspots.truncate(25);
                 let res = batch
                     .ledger()
                     .map_err(|e| ModelError::Engine(e.to_string()))?
@@ -734,6 +757,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         total_floodplain_to_channel_m3,
         floodplain_wet_cells,
         floodplain_max_depth_m,
+        floodplain_hotspots,
         branches: branch_outputs,
     })
 }
