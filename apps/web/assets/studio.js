@@ -2689,6 +2689,7 @@ async function loadAllPrecomputedLiveBasins(primaryBasinId) {
     renderSecondaryLiveOverlays(true);
     refreshAlertsAndBeacons();
     updateLiveMetrics();
+    if (typeof renderWeatherOverlay === 'function') renderWeatherOverlay();
   } catch (_) {}
 }
 
@@ -7799,6 +7800,10 @@ function clearShelterMarkers() {
   overlayState.shelterMarkers = [];
 }
 
+function _escShelter(s) {
+  return String(s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
 function renderShelterMarkers() {
   clearShelterMarkers();
   const cntEl = $('ov-shelters-count');
@@ -7830,11 +7835,11 @@ function renderShelterMarkers() {
     el.title = `${p.name || 'Relief Center'} (${occ})`;
     el.innerHTML = roofSvg;
 
-    const name = escapeHtml(String(p.name || 'Relief Center'));
-    const area = escapeHtml([p.mukim, p.daerah, p.negeri].filter(Boolean).join(', '));
-    const hazard = escapeHtml(String(p.bencana || p.hazard || 'Flood'));
+    const name = _escShelter(p.name || 'Relief Center');
+    const area = _escShelter([p.mukim, p.daerah, p.negeri].filter(Boolean).join(', '));
+    const hazard = _escShelter(p.bencana || p.hazard || 'Flood');
     const capStr = Number.isFinite(capPct) && capPct > 0 ? `${Math.round(capPct)}%` : '—';
-    const updStr = updated ? `Updated ${escapeHtml(updated.replace('T', ' ').replace('Z', ' UTC'))}` : '';
+    const updStr = updated ? `Updated ${_escShelter(updated.replace('T', ' ').replace('Z', ' UTC'))}` : '';
     const html = `
       <div class="shelter-popup">
         <div class="shelter-popup-title">${name}</div>
@@ -7918,14 +7923,19 @@ function renderWeatherOverlay() {
   const hrIdx = Math.max(0, Math.min(119, Math.round(frameT / 3600)));
 
   const sources = [];
-  if (state.context && state.context.spatial_rain_grid && state.context.wgs84_bounds) {
-    sources.push(state.context);
-  }
-  if (state.secondaryBasins) {
-    for (const ov of Object.values(state.secondaryBasins)) {
-      if (ov && ov.context && ov.context.spatial_rain_grid && ov.context.wgs84_bounds) {
-        sources.push(ov.context);
+  if (state.liveOverlays && typeof state.liveOverlays.values === 'function') {
+    for (const ov of state.liveOverlays.values()) {
+      const b = ov?.grid?.metadata?.wgs84_bounds;
+      if (ov && ov.rainGrid && Array.isArray(b) && b.length === 4) {
+        sources.push({ spatial_rain_grid: ov.rainGrid, wgs84_bounds: b });
       }
+    }
+  }
+  if (!sources.length) {
+    const srg = state.serverContext?.context?.spatial_rain_grid || state.spatialRainGrid;
+    const b = state.serverContext?.context?.wgs84_bounds || state.grid?.metadata?.wgs84_bounds;
+    if (srg && Array.isArray(b) && b.length === 4) {
+      sources.push({ spatial_rain_grid: srg, wgs84_bounds: b });
     }
   }
   if (!sources.length) return;
