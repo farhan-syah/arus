@@ -89,6 +89,10 @@ pub struct HydraulicGeometryConfig {
     /// `min_drainage_area_km2`.
     #[serde(default)]
     pub preserved_cells: Vec<usize>,
+    /// When `true`, `extract_network` includes all independent coastal/boundary watersheds meeting
+    /// `min_drainage_area_km2` inside the DEM rather than only the single largest outlet basin.
+    #[serde(default)]
+    pub include_all_outlets: bool,
 }
 
 impl Default for HydraulicGeometryConfig {
@@ -109,6 +113,7 @@ impl Default for HydraulicGeometryConfig {
             outlet_cell: None,
             geometry_overrides: Vec::new(),
             preserved_cells: Vec::new(),
+            include_all_outlets: false,
         }
     }
 }
@@ -623,9 +628,18 @@ pub fn extract_river_network(
         .map(|c| c.grid_cell)
         .ok_or_else(|| ModelError::InvalidInput("empty extracted network".to_owned()))?;
 
-    // Mark cells that belong to the outlet's watershed.
+    // Mark cells that belong to the outlet's watershed (or all independent boundary outlets
+    // meeting `min_drainage_area_km2` when `include_all_outlets` is enabled).
+    let min_area_m2 = config.min_drainage_area_km2 * 1.0e6;
     let mut in_watershed = vec![false; n];
     in_watershed[outlet] = true;
+    if config.include_all_outlets {
+        for &(_, idx) in &active_cells {
+            if flow_dir[idx].is_none() && area_m2[idx] >= min_area_m2 {
+                in_watershed[idx] = true;
+            }
+        }
+    }
     for &(_, idx) in active_cells.iter().rev() {
         if let Some(down) = flow_dir[idx] {
             if in_watershed[down] {
@@ -636,7 +650,6 @@ pub fn extract_river_network(
 
     // Stream cells are watershed cells meeting the drainage area threshold (plus the outlet)
     // and the downstream drainage paths of any caller-preserved feature cells (e.g. headwater gauges).
-    let min_area_m2 = config.min_drainage_area_km2 * 1.0e6;
     let mut is_stream = vec![false; n];
     for idx in 0..n {
         if in_watershed[idx] && (area_m2[idx] >= min_area_m2 || idx == outlet) {
