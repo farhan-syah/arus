@@ -1315,12 +1315,12 @@ function colorForDepth(h) {
   if (h < cut) return null;
   const fade = Math.min(1, (h - cut) / 0.04);
   const stops = [
-    [cut,   165, 243, 252, 145], // #a5f3fc pale aqua (shallow >= cut)
-    [0.30,   34, 211, 238, 190], // #22d3ee vivid cyan (0.30 m shallow)
-    [0.60,   37,  99, 235, 224], // #2563eb royal blue (0.60 m significant)
-    [1.20,  124,  58, 237, 238], // #7c3aed vivid violet (1.20 m deep)
-    [2.40,   88,  28, 135, 246], // #581c87 dark violet (2.40 m very deep)
-    [4.00,   46,  16, 101, 252], // #2e1065 extreme deep (4.00 m+)
+    [cut,   103, 232, 249, 150], // #67e8f9 (0%: shallow >= cut)
+    [0.30,    6, 182, 212, 192], // #06b6d4 (20%: 0.30 m shallow)
+    [0.60,   37,  99, 235, 224], // #2563eb (40%: 0.60 m significant)
+    [1.20,   99,  56, 238, 238], // #6338ee (60%: 1.20 m deep)
+    [2.40,   82,  28, 164, 246], // #521ca4 (80%: 2.40 m very deep)
+    [4.00,   41,   7,  72, 252], // #290748 (100%: 4.00 m+ extreme)
   ];
   if (h >= stops[stops.length - 1][0]) {
     const last = stops[stops.length - 1];
@@ -3933,7 +3933,7 @@ function setLayer(layer) {
   const note = $('legend-note');
   const cut = state.displayPrefs.depthCutoffM || 0.06;
   if (layer === 'depth') {
-    bar.style.background = 'linear-gradient(90deg, #a5f3fc 0%, #22d3ee 20%, #2563eb 45%, #7c3aed 70%, #581c87 88%, #2e1065 100%)';
+    bar.style.background = 'linear-gradient(90deg, #67e8f9 0%, #06b6d4 20%, #2563eb 40%, #6338ee 60%, #521ca4 80%, #290748 100%)';
     ticks.innerHTML = `<span>${fmtDepth(cut, 2)}</span><span>${fmtDepth(0.5, 1)}</span><span>${fmtDepth(1.2, 1)}</span><span>${fmtDepth(2.5, 1)}+</span>`;
     note.textContent = `Flood depth above ground. Depths below ${Math.round(cut * 100)} cm hidden.`;
   } else if (layer === 'velocity') {
