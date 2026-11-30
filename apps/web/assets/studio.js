@@ -352,6 +352,7 @@ function initMap() {
     style: getBasemapStyle(state.basemap),
     center: [state.center.lon, state.center.lat],
     zoom: Math.min(state.initZoom, state.profile === 'public' ? 15.5 : 17.5),
+    minZoom: 1.8,
     maxZoom: state.profile === 'public' ? 15.5 : 17.5,
     pitch: state.initPitch,
     bearing: state.initBearing,
@@ -8186,10 +8187,11 @@ function renderWeatherOverlay(force) {
       const f = bB / 255.0;
       const mm3h = f * f * tpMax;
 
-      // Exact screen-space velocity: +u = east (+x), +v = north (-y)
+      // Exact screen-space velocity scaled calmly by zoom: +u = east (+x), +v = north (-y)
+      const spdScale = Math.min(0.15, Math.max(0.05, 0.035 + map.getZoom() * 0.014));
       const gi = gy * gw + gx;
-      uField[gi] = uMs * 0.22;
-      vField[gi] = -vMs * 0.22;
+      uField[gi] = uMs * spdScale;
+      vField[gi] = -vMs * spdScale;
 
       const rgba = ecmwfRain3hRgba(mm3h);
       if (rgba) {
