@@ -317,6 +317,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
     let mut coupled_init_reaches: Vec<(String, ChannelInitialState)> = Vec::new();
     let mut coupled_bank_links: Vec<SurfaceChannelLink> = Vec::new();
     let mut linked_surface_cells: HashSet<usize> = HashSet::new();
+    let mut fp_cells_opt: Vec<Option<f64>> = spec.terrain.cells().to_vec();
     let cols = grid.columns;
     let rows = grid.rows;
     for (b_idx, branch) in spec.network.branches.iter().enumerate() {
@@ -396,7 +397,13 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     continue;
                 }
                 let z_surf = surf_beds[c.aquifer_cell];
-                let crest_m = z_surf.max(c.bed_elevation_m + c.initial_depth_m + 0.25);
+                // Cap canopy-biased DEM bank elevation conservatively to bare-earth bankfull + 0.5 m
+                // so normal/low-Danger flows stay in-bank while genuine extreme surges can overbank.
+                let bare_bank_m =
+                    c.bed_elevation_m + (c.initial_depth_m / 0.45).clamp(2.5, 5.5) + 0.5;
+                let eff_surf_m = z_surf.min(bare_bank_m).max(c.bed_elevation_m + 0.5);
+                fp_cells_opt[c.aquifer_cell] = Some(eff_surf_m);
+                let crest_m = eff_surf_m.max(c.bed_elevation_m + c.initial_depth_m + 0.35);
                 coupled_bank_links.push(SurfaceChannelLink {
                     id: format!("bank-{}", c.id),
                     surface_cell: c.aquifer_cell,
@@ -446,6 +453,15 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
 
     let mut coupled_batch: Option<SurfaceChannelBatch<ReferenceRuntime>> =
         if !coupled_reaches.is_empty() {
+            let fp_terrain = TerrainGrid::new(
+                spec.terrain.grid(),
+                spec.terrain.reference().clone(),
+                spec.terrain.source_provenance(),
+                fp_cells_opt,
+            )
+            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+            let fp_domain = domain_from_terrain(&fp_terrain, vec![0.04; n_2d])?;
+            let fp_beds = fp_domain.bed();
             let ga_params = ModifiedGreenAmptParameters::from_si(0.15, 2.0e-6, 0.05)
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
             let land_cells: Vec<LandCell> = active
@@ -458,7 +474,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     }
                 })
                 .collect();
-            let land = LandModel::new(&domain, land_cells)
+            let land = LandModel::new(&fp_domain, land_cells)
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
             let soil = SoilState::initialized(&land)
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
@@ -496,7 +512,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     }
                 })
                 .collect();
-            let flow = FlowState::new(&domain, flow_cells)
+            let flow = FlowState::new(&fp_domain, flow_cells)
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
             // Open coastal sea-outfall boundaries on active low-elevation outer domain edges
@@ -505,7 +521,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             for r in 0..rows {
                 for c in 0..cols {
                     let idx = r * cols + c;
-                    if !active[idx] || surf_beds[idx] >= 3.0 {
+                    if !active[idx] || fp_beds[idx] >= 3.0 {
                         continue;
                     }
                     if c == 0 {
@@ -541,7 +557,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             let (boundaries, bnd_forcings) = if open_faces.is_empty() {
                 (BoundaryConditions::impermeable_walls(), Vec::new())
             } else {
-                let bnds = BoundaryConditions::with_open_faces(&domain, open_faces.clone())
+                let bnds = BoundaryConditions::with_open_faces(&fp_domain, open_faces.clone())
                     .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
                 let forcings = open_faces
                     .into_iter()
@@ -555,7 +571,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                 (bnds, forcings)
             };
             let surf_forcing = ForcingSchedule::new(
-                &domain,
+                &fp_domain,
                 &boundaries,
                 vec![ForcingInterval {
                     start: 0.0,
@@ -573,7 +589,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
 
             let setup = SurfaceChannelSetup {
                 surface: SolverSetup {
-                    domain: domain.clone(),
+                    domain: fp_domain.clone(),
                     land,
                     boundaries,
                     forcing: surf_forcing,
