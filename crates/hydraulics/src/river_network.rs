@@ -60,6 +60,21 @@ pub struct RiverNetworkSpec {
     /// broad-crested bank weirs (`SurfaceChannelBatch`) so overbank flow spills onto the 2D grid.
     #[serde(default)]
     pub enable_trunk_floodplain_spill: bool,
+    /// Optional `(branch_index, cell_index)` probes whose per-step stage and discharge hydrographs
+    /// are recorded in [`RiverNetworkReport::hydrographs`].
+    #[serde(default)]
+    pub probe_cells: Vec<(usize, usize)>,
+}
+
+/// Time-series stage and discharge hydrograph recorded at one probed network cell.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchCellHydrograph {
+    pub branch_index: usize,
+    pub cell_index: usize,
+    pub cell_id: String,
+    pub times_s: Vec<f64>,
+    pub stages_m: Vec<f64>,
+    pub discharges_m3_per_s: Vec<f64>,
 }
 
 /// Hydraulic summary for one branch in a completed multi-branch network run.
@@ -110,6 +125,8 @@ pub struct RiverNetworkReport {
     pub floodplain_max_depth_m: f64,
     #[serde(default)]
     pub floodplain_hotspots: Vec<FloodplainHotspot>,
+    #[serde(default)]
+    pub hydrographs: Vec<BranchCellHydrograph>,
     pub branches: Vec<BranchOutput>,
 }
 
@@ -446,6 +463,21 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
     let mut total_junction_transfer_m3 = 0.0;
     let mut total_infiltration_m3 = 0.0;
     let mut total_root_zone_et_m3 = 0.0;
+    let mut hydrographs: Vec<BranchCellHydrograph> = spec
+        .probe_cells
+        .iter()
+        .filter_map(|&(b_idx, c_idx)| {
+            let cell = spec.network.branches.get(b_idx)?.cells.get(c_idx)?;
+            Some(BranchCellHydrograph {
+                branch_index: b_idx,
+                cell_index: c_idx,
+                cell_id: cell.spec.id.clone(),
+                times_s: Vec::with_capacity(n_steps),
+                stages_m: Vec::with_capacity(n_steps),
+                discharges_m3_per_s: Vec::with_capacity(n_steps),
+            })
+        })
+        .collect();
 
     for step_idx in 0..n_steps {
         // 1. Advance the shared 2D unconfined aquifer and route hillslope exfiltration.
@@ -616,6 +648,29 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                 }
             }
         }
+
+        // Record hourly hydrograph samples at requested probe cells.
+        if !hydrographs.is_empty() {
+            let t_now = (step_idx + 1) as f64 * dt;
+            for h in &mut hydrographs {
+                let state = match &engines[h.branch_index] {
+                    BranchEngine::Channel(r) => r.state(),
+                    BranchEngine::CoupledTrunk { batch, reach_id } => batch
+                        .reach(reach_id)
+                        .ok_or_else(|| ModelError::Engine("missing trunk reach".to_owned()))?
+                        .state(),
+                }
+                .map_err(|e| ModelError::Engine(e.to_string()))?;
+                if let Some(st) = state.get(h.cell_index) {
+                    let bed = spec.network.branches[h.branch_index].cells[h.cell_index]
+                        .spec
+                        .bed_elevation_m;
+                    h.times_s.push(t_now);
+                    h.stages_m.push(st.stage_m.unwrap_or(bed));
+                    h.discharges_m3_per_s.push(st.discharge_m3_per_s);
+                }
+            }
+        }
     }
 
     let aquifer_final_storage_m3: f64 = coupler
@@ -758,6 +813,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         floodplain_wet_cells,
         floodplain_max_depth_m,
         floodplain_hotspots,
+        hydrographs,
         branches: branch_outputs,
     })
 }
@@ -847,10 +903,13 @@ mod tests {
             junction_sync_dt_s: None,
             downstream_stage_series_m: None,
             enable_trunk_floodplain_spill: false,
+            probe_cells: vec![(0, 0)],
         };
 
         let report = run_river_network(&spec).expect("multi-branch network run succeeds");
         assert!((report.accepted_time_s - 4.0 * 3_600.0).abs() < 1e-6);
+        assert_eq!(report.hydrographs.len(), 1);
+        assert_eq!(report.hydrographs[0].stages_m.len(), 4);
         assert!(report.max_branch_residual_m3 < 1e-2);
         assert!(report.total_outlet_outflow_m3 > 0.0);
         assert!(
