@@ -2205,7 +2205,7 @@ function renderSiteVerdict(isFrameTick = false) {
   const peakDisp = isFlooded ? fmtDepth(rawPeakM, 2) : `< ${Math.round(cut * 100)} cm`;
   const padBtn = $('btn-sv-raise');
   if (padBtn) padBtn.style.display = state.profile === 'public' ? 'none' : '';
-  const globalRain = (overlayState.showWeather && typeof sampleGlobalRainMmHr === 'function')
+  const globalRain = (typeof sampleGlobalRainMmHr === 'function')
     ? sampleGlobalRainMmHr(lon, lat)
     : null;
   const pointRain = (globalRain !== null && Number.isFinite(globalRain))
@@ -3212,6 +3212,35 @@ function sampleRainGridInBounds(rainGrid, bBounds, vBounds, frameIdx, frameCount
 }
 
 function computeViewportAvgRainMmHr() {
+  if (map && typeof sampleGlobalRainMmHr === 'function') {
+    if (!wxAnim.meta) {
+      if (typeof ensureGlobalWeatherMeta === 'function') ensureGlobalWeatherMeta();
+    } else {
+      const stepH = pickGlobalStepH(wxAnim.meta);
+      if (!wxAnim.stepCache.has(stepH)) {
+        if (typeof ensureGlobalWeatherStep === 'function') ensureGlobalWeatherStep(stepH);
+      } else {
+        const vb = map.getBounds();
+        const w = vb.getWest(), e = vb.getEast(), s = Math.max(-85, vb.getSouth()), n = Math.min(85, vb.getNorth());
+        const nx = 9, ny = 7;
+        const geom = state.boundaryGeoJson || null;
+        let sum = 0, cnt = 0, allSum = 0, allCnt = 0;
+        for (let j = 0; j < ny; j++) {
+          const lat = s + ((j + 0.5) / ny) * (n - s);
+          for (let i = 0; i < nx; i++) {
+            const lon = w + ((i + 0.5) / nx) * (e - w);
+            const v = sampleGlobalRainMmHr(lon, lat);
+            if (v !== null && Number.isFinite(v)) {
+              allSum += v; allCnt++;
+              if (!geom || pointInGeom(lon, lat, geom)) { sum += v; cnt++; }
+            }
+          }
+        }
+        if (cnt > 0) return sum / cnt;
+        if (allCnt > 0) return allSum / allCnt;
+      }
+    }
+  }
   const nFrames = state.frames.length;
   const fIdx = Math.min(state.frameIdx, Math.max(0, nFrames - 1));
   const usePeakEnv = Boolean(state.envelopeMode);
@@ -8084,7 +8113,13 @@ async function ensureGlobalWeatherMeta() {
     }
   } catch (_) {}
   wxAnim.metaLoading = false;
-  if (wxAnim.meta && overlayState.showWeather) renderWeatherOverlay(true);
+  if (wxAnim.meta) {
+    if (overlayState.showWeather) renderWeatherOverlay(true);
+    else {
+      const stepH = pickGlobalStepH(wxAnim.meta);
+      if (!wxAnim.stepCache.has(stepH)) ensureGlobalWeatherStep(stepH);
+    }
+  }
   return wxAnim.meta;
 }
 
@@ -8109,6 +8144,10 @@ async function ensureGlobalWeatherStep(stepH) {
   } catch (_) {}
   wxAnim.stepLoading.delete(stepH);
   if (overlayState.showWeather) renderWeatherOverlay(true);
+  const rainEl = $('lm-rain');
+  if (rainEl && typeof computeViewportAvgRainMmHr === 'function') {
+    rainEl.textContent = fmtRain(computeViewportAvgRainMmHr(), 1);
+  }
 }
 
 function pickGlobalStepH(meta) {
@@ -8340,4 +8379,8 @@ function renderWeatherOverlay(force) {
     wctx.clearRect(0, 0, w, h);
   }
   startWindLoop();
+  const rainEl = $('lm-rain');
+  if (rainEl && typeof computeViewportAvgRainMmHr === 'function') {
+    rainEl.textContent = fmtRain(computeViewportAvgRainMmHr(), 1);
+  }
 }
