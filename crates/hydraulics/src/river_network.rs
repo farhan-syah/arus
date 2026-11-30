@@ -401,10 +401,10 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     continue;
                 }
                 let z_surf = surf_beds[c.aquifer_cell];
-                // Cap canopy-biased DEM bank elevation conservatively to bare-earth bankfull + 0.5 m
-                // so normal/low-Danger flows stay in-bank while genuine extreme surges can overbank.
+                // Cap canopy-biased DEM bank elevation conservatively to bare-earth bankfull + 1.2 m
+                // so normal/engineered urban channels stay in-bank while genuine extreme surges overbank.
                 let bare_bank_m =
-                    c.bed_elevation_m + (c.initial_depth_m / 0.45).clamp(2.5, 5.5) + 0.5;
+                    c.bed_elevation_m + (c.initial_depth_m / 0.45).clamp(2.5, 5.5) + 1.2;
                 let eff_surf_m = z_surf.min(bare_bank_m).max(c.bed_elevation_m + 0.5);
                 fp_cells_opt[c.aquifer_cell] = Some(eff_surf_m);
                 let mut crest_m = eff_surf_m.max(c.bed_elevation_m + c.initial_depth_m + 0.35);
@@ -579,10 +579,13 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     .collect();
                 (bnds, forcings)
             };
+            // Combined available-water-limited recession sink (evaporation + sub-grid valley/storm
+            // drainage = ~7.2 mm/hr, plus 1.8 mm/hr infiltration = ~21.6 cm/day when wet, 0 when dry).
             let evap_vec: Vec<f64> = active
                 .iter()
-                .map(|&is_act| if is_act { 5.0e-8 } else { 0.0 })
+                .map(|&is_act| if is_act { 2.0e-6 } else { 0.0 })
                 .collect();
+            let drain_vec = vec![0.0; n_2d];
             let surf_intervals: Vec<ForcingInterval> =
                 if let Some(rain_steps) = &spec.run_surface_rain_m_per_s {
                     if rain_steps.len() == n_steps {
@@ -610,7 +613,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                                     end: (si + 1) as f64 * spec.run_dt_s,
                                     rain: rain_masked,
                                     potential_evaporation: evap_vec.clone(),
-                                    withdrawal: vec![0.0; n_2d],
+                                    withdrawal: drain_vec.clone(),
                                     boundaries: bnd_forcings.clone(),
                                 }
                             })
@@ -621,7 +624,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                             end: total_run_s,
                             rain: vec![0.0; n_2d],
                             potential_evaporation: evap_vec,
-                            withdrawal: vec![0.0; n_2d],
+                            withdrawal: drain_vec,
                             boundaries: bnd_forcings,
                         }]
                     }
@@ -631,7 +634,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                         end: total_run_s,
                         rain: vec![0.0; n_2d],
                         potential_evaporation: evap_vec,
-                        withdrawal: vec![0.0; n_2d],
+                        withdrawal: drain_vec,
                         boundaries: bnd_forcings,
                     }]
                 };
