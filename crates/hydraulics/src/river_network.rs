@@ -651,37 +651,20 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         let mut depth_m = vec![0.0_f32; n_2d];
         let mut vx_m_per_s = vec![0.0_f32; n_2d];
         let mut vy_m_per_s = vec![0.0_f32; n_2d];
-        for (b_idx, eng) in engines.iter().enumerate() {
-            let st = match eng {
-                BranchEngine::Channel(r) => r.state().map_err(|e| ModelError::Engine(e.to_string()))?,
-                BranchEngine::CoupledTrunk { batch, reach_id } => {
-                    let surf = batch
-                        .surface()
-                        .state()
-                        .map_err(|e| ModelError::Engine(e.to_string()))?;
-                    for (idx, cell) in surf.cells().iter().enumerate() {
-                        let h = cell.h.max(0.0);
-                        if (h as f32) > depth_m[idx] {
-                            depth_m[idx] = h as f32;
-                            if h > 1e-4 {
-                                vx_m_per_s[idx] = (cell.qx / h) as f32;
-                                vy_m_per_s[idx] = (cell.qy / h) as f32;
-                            }
+        for eng in engines {
+            if let BranchEngine::CoupledTrunk { batch, .. } = eng {
+                let surf = batch
+                    .surface()
+                    .state()
+                    .map_err(|e| ModelError::Engine(e.to_string()))?;
+                for (idx, cell) in surf.cells().iter().enumerate() {
+                    let h = cell.h.max(0.0);
+                    if (h as f32) > depth_m[idx] {
+                        depth_m[idx] = h as f32;
+                        if h > 1e-4 {
+                            vx_m_per_s[idx] = (cell.qx / h) as f32;
+                            vy_m_per_s[idx] = (cell.qy / h) as f32;
                         }
-                    }
-                    batch
-                        .reach(reach_id)
-                        .ok_or_else(|| ModelError::Engine("missing trunk reach".to_owned()))?
-                        .state()
-                        .map_err(|e| ModelError::Engine(e.to_string()))?
-                }
-            };
-            for (c_idx, ec) in spec.network.branches[b_idx].cells.iter().enumerate() {
-                if let Some(cs) = st.get(c_idx) {
-                    let stage = cs.stage_m.unwrap_or(ec.spec.bed_elevation_m);
-                    let overbank = (stage - surf_beds[ec.spec.aquifer_cell]).max(0.0) as f32;
-                    if overbank > depth_m[ec.spec.aquifer_cell] {
-                        depth_m[ec.spec.aquifer_cell] = overbank;
                     }
                 }
             }
