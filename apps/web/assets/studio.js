@@ -4159,18 +4159,6 @@ function renderForecastSegments() {
   segEl.innerHTML = segs.join('');
 }
 
-function pointInRing(lon, lat, ring) {
-  let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const xi = ring[i][0], yi = ring[i][1];
-    const xj = ring[j][0], yj = ring[j][1];
-    const intersect = ((yi > lat) !== (yj > lat))
-      && (lon < ((xj - xi) * (lat - yi)) / ((yj - yi) || 1e-12) + xi);
-    if (intersect) inside = !inside;
-  }
-  return inside;
-}
-
 function pointInGeom(lon, lat, geom) {
   if (!geom) return true;
   if (geom.type === 'Polygon' && Array.isArray(geom.coordinates?.[0])) {
