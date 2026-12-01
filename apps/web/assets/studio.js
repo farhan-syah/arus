@@ -8999,12 +8999,6 @@ async function bootStudio() {
   requestAnimationFrame(animationLoop);
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', bootStudio);
-} else {
-  bootStudio();
-}
-
 /* ===== Relief Centers (Shelters) + Rain & Wind (Arus QPF) Overlays ===== */
 const overlayState = {
   showShelters: true,
@@ -9807,4 +9801,10 @@ function renderWeatherOverlay(force) {
   if (rainEl && typeof computeViewportAvgRainMmHr === 'function') {
     rainEl.textContent = fmtRain(computeViewportAvgRainMmHr(), 1);
   }
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootStudio);
+} else {
+  bootStudio();
 }
