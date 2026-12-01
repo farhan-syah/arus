@@ -2651,8 +2651,19 @@ async function buildRequestPayload() {
       return Number((mmHr * (0.4 + 1.2 * phase)).toFixed(2));
     });
     spatialGrid = null;
+    state.spanHours = nHours;
     durationS = Math.min(3600, Math.max(360, Math.round((nHours * 3600) / 200)));
+  } else if (sc.mode === 'physics') {
+    const nHours = Math.max(2, targetHours);
+    const rainHr = Math.min(1000, Math.max(0, (sc.rainfallMmHr || 0) * mult));
+    const stormHours = Math.max(1, Math.min(nHours, Math.round((sc.durationS || 3600) >= 1800 ? (sc.durationS / 3600) : 1)));
+    hourlyRain = Array.from({ length: nHours }, (_, h) => (h < stormHours ? Number(rainHr.toFixed(2)) : 0));
+    spatialGrid = null;
+    state.spanHours = nHours;
+    durationS = Math.min(360, Math.max(120, Math.ceil((nHours * 3600) / 180)));
   }
+
+  state.activeSimHourlyRainMm = Array.isArray(hourlyRain) ? hourlyRain.slice() : [];
 
   const nRainHours = Math.max(
     hourlyRain.length,
@@ -3412,6 +3423,17 @@ function sampleRainGridInBounds(rainGrid, bBounds, vBounds, frameIdx, frameCount
 }
 
 function computeViewportAvgRainMmHr() {
+  if (state.profile === 'researcher' && Array.isArray(state.activeSimHourlyRainMm) && state.activeSimHourlyRainMm.length > 0) {
+    const arr = state.activeSimHourlyRainMm;
+    if (state.envelopeMode) {
+      return Math.max(0, ...arr);
+    }
+    const nFrames = Math.max(1, state.frames.length);
+    const fIdx = Math.min(state.frameIdx, nFrames - 1);
+    const frac = nFrames > 1 ? fIdx / (nFrames - 1) : 0;
+    const hIdx = Math.min(arr.length - 1, Math.floor(frac * arr.length));
+    return Math.max(0, Number(arr[hIdx]) || 0);
+  }
   if (map && typeof sampleGlobalRainMmHr === 'function') {
     if (!wxAnim.meta) {
       if (typeof ensureGlobalWeatherMeta === 'function') ensureGlobalWeatherMeta();
@@ -8370,6 +8392,7 @@ function ensureWeatherCanvases() {
   if (!wxAnim.rainCanvas || !wxAnim.rainCanvas.isConnected) {
     const rcv = document.createElement('canvas');
     rcv.id = 'arus-weather-canvas';
+    rcv.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:2;';
     container.appendChild(rcv);
     wxAnim.rainCanvas = rcv;
     const wcv = document.createElement('canvas');
@@ -8587,6 +8610,11 @@ function renderWeatherOverlay(force) {
     wcv.width = w; wcv.height = h;
   }
   const rctx = rcv.getContext('2d');
+  rcv.style.pointerEvents = 'none';
+  wcv.style.pointerEvents = 'none';
+  const simWxOpacity = state.profile === 'researcher' ? '0.40' : '1';
+  rcv.style.opacity = simWxOpacity;
+  wcv.style.opacity = state.profile === 'researcher' ? '0.65' : '1';
   if (!overlayState.showWeather) {
     rctx.clearRect(0, 0, w, h);
     stopWindLoop();
