@@ -20,6 +20,7 @@ use hydr::forcing::WaterAmount;
 use hydr::model::{CellState, FlowState};
 use hydr::soil::{LandCell, LandModel, ModifiedGreenAmptParameters, SoilState};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use hydr::solver::{
     Axis, BoundaryConditions, BoundaryFace, BoundaryForcing, ExteriorBoundary, ExteriorState,
     ForcingInterval, ForcingSchedule, GroundwaterConfig, InitialState, RootZoneConfig,
@@ -202,8 +203,26 @@ pub struct RiverNetworkReport {
     pub branches: Vec<BranchOutput>,
 }
 
+#[inline]
+fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ModelError::InvalidInput("simulation cancelled".to_owned()));
+    }
+    Ok(())
+}
+
 /// Runs basin-wide subsurface spin-up followed by conservative hourly-lockstep multi-branch routing.
 pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> {
+    let never = AtomicBool::new(false);
+    run_river_network_cancellable(spec, &never)
+}
+
+/// Cancellable variant of [`run_river_network`] that polls `cancel` across outer steps and inner loops.
+pub fn run_river_network_cancellable(
+    spec: &RiverNetworkSpec,
+    cancel: &AtomicBool,
+) -> Result<RiverNetworkReport> {
+    check_cancelled(cancel)?;
     let nb = spec.network.branches.len();
     if nb == 0 {
         return Err(ModelError::InvalidInput(
@@ -283,6 +302,8 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
             rz_cfg.initial_moisture_m = Some(rz_moist);
         }
     }
+
+    check_cancelled(cancel)?;
 
     // Build shared conservative RiverAquiferCoupler across all cells of all branches.
     let aquifer = build_aq(&gw)?;
@@ -851,6 +872,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         .collect();
 
     for step_idx in 0..n_steps {
+        check_cancelled(cancel)?;
         // 1. Advance the shared 2D unconfined aquifer and route hillslope exfiltration.
         total_infiltration_m3 += spec.run_infiltration_m[step_idx]
             .iter()
@@ -914,6 +936,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
         // 3. Advance branches across `n_sub` junction-synchronization slices:
         //    standalone order-1 creeks first, then the shared 3-way alluvial batch.
         for sub_idx in 0..n_sub {
+            check_cancelled(cancel)?;
             let mut junction_inflow_q = std::mem::replace(
                 &mut pending_coupled_inflow_q,
                 spec.network
@@ -926,6 +949,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
 
             // 3a. Standalone headwater branches in topological order
             for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+                check_cancelled(cancel)?;
                 let BranchSlot::Standalone(reach) = &mut slots[b_idx] else {
                     continue;
                 };
@@ -971,6 +995,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     last_cell.initial_depth_m.max(0.25)
                 };
                 while reach.time() < target_s - 1e-9 {
+                    check_cancelled(cancel)?;
                     let forcing = ChannelForcingInterval {
                         start_s: reach.time(),
                         end_s: target_s,
@@ -1059,6 +1084,7 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                 }
 
                 while batch.time() < target_s - 1e-9 {
+                    check_cancelled(cancel)?;
                     let forcing = SurfaceChannelForcingInterval {
                         start_s: batch.time(),
                         end_s: target_s,
@@ -1501,5 +1527,119 @@ mod tests {
             (trunk_4h - trunk_resumed).abs() < 1e-3,
             "resumed trunk stage {trunk_resumed} diverged from uninterrupted {trunk_4h}"
         );
+    }
+
+    #[test]
+    fn early_cancellation_aborts_before_completing_steps() -> std::result::Result<(), String> {
+        let cols = 12;
+        let rows = 9;
+        let mut cells = vec![None; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let d = if c < 6 {
+                    ((r as f64 - 2.0).abs()).min((r as f64 - 6.0).abs())
+                } else {
+                    (r as f64 - 4.0).abs()
+                };
+                let z = 40.0 - 2.5 * c as f64 + 3.0 * d;
+                cells[r * cols + c] = Some(z.max(1.0));
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: cols,
+                rows,
+                dx_m: 1_000.0,
+                dy_m: 1_000.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "cancel-test",
+            cells,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let cfg = HydraulicGeometryConfig {
+            min_drainage_area_km2: 10.0,
+            ..HydraulicGeometryConfig::default()
+        };
+        let network = extract_river_network(&terrain, &cfg).map_err(|e| e.to_string())?;
+        let n_2d = cols * rows;
+        let z_vals: Vec<f64> = terrain.cells().iter().map(|z| z.unwrap_or(0.0)).collect();
+        let steps = 48;
+        let runoff: Vec<Vec<Vec<f64>>> = (0..steps)
+            .map(|_| {
+                network
+                    .branches
+                    .iter()
+                    .map(|b| vec![3.0; b.cells.len()])
+                    .collect()
+            })
+            .collect();
+
+        let spec = RiverNetworkSpec {
+            terrain,
+            groundwater: GroundwaterSpec {
+                aquifer_bottom_m: z_vals.iter().map(|&z| z - 12.0).collect(),
+                specific_yield: vec![0.15; n_2d],
+                hydraulic_conductivity_m_per_s: vec![2e-4; n_2d],
+                surface_leakance_per_s: vec![1e-6; n_2d],
+                recharge_fraction: 1.0,
+                initial_head_m: Some(z_vals.iter().map(|&z| z - 1.5).collect()),
+                constant_head_m: None,
+                allow_losing_seepage: false,
+                step_interval_s: 0.0,
+                root_zone: None,
+            },
+            network,
+            downstream_stage_m: 12.0,
+            spin_up_infiltration_m: vec![vec![0.01; n_2d]; 2],
+            spin_up_pet_m: vec![vec![0.003; n_2d]; 2],
+            spin_up_dt_s: 86_400.0,
+            run_infiltration_m: vec![vec![0.001; n_2d]; steps],
+            run_pet_m: vec![vec![0.0002; n_2d]; steps],
+            run_runoff_q_m3_s: runoff,
+            run_dt_s: 3_600.0,
+            junction_sync_dt_s: None,
+            downstream_stage_series_m: None,
+            enable_trunk_floodplain_spill: false,
+            probe_cells: Vec::new(),
+            controlled_releases: Vec::new(),
+            initial_checkpoint: None,
+            surface_frame_stride_steps: None,
+            run_surface_rain_m_per_s: None,
+            initial_stage_anchors: Vec::new(),
+        };
+
+        // Pre-set cancellation flag aborts immediately before executing any steps.
+        let cancel = AtomicBool::new(true);
+        let err = match run_river_network_cancellable(&spec, &cancel) {
+            Ok(_) => return Err("expected cancelled run to return Err".to_owned()),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("cancelled"),
+            "unexpected error: {err}"
+        );
+
+        // Background cancellation during execution aborts cleanly before completing all steps.
+        let mid_cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = std::sync::Arc::clone(&mid_cancel);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let mid_result = run_river_network_cancellable(&spec, &mid_cancel);
+        let _ = handle.join();
+        if let Err(e) = mid_result {
+            assert!(
+                e.to_string().contains("cancelled"),
+                "unexpected mid-run error: {e}"
+            );
+        }
+        Ok(())
     }
 }

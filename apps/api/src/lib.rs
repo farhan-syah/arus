@@ -5,15 +5,18 @@ pub mod context;
 pub mod sim;
 pub mod video;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arus_api_types::{API_SCHEMA_VERSION, ApiLocationOutlook, ApiSourceSummary};
 use arus_assets::Archive;
 use arus_geo::TerrainGrid;
 use arus_hydraulics::{
     ExtractedRiverNetwork, HydraulicGeometryConfig, RiverNetworkReport, RiverNetworkSpec,
-    extract_river_network, run_river_network,
+    extract_river_network, run_river_network_cancellable,
 };
 use arus_ingest::{AccessClass, Catalog, DataClass};
 use arus_storage::{PublishedPointer, RunIndex, RunRecord, RunStore};
@@ -30,14 +33,232 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::config::ServerConfig;
 use crate::context::load_context_async;
 use crate::sim::{
     CompareSimulationsResponse, CreateSimulationRequest, InteractiveStore, JobStore,
-    MAX_BODY_BYTES, RunGridResponse, SimulationJobRecord, SimulationSummaryResponse,
-    export_envelope_csv, export_max_depth_ascii,
+    MAX_BODY_BYTES, MAX_CONCURRENT_SIMS, RunGridResponse, SIM_TIMEOUT_SECS, SimulationJobRecord,
+    SimulationSummaryResponse, export_envelope_csv, export_max_depth_ascii,
 };
+
+const MAX_RIVER_NETWORK_EXTRACT_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RIVER_NETWORK_RUN_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_JOB_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RIVER_NETWORK_STEPS: usize = 168;
+const MAX_RIVER_NETWORK_WORKLOAD: usize = 200_000;
+const RIVER_NETWORK_PERMIT_WAIT_SECS: u64 = 3;
+const WEATHER_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const WEATHER_CACHE_TTL_SECS: u64 = 30 * 60;
+const TELEMETRY_MAX_REQUESTS_PER_WINDOW: usize = 30;
+const TELEMETRY_WINDOW_SECS: u64 = 60;
+const TELEMETRY_MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Debug)]
+struct DecodedWeatherFrame {
+    rgba: Vec<u8>,
+    width: usize,
+    height: usize,
+}
+
+#[derive(Debug)]
+struct WeatherCacheEntry {
+    frame: Arc<DecodedWeatherFrame>,
+    inserted_at: Instant,
+    last_used_seq: u64,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+struct WeatherCacheInner {
+    entries: HashMap<(String, u32), WeatherCacheEntry>,
+    total_bytes: usize,
+    seq: u64,
+}
+
+/// Byte-bounded LRU + TTL cache for decoded global weather PNG frames.
+#[derive(Debug)]
+struct WeatherPointCache {
+    inner: Mutex<WeatherCacheInner>,
+    max_bytes: usize,
+    ttl: Duration,
+}
+
+impl WeatherPointCache {
+    fn new(max_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(WeatherCacheInner {
+                entries: HashMap::new(),
+                total_bytes: 0,
+                seq: 0,
+            }),
+            max_bytes,
+            ttl,
+        }
+    }
+
+    fn get(&self, key: &(String, u32)) -> Option<Arc<DecodedWeatherFrame>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let expired = inner
+            .entries
+            .get(key)
+            .is_some_and(|e| now.duration_since(e.inserted_at) > self.ttl);
+        if expired {
+            if let Some(removed) = inner.entries.remove(key) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
+            }
+            return None;
+        }
+        inner.seq = inner.seq.wrapping_add(1);
+        let seq = inner.seq;
+        let entry = inner.entries.get_mut(key)?;
+        entry.last_used_seq = seq;
+        Some(Arc::clone(&entry.frame))
+    }
+
+    fn insert(&self, key: (String, u32), frame: Arc<DecodedWeatherFrame>) {
+        let bytes = frame.rgba.len();
+        if bytes > self.max_bytes {
+            return;
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+
+        // Purge expired entries first.
+        let expired_keys: Vec<(String, u32)> = inner
+            .entries
+            .iter()
+            .filter(|(_, e)| now.duration_since(e.inserted_at) > self.ttl)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for ek in expired_keys {
+            if let Some(removed) = inner.entries.remove(&ek) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+
+        if let Some(prev) = inner.entries.remove(&key) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(prev.bytes);
+        }
+
+        while inner.total_bytes.saturating_add(bytes) > self.max_bytes {
+            let lru_key = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used_seq)
+                .map(|(k, _)| k.clone());
+            let Some(evict_key) = lru_key else {
+                break;
+            };
+            if let Some(removed) = inner.entries.remove(&evict_key) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+
+        inner.seq = inner.seq.wrapping_add(1);
+        let seq = inner.seq;
+        inner.total_bytes = inner.total_bytes.saturating_add(bytes);
+        inner.entries.insert(
+            key,
+            WeatherCacheEntry {
+                frame,
+                inserted_at: now,
+                last_used_seq: seq,
+                bytes,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_bytes
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+}
+
+#[derive(Debug)]
+struct TelemetryWindow {
+    window_start: Instant,
+    count: usize,
+}
+
+/// In-memory fixed-window rate limiter protecting public client-error telemetry writes.
+#[derive(Debug)]
+struct TelemetryRateLimiter {
+    inner: Mutex<TelemetryWindow>,
+    max_requests: usize,
+    window: Duration,
+}
+
+impl TelemetryRateLimiter {
+    fn new(max_requests: usize, window: Duration) -> Self {
+        Self {
+            inner: Mutex::new(TelemetryWindow {
+                window_start: Instant::now(),
+                count: 0,
+            }),
+            max_requests,
+            window,
+        }
+    }
+
+    fn try_acquire(&self) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        if now.duration_since(inner.window_start) >= self.window {
+            inner.window_start = now;
+            inner.count = 0;
+        }
+        if inner.count >= self.max_requests {
+            return false;
+        }
+        inner.count += 1;
+        true
+    }
+}
+
+fn append_telemetry_line(log_path: &std::path::Path, line: &str, max_bytes: u64) {
+    use std::io::Write;
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let current_len = std::fs::metadata(log_path).map(|m| m.len()).unwrap_or(0);
+    if current_len.saturating_add(line.len() as u64) > max_bytes {
+        let mut rotated_os = log_path.as_os_str().to_os_string();
+        rotated_os.push(".1");
+        let rotated_path = PathBuf::from(rotated_os);
+        let _ = std::fs::rename(log_path, &rotated_path);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
 
 /// Shared state backing the ARUS API router.
 #[derive(Debug, Clone)]
@@ -48,6 +269,10 @@ pub struct ApiState {
     interactive: Arc<InteractiveStore>,
     jobs: Arc<JobStore>,
     config: Arc<ServerConfig>,
+    river_network_semaphore: Arc<Semaphore>,
+    weather_cache: Arc<WeatherPointCache>,
+    telemetry_limiter: Arc<TelemetryRateLimiter>,
+    telemetry_write_lock: Arc<Mutex<()>>,
 }
 
 impl ApiState {
@@ -60,6 +285,16 @@ impl ApiState {
             interactive: Arc::new(InteractiveStore::default()),
             jobs: Arc::new(JobStore::default()),
             config: Arc::new(ServerConfig::default()),
+            river_network_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SIMS)),
+            weather_cache: Arc::new(WeatherPointCache::new(
+                WEATHER_CACHE_MAX_BYTES,
+                Duration::from_secs(WEATHER_CACHE_TTL_SECS),
+            )),
+            telemetry_limiter: Arc::new(TelemetryRateLimiter::new(
+                TELEMETRY_MAX_REQUESTS_PER_WINDOW,
+                Duration::from_secs(TELEMETRY_WINDOW_SECS),
+            )),
+            telemetry_write_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -419,22 +654,7 @@ async fn post_simulation(
     headers: axum::http::HeaderMap,
     Json(request): Json<CreateSimulationRequest>,
 ) -> Result<(StatusCode, Json<SimulationSummaryResponse>), (StatusCode, Json<ErrorResponse>)> {
-    if !state.config.features.allow_simulation {
-        let internal_ok = std::env::var("ARUS_INTERNAL_TOKEN")
-            .ok()
-            .filter(|t| !t.is_empty())
-            .is_some_and(|expected| {
-                headers
-                    .get("x-arus-internal-token")
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|got| got == expected)
-            });
-        if !internal_ok {
-            return Err(forbidden(
-                "Interactive simulation is disabled on this server",
-            ));
-        }
-    }
+    check_simulation_access(&state, &headers)?;
     if request.ascii_dem.is_some() && !state.config.features.allow_byod_dem_upload {
         return Err(forbidden(
             "BYOD ASCII DEM upload is disabled on this server",
@@ -456,13 +676,15 @@ async fn post_simulation(
 
 async fn post_compare(
     State(state): State<ApiState>,
-    Json(request): Json<CreateSimulationRequest>,
+    req: axum::extract::Request,
 ) -> Result<Json<CompareSimulationsResponse>, (StatusCode, Json<ErrorResponse>)> {
+    check_simulation_access(&state, req.headers())?;
     if !state.config.features.allow_interventions {
         return Err(forbidden(
             "terrain interventions are disabled on this server",
         ));
     }
+    let request: CreateSimulationRequest = read_json_body(req, MAX_BODY_BYTES).await?;
     if request.ascii_dem.is_some() && !state.config.features.allow_byod_dem_upload {
         return Err(forbidden(
             "BYOD ASCII DEM upload is disabled on this server",
@@ -540,19 +762,7 @@ fn check_simulation_access(
     state: &ApiState,
     headers: &axum::http::HeaderMap,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    if state.config.features.allow_simulation {
-        return Ok(());
-    }
-    let internal_ok = std::env::var("ARUS_INTERNAL_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty())
-        .is_some_and(|expected| {
-            headers
-                .get("x-arus-internal-token")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|got| got == expected)
-        });
-    if internal_ok {
+    if state.config.features.allow_simulation || has_internal_token(headers) {
         Ok(())
     } else {
         Err(forbidden(
@@ -561,12 +771,38 @@ fn check_simulation_access(
     }
 }
 
+async fn read_json_body<T: serde::de::DeserializeOwned>(
+    req: axum::extract::Request,
+    max_bytes: usize,
+) -> Result<T, (StatusCode, Json<ErrorResponse>)> {
+    let body = axum::body::to_bytes(req.into_body(), max_bytes)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(ErrorResponse {
+                    error: format!("request body exceeds limit: {e}"),
+                }),
+            )
+        })?;
+    serde_json::from_slice(&body).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!("invalid JSON payload: {e}"),
+            }),
+        )
+    })
+}
+
 async fn post_extract_river_network(
     State(state): State<ApiState>,
-    headers: axum::http::HeaderMap,
-    Json(request): Json<ExtractRiverNetworkRequest>,
+    req: axum::extract::Request,
 ) -> Result<Json<ExtractedRiverNetwork>, (StatusCode, Json<ErrorResponse>)> {
-    check_simulation_access(&state, &headers)?;
+    // Reject unauthorized requests BEFORE buffering up to 16 MiB of JSON body.
+    check_simulation_access(&state, req.headers())?;
+    let request: ExtractRiverNetworkRequest =
+        read_json_body(req, MAX_RIVER_NETWORK_EXTRACT_BODY_BYTES).await?;
     let cell_count = request.terrain.cells().len();
     if cell_count > crate::sim::MAX_JOB_CELLS {
         return Err((
@@ -579,20 +815,60 @@ async fn post_extract_river_network(
             }),
         ));
     }
+    let permit = match tokio::time::timeout(
+        Duration::from_secs(RIVER_NETWORK_PERMIT_WAIT_SECS),
+        Arc::clone(&state.river_network_semaphore).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => return Err(internal_error("river-network semaphore closed")),
+        Err(_) => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "server busy: river-network worker capacity exhausted".to_owned(),
+                }),
+            ));
+        }
+    };
+    let timeout_secs = state
+        .config
+        .limits
+        .sim_timeout_secs
+        .clamp(5, SIM_TIMEOUT_SECS);
     let cfg = request.config.unwrap_or_default();
-    let extracted = tokio::task::spawn_blocking(move || extract_river_network(&request.terrain, &cfg))
-        .await
-        .map_err(|e| internal_error(format!("river-network extract join error: {e}")))?
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e.to_string() })))?;
-    Ok(Json(extracted))
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        extract_river_network(&request.terrain, &cfg)
+    });
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), handle).await {
+        Ok(Ok(Ok(extracted))) => Ok(Json(extracted)),
+        Ok(Ok(Err(e))) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )),
+        Ok(Err(e)) => Err(internal_error(format!(
+            "river-network extract join error: {e}"
+        ))),
+        Err(_) => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(ErrorResponse {
+                error: format!("river-network extract timed out after {timeout_secs}s"),
+            }),
+        )),
+    }
 }
 
 async fn post_run_river_network(
     State(state): State<ApiState>,
-    headers: axum::http::HeaderMap,
-    Json(spec): Json<RiverNetworkSpec>,
+    req: axum::extract::Request,
 ) -> Result<Json<RiverNetworkReport>, (StatusCode, Json<ErrorResponse>)> {
-    check_simulation_access(&state, &headers)?;
+    // Reject unauthorized requests BEFORE buffering up to 32 MiB of JSON body.
+    check_simulation_access(&state, req.headers())?;
+    let spec: RiverNetworkSpec = read_json_body(req, MAX_RIVER_NETWORK_RUN_BODY_BYTES).await?;
     let cell_count = spec.terrain.cells().len();
     if cell_count > crate::sim::MAX_INTERACTIVE_CELLS {
         return Err((
@@ -605,11 +881,80 @@ async fn post_run_river_network(
             }),
         ));
     }
-    let report = tokio::task::spawn_blocking(move || run_river_network(&spec))
-        .await
-        .map_err(|e| internal_error(format!("river-network run join error: {e}")))?
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e.to_string() })))?;
-    Ok(Json(report))
+    let steps = spec.run_infiltration_m.len();
+    if steps > MAX_RIVER_NETWORK_STEPS {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(ErrorResponse {
+                error: format!(
+                    "run_infiltration_m length {steps} exceeds maximum {MAX_RIVER_NETWORK_STEPS}"
+                ),
+            }),
+        ));
+    }
+    let total_reach_cells: usize = spec.network.branches.iter().map(|b| b.cells.len()).sum();
+    let workload = total_reach_cells
+        .max(spec.network.branches.len())
+        .saturating_mul(steps);
+    if workload > MAX_RIVER_NETWORK_WORKLOAD {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(ErrorResponse {
+                error: format!(
+                    "river-network workload {workload} exceeds maximum {MAX_RIVER_NETWORK_WORKLOAD}"
+                ),
+            }),
+        ));
+    }
+    let permit = match tokio::time::timeout(
+        Duration::from_secs(RIVER_NETWORK_PERMIT_WAIT_SECS),
+        Arc::clone(&state.river_network_semaphore).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => return Err(internal_error("river-network semaphore closed")),
+        Err(_) => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "server busy: river-network worker capacity exhausted".to_owned(),
+                }),
+            ));
+        }
+    };
+    let timeout_secs = state
+        .config
+        .limits
+        .sim_timeout_secs
+        .clamp(5, SIM_TIMEOUT_SECS);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        run_river_network_cancellable(&spec, &cancel_worker)
+    });
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), handle).await {
+        Ok(Ok(Ok(report))) => Ok(Json(report)),
+        Ok(Ok(Err(e))) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )),
+        Ok(Err(e)) => Err(internal_error(format!(
+            "river-network run join error: {e}"
+        ))),
+        Err(_) => {
+            cancel.store(true, Ordering::Relaxed);
+            Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(ErrorResponse {
+                    error: format!("river-network run timed out after {timeout_secs}s"),
+                }),
+            ))
+        }
+    }
 }
 
 async fn get_run_grid(
@@ -959,6 +1304,9 @@ async fn post_client_error(
     State(state): State<ApiState>,
     Json(payload): Json<ClientErrorPayload>,
 ) -> StatusCode {
+    if !state.telemetry_limiter.try_acquire() {
+        return StatusCode::TOO_MANY_REQUESTS;
+    }
     let ts = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default();
@@ -971,19 +1319,13 @@ async fn post_client_error(
         "engine": payload.engine.map(|s| s.chars().take(32).collect::<String>()),
     });
     let log_path = state.archive.root().join("client-errors.jsonl");
+    let write_lock = Arc::clone(&state.telemetry_write_lock);
     let line = format!("{entry}\n");
     let _ = tokio::task::spawn_blocking(move || {
-        use std::io::Write;
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-        {
-            let _ = file.write_all(line.as_bytes());
-        }
+        let _guard = write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        append_telemetry_line(&log_path, &line, TELEMETRY_MAX_LOG_BYTES);
     })
     .await;
     StatusCode::NO_CONTENT
@@ -1317,6 +1659,7 @@ async fn get_weather_point(
     };
     let lat = q.lat;
     let lon = q.lon;
+    let weather_cache = Arc::clone(&state.weather_cache);
     let out = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let meta_raw = std::fs::read_to_string(wdir.join("meta.json"))
             .map_err(|e| format!("read meta: {e}"))?;
@@ -1324,22 +1667,35 @@ async fn get_weather_point(
             serde_json::from_str(&meta_raw).map_err(|e| format!("parse meta: {e}"))?;
         let mut series = Vec::with_capacity(meta.steps_h.len());
         for &step_h in &meta.steps_h {
-            let p = wdir.join(format!("step_{step_h:03}.png"));
-            let Ok(file) = std::fs::File::open(&p) else {
-                continue;
-            };
-            let decoder = png::Decoder::new(std::io::BufReader::new(file));
-            let Ok(mut reader) = decoder.read_info() else {
-                continue;
-            };
-            let mut buf = vec![0u8; reader.output_buffer_size()];
-            let Ok(info) = reader.next_frame(&mut buf) else {
-                continue;
+            let cache_key = (meta.run_utc.clone(), step_h);
+            let frame = if let Some(cached) = weather_cache.get(&cache_key) {
+                cached
+            } else {
+                let p = wdir.join(format!("step_{step_h:03}.png"));
+                let Ok(file) = std::fs::File::open(&p) else {
+                    continue;
+                };
+                let decoder = png::Decoder::new(std::io::BufReader::new(file));
+                let Ok(mut reader) = decoder.read_info() else {
+                    continue;
+                };
+                let mut buf = vec![0u8; reader.output_buffer_size()];
+                let Ok(info) = reader.next_frame(&mut buf) else {
+                    continue;
+                };
+                buf.truncate(info.buffer_size());
+                let decoded = Arc::new(DecodedWeatherFrame {
+                    rgba: buf,
+                    width: info.width as usize,
+                    height: info.height as usize,
+                });
+                weather_cache.insert(cache_key, Arc::clone(&decoded));
+                decoded
             };
             let (u, v, tp3h) = sample_weather_rgba(
-                &buf[..info.buffer_size()],
-                info.width as usize,
-                info.height as usize,
+                &frame.rgba,
+                frame.width,
+                frame.height,
                 lat,
                 lon,
                 &meta,
@@ -1453,14 +1809,15 @@ fn has_internal_token(headers: &axum::http::HeaderMap) -> bool {
 
 async fn post_job(
     State(state): State<ApiState>,
-    headers: axum::http::HeaderMap,
-    Json(request): Json<CreateSimulationRequest>,
+    req: axum::extract::Request,
 ) -> Result<(StatusCode, Json<SimulationJobRecord>), (StatusCode, Json<ErrorResponse>)> {
-    if !state.config.features.allow_async_jobs && !has_internal_token(&headers) {
+    // Reject disabled async jobs BEFORE buffering up to 32 MiB of JSON body.
+    if !state.config.features.allow_async_jobs && !has_internal_token(req.headers()) {
         return Err(forbidden(
             "async high-resolution jobs are disabled on this server",
         ));
     }
+    let request: CreateSimulationRequest = read_json_body(req, MAX_JOB_BODY_BYTES).await?;
     if request.ascii_dem.is_some() && !state.config.features.allow_byod_dem_upload {
         return Err(forbidden(
             "BYOD ASCII DEM upload is disabled on this server",
@@ -1483,8 +1840,9 @@ async fn post_job(
 
 async fn list_jobs(
     State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<Vec<SimulationJobRecord>>, (StatusCode, Json<ErrorResponse>)> {
-    if !state.config.features.allow_async_jobs {
+    if !state.config.features.allow_async_jobs && !has_internal_token(&headers) {
         return Err(forbidden(
             "async high-resolution jobs are disabled on this server",
         ));
@@ -1511,9 +1869,10 @@ async fn get_job(
 
 async fn cancel_job(
     State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
     Path(job_id): Path<String>,
 ) -> Result<Json<SimulationJobRecord>, (StatusCode, Json<ErrorResponse>)> {
-    if !state.config.features.allow_async_jobs {
+    if !state.config.features.allow_async_jobs && !has_internal_token(&headers) {
         return Err(forbidden(
             "async high-resolution jobs are disabled on this server",
         ));
@@ -1904,5 +2263,284 @@ mod job_queue_tests {
         assert_eq!(meta[1]["rows"], 100);
         assert_eq!(meta[1]["tier"], "regional");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn compare_and_river_network_enforce_pre_body_auth_and_workload_caps()
+    -> Result<(), String> {
+        use arus_domain::{GridSpec, SpatialReference};
+        use arus_hydraulics::{GroundwaterSpec, HydraulicGeometryConfig, extract_river_network};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let mut restricted_cfg = ServerConfig::hosted_default();
+        restricted_cfg.features.allow_simulation = false;
+        restricted_cfg.features.allow_interventions = true;
+        let restricted_state = ApiState::open(dir.path())
+            .map_err(|e| e.to_string())?
+            .with_config(restricted_cfg);
+        let restricted_app = router(restricted_state);
+
+        // 1. POST /api/v1/compare is blocked with 403 when allow_simulation == false.
+        let compare_resp = restricted_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/compare")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"cols":8,"rows":8,"dx_m":50.0,"rainfall_mm_per_hr":80.0,"duration_s":30.0,"interventions":[{"kind":"raise_levee","min_col":1,"max_col":2,"min_row":1,"max_row":2,"delta_m":1.0}]}"#,
+                    ))
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(compare_resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Pre-body auth: invalid JSON payload still returns 403 (auth runs before body parse).
+        for uri in [
+            "/api/v1/river-network/run",
+            "/api/v1/river-network/extract",
+            "/api/v1/jobs",
+        ] {
+            let resp = restricted_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from("not valid json {{{"))
+                        .map_err(|e| e.to_string())?,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 before JSON parse on {uri}"
+            );
+        }
+
+        // 3. POST /api/v1/river-network/run rejects run_infiltration_m.len() > 168 with 422.
+        let open_state = ApiState::open(dir.path()).map_err(|e| e.to_string())?;
+        let open_app = router(open_state);
+
+        let cols = 12;
+        let rows = 9;
+        let mut cells = vec![None; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let d = if c < 6 {
+                    ((r as f64 - 2.0).abs()).min((r as f64 - 6.0).abs())
+                } else {
+                    (r as f64 - 4.0).abs()
+                };
+                cells[r * cols + c] = Some((40.0 - 2.5 * c as f64 + 3.0 * d).max(1.0));
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: cols,
+                rows,
+                dx_m: 1_000.0,
+                dy_m: 1_000.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "cap-test",
+            cells,
+        )
+        .map_err(|e| e.to_string())?;
+        let cfg = HydraulicGeometryConfig {
+            min_drainage_area_km2: 10.0,
+            ..HydraulicGeometryConfig::default()
+        };
+        let network = extract_river_network(&terrain, &cfg).map_err(|e| e.to_string())?;
+        let n_2d = cols * rows;
+        let z_vals: Vec<f64> = terrain.cells().iter().map(|z| z.unwrap_or(0.0)).collect();
+        let over_steps = MAX_RIVER_NETWORK_STEPS + 1;
+        let spec = RiverNetworkSpec {
+            terrain,
+            groundwater: GroundwaterSpec {
+                aquifer_bottom_m: z_vals.iter().map(|&z| z - 12.0).collect(),
+                specific_yield: vec![0.15; n_2d],
+                hydraulic_conductivity_m_per_s: vec![2e-4; n_2d],
+                surface_leakance_per_s: vec![1e-6; n_2d],
+                recharge_fraction: 1.0,
+                initial_head_m: Some(z_vals.iter().map(|&z| z - 1.5).collect()),
+                constant_head_m: None,
+                allow_losing_seepage: false,
+                step_interval_s: 0.0,
+                root_zone: None,
+            },
+            network,
+            downstream_stage_m: 12.0,
+            spin_up_infiltration_m: Vec::new(),
+            spin_up_pet_m: Vec::new(),
+            spin_up_dt_s: 86_400.0,
+            run_infiltration_m: vec![vec![0.0; n_2d]; over_steps],
+            run_pet_m: vec![vec![0.0; n_2d]; over_steps],
+            run_runoff_q_m3_s: Vec::new(),
+            run_dt_s: 3_600.0,
+            junction_sync_dt_s: None,
+            downstream_stage_series_m: None,
+            enable_trunk_floodplain_spill: false,
+            probe_cells: Vec::new(),
+            controlled_releases: Vec::new(),
+            initial_checkpoint: None,
+            surface_frame_stride_steps: None,
+            run_surface_rain_m_per_s: None,
+            initial_stage_anchors: Vec::new(),
+        };
+        let body_bytes = serde_json::to_vec(&spec).map_err(|e| e.to_string())?;
+        let run_resp = open_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/river-network/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body_bytes))
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(run_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_config_emits_capability_and_budget_fields() -> Result<(), String> {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let state = ApiState::open(dir.path()).map_err(|e| e.to_string())?;
+        let app = router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/config")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .map_err(|e| e.to_string())?;
+        let val: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        assert_eq!(val["max_project_count"], 2);
+        assert_eq!(val["max_resident_slots"], 2);
+        assert_eq!(val["max_running_simulations"], 1);
+        assert_eq!(val["max_frame_cache_bytes"], 128 * 1024 * 1024);
+        assert_eq!(val["max_gpu_bytes"], 64 * 1024 * 1024);
+        assert_eq!(val["max_sim_cells_webgpu"], 65_536);
+        assert_eq!(val["max_sim_cells_server"], 16_384);
+        assert_eq!(val["allow_prescribed_bed_events"], false);
+        assert_eq!(val["compute_backend"], "webgpu-wasm");
+        // Existing fields remain intact.
+        assert_eq!(val["schema_version"], 1);
+        assert!(val.get("features").is_some());
+        assert!(val.get("limits").is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn telemetry_error_enforces_rate_limit_and_size_cap() -> Result<(), String> {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let state = ApiState::open(dir.path()).map_err(|e| e.to_string())?;
+        let app = router(state);
+
+        // First 30 telemetry writes succeed with 204; 31st is rate-limited with 429.
+        for i in 0..TELEMETRY_MAX_REQUESTS_PER_WINDOW {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/telemetry/error")
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!(
+                            r#"{{"kind":"js","message":"err-{i}"}}"#
+                        )))
+                        .map_err(|e| e.to_string())?,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        }
+        let limited_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/telemetry/error")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"kind":"js","message":"over-limit"}"#))
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(limited_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Verify 5 MiB cap/rotation on client-errors.jsonl.
+        let log_path = dir.path().join("client-errors.jsonl");
+        let existing = vec![b'x'; (TELEMETRY_MAX_LOG_BYTES as usize) - 10];
+        std::fs::write(&log_path, &existing).map_err(|e| e.to_string())?;
+        let line = "{\"kind\":\"js\",\"message\":\"rotates-file\"}\n";
+        append_telemetry_line(&log_path, line, TELEMETRY_MAX_LOG_BYTES);
+        let new_len = std::fs::metadata(&log_path)
+            .map_err(|e| e.to_string())?
+            .len();
+        assert!(
+            new_len <= TELEMETRY_MAX_LOG_BYTES,
+            "telemetry log exceeded 5 MiB cap: {new_len}"
+        );
+        assert_eq!(new_len, line.len() as u64);
+        assert!(dir.path().join("client-errors.jsonl.1").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn weather_point_cache_evicts_lru_within_byte_cap() {
+        let cache = WeatherPointCache::new(1024, Duration::from_secs(60));
+        let make_frame = |size: usize| {
+            Arc::new(DecodedWeatherFrame {
+                rgba: vec![1u8; size],
+                width: 1,
+                height: size / 4,
+            })
+        };
+
+        let k1 = ("2026-01-01T00:00:00Z".to_owned(), 0);
+        let k2 = ("2026-01-01T00:00:00Z".to_owned(), 3);
+        let k3 = ("2026-01-01T00:00:00Z".to_owned(), 6);
+
+        cache.insert(k1.clone(), make_frame(400));
+        cache.insert(k2.clone(), make_frame(400));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 800);
+
+        // Touch k1 so k2 becomes the least-recently-used entry.
+        assert!(cache.get(&k1).is_some());
+
+        // Inserting 400 more bytes exceeds 1024 -> evicts k2, keeps k1 and k3.
+        cache.insert(k3.clone(), make_frame(400));
+        assert!(cache.total_bytes() <= 1024);
+        assert_eq!(cache.total_bytes(), 800);
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k3).is_some());
     }
 }

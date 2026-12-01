@@ -216,6 +216,24 @@ pub struct ServerConfig {
     pub alert_bounds: Option<[f64; 4]>,
     #[serde(default)]
     pub presets: Vec<PresetLocation>,
+    #[serde(default = "default_max_project_count")]
+    pub max_project_count: usize,
+    #[serde(default = "default_max_resident_slots")]
+    pub max_resident_slots: usize,
+    #[serde(default = "default_max_running_simulations")]
+    pub max_running_simulations: usize,
+    #[serde(default = "default_max_frame_cache_bytes")]
+    pub max_frame_cache_bytes: u64,
+    #[serde(default = "default_max_gpu_bytes")]
+    pub max_gpu_bytes: u64,
+    #[serde(default = "default_max_sim_cells_webgpu")]
+    pub max_sim_cells_webgpu: usize,
+    #[serde(default = "default_max_sim_cells_server")]
+    pub max_sim_cells_server: usize,
+    #[serde(default)]
+    pub allow_prescribed_bed_events: bool,
+    #[serde(default = "default_compute_backend")]
+    pub compute_backend: String,
 }
 
 const fn default_schema_version() -> u32 {
@@ -223,6 +241,30 @@ const fn default_schema_version() -> u32 {
 }
 fn default_instance_title() -> String {
     "ARUS Flood Studio".to_owned()
+}
+const fn default_max_project_count() -> usize {
+    2
+}
+const fn default_max_resident_slots() -> usize {
+    2
+}
+const fn default_max_running_simulations() -> usize {
+    1
+}
+const fn default_max_frame_cache_bytes() -> u64 {
+    128 * 1024 * 1024
+}
+const fn default_max_gpu_bytes() -> u64 {
+    64 * 1024 * 1024
+}
+const fn default_max_sim_cells_webgpu() -> usize {
+    65_536
+}
+const fn default_max_sim_cells_server() -> usize {
+    16_384
+}
+fn default_compute_backend() -> String {
+    "webgpu-wasm".to_owned()
 }
 
 impl Default for ServerConfig {
@@ -242,6 +284,15 @@ impl Default for ServerConfig {
             meta_keywords: None,
             alert_bounds: None,
             presets: Vec::new(),
+            max_project_count: default_max_project_count(),
+            max_resident_slots: default_max_resident_slots(),
+            max_running_simulations: default_max_running_simulations(),
+            max_frame_cache_bytes: default_max_frame_cache_bytes(),
+            max_gpu_bytes: default_max_gpu_bytes(),
+            max_sim_cells_webgpu: default_max_sim_cells_webgpu(),
+            max_sim_cells_server: default_max_sim_cells_server(),
+            allow_prescribed_bed_events: false,
+            compute_backend: default_compute_backend(),
         }
     }
 }
@@ -346,6 +397,23 @@ mod tests {
 
         let bad = r#"{"schema_version":1,"unknown_flag":true}"#;
         assert!(serde_json::from_str::<ServerConfig>(bad).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_config_json_deserializes_with_capability_defaults() -> Result<(), String> {
+        let legacy = r#"{"schema_version":1,"mode":"hosted","instance_title":"Legacy Node"}"#;
+        let cfg: ServerConfig = serde_json::from_str(legacy).map_err(|e| e.to_string())?;
+        cfg.validate()?;
+        assert_eq!(cfg.max_project_count, 2);
+        assert_eq!(cfg.max_resident_slots, 2);
+        assert_eq!(cfg.max_running_simulations, 1);
+        assert_eq!(cfg.max_frame_cache_bytes, 128 * 1024 * 1024);
+        assert_eq!(cfg.max_gpu_bytes, 64 * 1024 * 1024);
+        assert_eq!(cfg.max_sim_cells_webgpu, 65_536);
+        assert_eq!(cfg.max_sim_cells_server, 16_384);
+        assert!(!cfg.allow_prescribed_bed_events);
+        assert_eq!(cfg.compute_backend, "webgpu-wasm");
         Ok(())
     }
 }
