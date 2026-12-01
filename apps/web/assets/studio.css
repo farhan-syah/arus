@@ -1468,9 +1468,11 @@ a.btn {
 body.has-forecast-bar .status-pill {
   max-width: calc(100vw - 716px);
 }
-body.has-forecast-bar .inspector,
-body.has-forecast-bar .site-verdict {
+body.has-forecast-bar .inspector {
   bottom: 94px;
+}
+body.has-forecast-bar .site-verdict {
+  bottom: 74px;
 }
 .coord-well {
   display: flex;
@@ -1525,13 +1527,13 @@ body.has-forecast-bar .site-verdict {
   max-width: min(460px, calc(100vw - 24px));
 }
 .site-verdict {
-  right: 12px;
+  right: 58px;
   bottom: 66px;
-  width: 320px;
-  padding: 12px 14px;
+  width: 310px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   z-index: 25;
 }
 .sv-title-wrap {

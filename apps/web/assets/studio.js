@@ -8162,10 +8162,6 @@ async function ensureGlobalWeatherMeta() {
     const resp = await fetch(apiUrl('api/v1/weather/global/meta'));
     if (resp.ok) {
       wxAnim.meta = await resp.json();
-      const noteEl = $('weather-legend-note');
-      if (noteEl && Array.isArray(wxAnim.meta.sources) && wxAnim.meta.sources.length) {
-        noteEl.textContent = `${wxAnim.meta.sources.join(' + ')} · Wind & storms`;
-      }
     }
   } catch (_) {}
   wxAnim.metaLoading = false;

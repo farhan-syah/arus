@@ -352,10 +352,6 @@ fn StudioShell() -> Element {
             div { id: "legend-bar", class: "legend-bar" }
             div { id: "legend-ticks", class: "legend-ticks" }
             div { id: "legend-note", class: "legend-note" }
-            div { class: "legend-river",
-                span { class: "river-swatch" }
-                span { "Normal river channel" }
-            }
             div { class: "layer-overlays",
                 label { class: "ov-toggle",
                     input { id: "ov-shelters", r#type: "checkbox", checked: true }
@@ -377,7 +373,6 @@ fn StudioShell() -> Element {
                         span { "5" }
                         span { "10+ mm/hr" }
                     }
-                    div { id: "weather-legend-note", class: "legend-note", "Global rain (mm/hr) · Wind flow · ⚡" }
                 }
             }
         }
