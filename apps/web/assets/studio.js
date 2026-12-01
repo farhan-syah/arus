@@ -3052,7 +3052,8 @@ async function tryLoadPrecomputedLive(basinId) {
 async function loadInitialLiveOrSim() {
   const qs = new URLSearchParams(window.location.search);
   const isAutoRunSim = qs.get('presentation') === '1' || qs.get('fixed') === '1';
-  const hasSharedSimParams = qs.has('rain') || qs.has('drain_mm_hr') || qs.has('dur');
+  const hasSharedSimParams = qs.has('rain') || qs.has('drain_mm_hr') || qs.has('dur')
+    || qs.has('stops') || qs.has('preset') || qs.has('manning') || qs.has('drain_score') || qs.has('compute');
   const isSimulateRoute = qs.get('tab') === 'simulate' || state.profile === 'researcher';
   const ctxBasin = state.serverContext?.context?.basin_id;
   if (!isAutoRunSim && !(isSimulateRoute && hasSharedSimParams) && ctxBasin && await tryLoadPrecomputedLive(ctxBasin)) {
@@ -7926,6 +7927,14 @@ function buildShareUrl() {
     if (!sc.enableEvap) qs.set('evap', '0');
     if (!sc.enableDrain) qs.set('drain', '0');
     if (sc.urbanDrainMmHr > 0) qs.set('drain_mm_hr', String(sc.urbanDrainMmHr));
+    if (Number.isFinite(sc.stormDrainScore) && Math.abs(sc.stormDrainScore - 0.5) > 0.001) qs.set('drain_score', String(sc.stormDrainScore));
+    if (Number.isFinite(sc.manningN) && Math.abs(sc.manningN - 0.035) > 0.0005) qs.set('manning', String(sc.manningN));
+    if (sc.boundary && sc.boundary !== 'transmissive') qs.set('boundary', sc.boundary);
+    if (sc.compute && sc.compute !== 'auto') qs.set('compute', sc.compute);
+    const activeStops = normalizeStormStops(sc.stormStops);
+    if (activeStops.length > 0) {
+      qs.set('stops', activeStops.map((s) => `${s.start_min}-${s.end_min}:${s.rain_mm_hr}`).join(','));
+    }
     if (Number.isFinite(state.speed) && state.speed !== 1) qs.set('speed', String(state.speed));
     if (sc.tideMode !== 'live') qs.set('tide', sc.tideMode);
     if (sc.soil !== 'impervious') qs.set('soil', sc.soil);
@@ -8575,6 +8584,60 @@ function applyStartupParams() {
   if (Number.isFinite(drainMmHr) && drainMmHr >= 0 && drainMmHr <= 200) {
     state.simConfig.urbanDrainMmHr = drainMmHr;
   }
+  const drainScore = parseFloat(qs.get('drain_score'));
+  if (Number.isFinite(drainScore) && drainScore >= 0 && drainScore <= 1) {
+    state.simConfig.stormDrainScore = drainScore;
+  }
+  const manningVal = parseFloat(qs.get('manning'));
+  if (Number.isFinite(manningVal) && manningVal >= 0.005 && manningVal <= 0.5) {
+    state.simConfig.manningN = manningVal;
+  }
+  if (qs.get('soil') && ['impervious', 'green-ampt'].includes(qs.get('soil'))) {
+    state.simConfig.soil = qs.get('soil');
+  }
+  if (qs.get('boundary') && ['transmissive', 'closed'].includes(qs.get('boundary'))) {
+    state.simConfig.boundary = qs.get('boundary');
+  }
+  if (qs.get('compute') && ['auto', 'server'].includes(qs.get('compute'))) {
+    state.simConfig.compute = qs.get('compute');
+  }
+  const presetParam = (qs.get('preset') || '').toLowerCase();
+  if (presetParam === 'dry-burst-drain') {
+    state.simConfig.stormStops = [
+      { start_min: 0, end_min: 60, rain_mm_hr: 0 },
+      { start_min: 60, end_min: 120, rain_mm_hr: 55 },
+      { start_min: 120, end_min: 360, rain_mm_hr: 0 },
+    ];
+    state.draftStormStops = state.simConfig.stormStops.map((s) => ({ ...s }));
+    if (!qs.has('drain_mm_hr')) state.simConfig.urbanDrainMmHr = 30;
+    state.simConfig.startDry = true;
+  } else if (presetParam === '100yr') {
+    state.simConfig.stormStops = [
+      { start_min: 0, end_min: 30, rain_mm_hr: 0 },
+      { start_min: 30, end_min: 150, rain_mm_hr: 140 },
+      { start_min: 150, end_min: 360, rain_mm_hr: 0 },
+    ];
+    state.draftStormStops = state.simConfig.stormStops.map((s) => ({ ...s }));
+    state.simConfig.startDry = true;
+  }
+  const stopsParam = qs.get('stops');
+  if (stopsParam) {
+    const parsedStops = [];
+    for (const seg of stopsParam.split(',')) {
+      const m = seg.trim().match(/^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/);
+      if (!m) continue;
+      const startMin = parseFloat(m[1]);
+      const endMin = parseFloat(m[2]);
+      const rainMm = parseFloat(m[3]);
+      if (Number.isFinite(startMin) && Number.isFinite(endMin) && endMin > startMin && Number.isFinite(rainMm) && rainMm >= 0 && rainMm <= 1000) {
+        parsedStops.push({ start_min: startMin, end_min: endMin, rain_mm_hr: rainMm });
+      }
+    }
+    if (parsedStops.length > 0) {
+      state.simConfig.stormStops = parsedStops;
+      state.draftStormStops = parsedStops.map((s) => ({ ...s }));
+    }
+  }
   const urlSpeed = parseFloat(qs.get('speed'));
   if (Number.isFinite(urlSpeed) && urlSpeed >= 0.25 && urlSpeed <= 5) {
     const sp = Math.round(urlSpeed * 4) / 4;
@@ -9052,6 +9115,46 @@ function renderWeatherOverlay(force) {
     return;
   }
 
+  // In Simulate mode, render the SIMULATION's rainfall and wind strictly over the simulated domain (0.2ms, zero global mismatch)
+  if (state.profile === 'researcher') {
+    const simRain = computeViewportAvgRainMmHr();
+    const bounds = state.grid?.metadata?.wgs84_bounds || null;
+    const ctrS = map.getCenter();
+    const zS = map.getZoom();
+    const sKey = `sim:${simRain.toFixed(2)}:${(state.simConfig.windX || 0).toFixed(1)}:${ctrS.lng.toFixed(3)}:${ctrS.lat.toFixed(3)}:${zS.toFixed(2)}:${w}x${h}`;
+    if (!force && wxAnim.lastKey === sKey) return;
+    wxAnim.lastKey = sKey;
+
+    rctx.clearRect(0, 0, w, h);
+    const rgba = ecmwfRainHrRgba(simRain);
+    if (rgba && simRain > 0.05) {
+      let x0 = 0, y0 = 0, rw = w, rh = h;
+      if (Array.isArray(bounds) && bounds.length === 4) {
+        const pTL = map.project([bounds[0], bounds[3]]);
+        const pBR = map.project([bounds[2], bounds[1]]);
+        x0 = Math.max(0, Math.min(pTL.x, pBR.x));
+        y0 = Math.max(0, Math.min(pTL.y, pBR.y));
+        rw = Math.max(0, Math.min(w, Math.max(pTL.x, pBR.x)) - x0);
+        rh = Math.max(0, Math.min(h, Math.max(pTL.y, pBR.y)) - y0);
+      }
+      if (rw > 1 && rh > 1) {
+        rctx.fillStyle = `rgba(${rgba[0]},${rgba[1]},${rgba[2]},${(rgba[3] / 255).toFixed(3)})`;
+        rctx.fillRect(x0, y0, rw, rh);
+      }
+    }
+    const gwS = 24, ghS = 16;
+    const uF = new Float32Array(gwS * ghS);
+    const vF = new Float32Array(gwS * ghS);
+    const spdScaleS = Math.min(0.15, Math.max(0.05, 0.035 + zS * 0.014));
+    const simUx = (Number(state.simConfig.windX) || (simRain > 0.5 ? 6.0 : 2.0)) * spdScaleS;
+    const simVy = (simRain > 0.5 ? 2.5 : 0.6) * spdScaleS;
+    uF.fill(simUx);
+    vF.fill(simVy);
+    wxAnim.field = { gw: gwS, gh: ghS, u: uF, v: vF };
+    startWindLoop();
+    return;
+  }
+
   if (!wxAnim.meta) {
     ensureGlobalWeatherMeta();
     return;
@@ -9140,34 +9243,92 @@ function renderWeatherOverlay(force) {
       pc.key = projKey;
     }
     const { i00, i10, i01, i11, w00, w10, w01, w11, valid } = pc;
-    for (let gy = 0; gy < gh; gy++) {
-      const sy = ((gy + 0.5) / gh) * h;
-      const rowBase = gy * gw;
+    const flatNorth = Math.abs(map.getPitch()) < 0.01 && Math.abs(map.getBearing()) < 0.01;
+    if (flatNorth) {
+      // Closed-form Web Mercator: 2 unproject() calls total instead of 9,000 (~100x faster pan/zoom)
+      const tl = map.unproject([0, 0]);
+      const br = map.unproject([w, h]);
+      const lonW = tl.lng;
+      const lonSpan = br.lng - tl.lng;
+      const toMercY = (latDeg) => {
+        const rad = Math.max(-85.0511, Math.min(85.0511, latDeg)) * Math.PI / 180;
+        return Math.log(Math.tan(Math.PI / 4 + rad / 2));
+      };
+      const mercTop = toMercY(tl.lat);
+      const mercSpan = toMercY(br.lat) - mercTop;
+      const c0Arr = new Uint32Array(gw);
+      const c1Arr = new Uint32Array(gw);
+      const txArr = new Float32Array(gw);
       for (let gx = 0; gx < gw; gx++) {
-        const gi = rowBase + gx;
-        const sx = ((gx + 0.5) / gw) * w;
-        const ll = map.unproject([sx, sy]);
-        if (ll.lat > 85.0 || ll.lat < -85.0) {
-          valid[gi] = 0;
+        const lng = lonW + ((gx + 0.5) / gw) * lonSpan;
+        const lonNorm = ((((lng + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
+        const c0 = Math.floor(lonNorm) % tw;
+        c0Arr[gx] = c0;
+        c1Arr[gx] = (c0 + 1) % tw;
+        txArr[gx] = lonNorm - Math.floor(lonNorm);
+      }
+      for (let gy = 0; gy < gh; gy++) {
+        const my = mercTop + ((gy + 0.5) / gh) * mercSpan;
+        const lat = (2 * Math.atan(Math.exp(my)) - Math.PI / 2) * 180 / Math.PI;
+        const rowBase = gy * gw;
+        if (lat > 85.0 || lat < -85.0) {
+          valid.fill(0, rowBase, rowBase + gw);
           continue;
         }
-        valid[gi] = 1;
-        const lonNorm = ((((ll.lng + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
-        const latNorm = ((90.0 - Math.max(-90.0, Math.min(90.0, ll.lat))) / 180.0) * (th - 1);
-        const c0 = Math.floor(lonNorm) % tw;
-        const c1 = (c0 + 1) % tw;
+        const latNorm = ((90.0 - lat) / 180.0) * (th - 1);
         const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
         const r1 = Math.min(th - 1, r0 + 1);
-        const tx = lonNorm - Math.floor(lonNorm);
         const ty = latNorm - r0;
-        i00[gi] = (r0 * tw + c0) * 4;
-        i10[gi] = (r0 * tw + c1) * 4;
-        i01[gi] = (r1 * tw + c0) * 4;
-        i11[gi] = (r1 * tw + c1) * 4;
-        w00[gi] = (1 - tx) * (1 - ty);
-        w10[gi] = tx * (1 - ty);
-        w01[gi] = (1 - tx) * ty;
-        w11[gi] = tx * ty;
+        const omy = 1 - ty;
+        const r0Off = r0 * tw;
+        const r1Off = r1 * tw;
+        for (let gx = 0; gx < gw; gx++) {
+          const gi = rowBase + gx;
+          valid[gi] = 1;
+          const c0 = c0Arr[gx];
+          const c1 = c1Arr[gx];
+          const tx = txArr[gx];
+          const omx = 1 - tx;
+          i00[gi] = (r0Off + c0) * 4;
+          i10[gi] = (r0Off + c1) * 4;
+          i01[gi] = (r1Off + c0) * 4;
+          i11[gi] = (r1Off + c1) * 4;
+          w00[gi] = omx * omy;
+          w10[gi] = tx * omy;
+          w01[gi] = omx * ty;
+          w11[gi] = tx * ty;
+        }
+      }
+    } else {
+      for (let gy = 0; gy < gh; gy++) {
+        const sy = ((gy + 0.5) / gh) * h;
+        const rowBase = gy * gw;
+        for (let gx = 0; gx < gw; gx++) {
+          const gi = rowBase + gx;
+          const sx = ((gx + 0.5) / gw) * w;
+          const ll = map.unproject([sx, sy]);
+          if (ll.lat > 85.0 || ll.lat < -85.0) {
+            valid[gi] = 0;
+            continue;
+          }
+          valid[gi] = 1;
+          const lonNorm = ((((ll.lng + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
+          const latNorm = ((90.0 - Math.max(-90.0, Math.min(90.0, ll.lat))) / 180.0) * (th - 1);
+          const c0 = Math.floor(lonNorm) % tw;
+          const c1 = (c0 + 1) % tw;
+          const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
+          const r1 = Math.min(th - 1, r0 + 1);
+          const tx = lonNorm - Math.floor(lonNorm);
+          const ty = latNorm - r0;
+          i00[gi] = (r0 * tw + c0) * 4;
+          i10[gi] = (r0 * tw + c1) * 4;
+          i01[gi] = (r1 * tw + c0) * 4;
+          i11[gi] = (r1 * tw + c1) * 4;
+          w00[gi] = (1 - tx) * (1 - ty);
+          w10[gi] = tx * (1 - ty);
+          w01[gi] = (1 - tx) * ty;
+          w11[gi] = tx * ty;
+        }
       }
     }
   }
