@@ -177,6 +177,102 @@ pub enum FidelityLevel {
     L3EngineeringCoupled,
 }
 
+/// Compute backend target for executing a flood simulation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ComputeBackend {
+    #[default]
+    WebGpuF32,
+    WasmCpuF32,
+    ServerCpuF64,
+    WorkstationCudaF32,
+    WorkstationCudaF64,
+}
+
+const fn default_forecast_horizon_h() -> f64 {
+    24.0
+}
+
+const fn default_true_flag() -> bool {
+    true
+}
+
+/// Input specification for selecting simulation fidelity, grid dimensions, and compute backend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionPlanRequest {
+    /// Physical domain width in metres.
+    pub domain_width_m: f64,
+    /// Physical domain height in metres.
+    pub domain_height_m: f64,
+    /// Desired horizontal grid spacing in metres (`None` lets the planner fill the backend budget).
+    #[serde(default)]
+    pub target_dx_m: Option<f64>,
+    /// Optional pre-computed active (unmasked) cell count for the requested grid.
+    #[serde(default)]
+    pub active_cell_count: Option<usize>,
+    /// Forecast or scenario duration in hours.
+    #[serde(default = "default_forecast_horizon_h")]
+    pub forecast_horizon_h: f64,
+    /// True when 2D surface interventions (bunds, detention ponds, channel cuts) are requested.
+    #[serde(default)]
+    pub has_local_interventions: bool,
+    /// True when a 1D subsurface pipe or storm-drainage network is coupled to the surface.
+    #[serde(default)]
+    pub has_drainage_network: bool,
+    /// True when a prescribed dam/levee breach or dynamic bed-elevation event is requested.
+    #[serde(default)]
+    pub has_prescribed_breach: bool,
+    /// Browser WebGPU availability (`true` by default when omitted).
+    #[serde(default = "default_true_flag")]
+    pub has_webgpu: bool,
+    /// Workstation CUDA availability (`None` filled from server config).
+    #[serde(default)]
+    pub has_cuda: Option<bool>,
+    /// Maximum cell budget for browser WebGPU execution (`None` filled from server config).
+    #[serde(default)]
+    pub max_webgpu_cells: Option<usize>,
+    /// Maximum cell budget for server CPU execution (`None` filled from server config).
+    #[serde(default)]
+    pub max_server_cells: Option<usize>,
+    /// Policy toggle permitting prescribed bed/breach events (`None` filled from server config).
+    #[serde(default)]
+    pub allow_prescribed_bed_events: Option<bool>,
+}
+
+impl Default for ExecutionPlanRequest {
+    fn default() -> Self {
+        Self {
+            domain_width_m: 2_000.0,
+            domain_height_m: 2_000.0,
+            target_dx_m: None,
+            active_cell_count: None,
+            forecast_horizon_h: default_forecast_horizon_h(),
+            has_local_interventions: false,
+            has_drainage_network: false,
+            has_prescribed_breach: false,
+            has_webgpu: true,
+            has_cuda: None,
+            max_webgpu_cells: None,
+            max_server_cells: None,
+            allow_prescribed_bed_events: None,
+        }
+    }
+}
+
+/// Planned simulation fidelity tier, grid dimensions, backend target, and scientific guardrails.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionPlanDecision {
+    pub fidelity_level: FidelityLevel,
+    pub recommended_backend: ComputeBackend,
+    pub recommended_cols: usize,
+    pub recommended_rows: usize,
+    pub effective_dx_m: f64,
+    pub requires_async_job: bool,
+    pub allowed_interventions: Vec<String>,
+    pub rationale: String,
+    pub warnings: Vec<String>,
+}
+
 /// Piecewise-constant storm-drainage capacity change taking effect at `time_s`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DrainageStop {
@@ -263,5 +359,46 @@ mod tests {
         assert_eq!(wind.speed_m_s, 18.5);
         assert_eq!(wind.direction_deg, 90.0);
         assert_eq!(wind.surge_m, 0.0);
+    }
+
+    #[test]
+    fn compute_backend_and_execution_plan_round_trip() -> Result<(), serde_json::Error> {
+        let backends = [
+            (ComputeBackend::WebGpuF32, "\"web-gpu-f32\""),
+            (ComputeBackend::WasmCpuF32, "\"wasm-cpu-f32\""),
+            (ComputeBackend::ServerCpuF64, "\"server-cpu-f64\""),
+            (ComputeBackend::WorkstationCudaF32, "\"workstation-cuda-f32\""),
+            (ComputeBackend::WorkstationCudaF64, "\"workstation-cuda-f64\""),
+        ];
+        for (variant, expected_json) in backends {
+            let encoded = serde_json::to_string(&variant)?;
+            assert_eq!(encoded, expected_json);
+            let decoded: ComputeBackend = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded, variant);
+        }
+
+        let req: ExecutionPlanRequest =
+            serde_json::from_str(r#"{"domain_width_m":5000.0,"domain_height_m":4000.0}"#)?;
+        assert_eq!(req.domain_width_m, 5000.0);
+        assert_eq!(req.domain_height_m, 4000.0);
+        assert_eq!(req.forecast_horizon_h, 24.0);
+        assert!(req.has_webgpu);
+        assert_eq!(req.has_cuda, None);
+
+        let decision = ExecutionPlanDecision {
+            fidelity_level: FidelityLevel::L2LocalHydraulic2d,
+            recommended_backend: ComputeBackend::WebGpuF32,
+            recommended_cols: 256,
+            recommended_rows: 256,
+            effective_dx_m: 19.53125,
+            requires_async_job: false,
+            allowed_interventions: vec!["raise_levee".to_owned()],
+            rationale: "local 2D hydraulic".to_owned(),
+            warnings: Vec::new(),
+        };
+        let encoded = serde_json::to_string(&decision)?;
+        let decoded: ExecutionPlanDecision = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, decision);
+        Ok(())
     }
 }

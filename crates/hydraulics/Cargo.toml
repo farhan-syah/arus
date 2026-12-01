@@ -18,6 +18,7 @@ default = []
 cuda = ["hydr/cuda", "numr/cuda"]
 
 [dependencies]
+arus-api-types.workspace = true
 arus-assets.workspace = true
 arus-domain.workspace = true
 arus-geo.workspace = true

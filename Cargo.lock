@@ -520,6 +520,7 @@ dependencies = [
 name = "arus-hydraulics"
 version = "0.1.0"
 dependencies = [
+ "arus-api-types",
  "arus-assets",
  "arus-domain",
  "arus-evaluation",

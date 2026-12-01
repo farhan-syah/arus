@@ -1,5 +1,6 @@
 //! Public Axum HTTP API serving immutable archived ARUS runs, interactive simulations, and the 3D web portal.
 
+pub mod basin_jobs;
 pub mod config;
 pub mod context;
 pub mod sim;
@@ -11,12 +12,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arus_api_types::{API_SCHEMA_VERSION, ApiLocationOutlook, ApiSourceSummary};
+use arus_api_types::{
+    API_SCHEMA_VERSION, ApiLocationOutlook, ApiSourceSummary, ExecutionPlanDecision,
+    ExecutionPlanRequest,
+};
 use arus_assets::Archive;
 use arus_geo::TerrainGrid;
 use arus_hydraulics::{
-    ExtractedRiverNetwork, HydraulicGeometryConfig, RiverNetworkReport, RiverNetworkSpec,
-    extract_river_network, run_river_network_cancellable,
+    ExecutionPlanner, ExtractedRiverNetwork, HydraulicGeometryConfig, RiverNetworkReport,
+    RiverNetworkSpec, extract_river_network, run_river_network_cancellable,
 };
 use arus_ingest::{AccessClass, Catalog, DataClass};
 use arus_storage::{PublishedPointer, RunIndex, RunRecord, RunStore};
@@ -35,7 +39,8 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
-use crate::config::ServerConfig;
+use crate::basin_jobs::{BasinJobRecord, BasinJobRequest, BasinJobStore};
+use crate::config::{RuntimeMode, ServerConfig};
 use crate::context::load_context_async;
 use crate::sim::{
     CompareSimulationsResponse, CreateSimulationRequest, InteractiveStore, JobStore,
@@ -47,6 +52,7 @@ const MAX_RIVER_NETWORK_EXTRACT_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RIVER_NETWORK_RUN_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_JOB_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RIVER_NETWORK_STEPS: usize = 168;
+const MAX_HOSTED_BASIN_JOB_STEPS: usize = 48;
 const MAX_RIVER_NETWORK_WORKLOAD: usize = 200_000;
 const RIVER_NETWORK_PERMIT_WAIT_SECS: u64 = 3;
 const WEATHER_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -268,6 +274,7 @@ pub struct ApiState {
     context_dir: Option<PathBuf>,
     interactive: Arc<InteractiveStore>,
     jobs: Arc<JobStore>,
+    basin_jobs: Arc<BasinJobStore>,
     config: Arc<ServerConfig>,
     river_network_semaphore: Arc<Semaphore>,
     weather_cache: Arc<WeatherPointCache>,
@@ -284,6 +291,7 @@ impl ApiState {
             context_dir: None,
             interactive: Arc::new(InteractiveStore::default()),
             jobs: Arc::new(JobStore::default()),
+            basin_jobs: Arc::new(BasinJobStore::default()),
             config: Arc::new(ServerConfig::default()),
             river_network_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SIMS)),
             weather_cache: Arc::new(WeatherPointCache::new(
@@ -363,6 +371,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/assets/fonts/jbmono-500.woff2", get(serve_font_jbmono_500))
         .route("/health", get(health))
         .route("/api/v1/config", get(get_config))
+        .route("/api/v1/plan", post(post_execution_plan))
         .route("/api/v1/context", get(get_context))
         .route("/api/v1/boundaries", get(get_boundaries))
         .route("/api/v1/live/basins", get(list_live_basins))
@@ -412,6 +421,14 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/v1/jobs/{job_id}", get(get_job))
         .route("/api/v1/jobs/{job_id}/cancel", post(cancel_job))
+        .route(
+            "/api/v1/basin-jobs",
+            post(post_basin_job).layer(DefaultBodyLimit::max(MAX_JOB_BODY_BYTES)),
+        )
+        .route(
+            "/api/v1/basin-jobs/{job_id}",
+            get(get_basin_job).delete(delete_basin_job),
+        )
         .route(
             "/api/v1/export/mp4",
             post(post_export_mp4).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
@@ -1901,6 +1918,208 @@ async fn cancel_job(
         .ok_or_else(|| not_found(format!("job {job_id} not found")))
 }
 
+async fn post_execution_plan(
+    State(state): State<ApiState>,
+    Json(mut request): Json<ExecutionPlanRequest>,
+) -> Result<Json<ExecutionPlanDecision>, (StatusCode, Json<ErrorResponse>)> {
+    if !request.domain_width_m.is_finite()
+        || request.domain_width_m <= 0.0
+        || !request.domain_height_m.is_finite()
+        || request.domain_height_m <= 0.0
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "domain_width_m and domain_height_m must be positive finite numbers"
+                    .to_owned(),
+            }),
+        ));
+    }
+    request
+        .max_webgpu_cells
+        .get_or_insert(state.config.max_sim_cells_webgpu);
+    request
+        .max_server_cells
+        .get_or_insert(state.config.max_sim_cells_server);
+    request
+        .allow_prescribed_bed_events
+        .get_or_insert(state.config.allow_prescribed_bed_events);
+    request.has_cuda.get_or_insert_with(|| {
+        state
+            .config
+            .compute_backend
+            .to_ascii_lowercase()
+            .contains("cuda")
+    });
+    Ok(Json(ExecutionPlanner::plan(&request)))
+}
+
+async fn post_basin_job(
+    State(state): State<ApiState>,
+    req: axum::extract::Request,
+) -> Result<(StatusCode, Json<BasinJobRecord>), (StatusCode, Json<ErrorResponse>)> {
+    // Reject disabled async basin jobs BEFORE buffering up to 32 MiB of JSON body.
+    if !state.config.features.allow_async_jobs && !has_internal_token(req.headers()) {
+        return Err(forbidden(
+            "async 1D basin jobs are disabled on this server",
+        ));
+    }
+    let request: BasinJobRequest = read_json_body(req, MAX_JOB_BODY_BYTES).await?;
+
+    if !request.interventions.is_empty()
+        || !request.bunds.is_empty()
+        || !request.ponds.is_empty()
+        || !request.surface_interventions.is_empty()
+    {
+        return Err(unprocessable(
+            "2D surface interventions are not physically valid on 1D catchment routing".to_owned(),
+        ));
+    }
+
+    if let Some(scale) = request.storm_scale
+        && (!scale.is_finite() || !(0.1..=5.0).contains(&scale))
+    {
+        return Err(unprocessable(format!(
+            "storm_scale {scale} must be finite and within 0.1..=5.0"
+        )));
+    }
+
+    let max_steps = if state.config.mode == RuntimeMode::Hosted {
+        MAX_HOSTED_BASIN_JOB_STEPS
+    } else {
+        MAX_RIVER_NETWORK_STEPS
+    };
+
+    let mut spec = request.spec;
+    let available_steps = spec.run_infiltration_m.len();
+    let effective_steps = match request.horizon_steps {
+        Some(h) if h == 0 || h > max_steps => {
+            return Err(unprocessable(format!(
+                "horizon_steps {h} must be within 1..={max_steps}"
+            )));
+        }
+        Some(h) if h > available_steps => {
+            return Err(unprocessable(format!(
+                "horizon_steps {h} exceeds provided forcing length {available_steps}"
+            )));
+        }
+        Some(h) => h,
+        None => {
+            if available_steps == 0 || available_steps > max_steps {
+                return Err(unprocessable(format!(
+                    "run_infiltration_m length {available_steps} must be within 1..={max_steps}"
+                )));
+            }
+            available_steps
+        }
+    };
+
+    if effective_steps < available_steps {
+        spec.run_infiltration_m.truncate(effective_steps);
+        spec.run_pet_m.truncate(effective_steps);
+        spec.run_runoff_q_m3_s.truncate(effective_steps);
+        if let Some(series) = spec.downstream_stage_series_m.as_mut() {
+            series.truncate(effective_steps);
+        }
+        if let Some(rain) = spec.run_surface_rain_m_per_s.as_mut() {
+            rain.truncate(effective_steps);
+        }
+        for release in &mut spec.controlled_releases {
+            release.release_m3_per_s.truncate(effective_steps);
+        }
+    }
+
+    if let Some(scale) = request.storm_scale
+        && (scale - 1.0).abs() > f64::EPSILON
+    {
+        for step in &mut spec.run_infiltration_m {
+            for val in step {
+                *val *= scale;
+            }
+        }
+        for step in &mut spec.run_runoff_q_m3_s {
+            for branch in step {
+                for val in branch {
+                    *val *= scale;
+                }
+            }
+        }
+        if let Some(rain) = spec.run_surface_rain_m_per_s.as_mut() {
+            for step in rain {
+                for val in step {
+                    *val *= scale;
+                }
+            }
+        }
+    }
+
+    let cell_count = spec.terrain.cells().len();
+    if cell_count > state.config.limits.max_job_cells {
+        return Err(unprocessable(format!(
+            "terrain cell count {cell_count} exceeds job limit {}",
+            state.config.limits.max_job_cells
+        )));
+    }
+    let total_reach_cells: usize = spec.network.branches.iter().map(|b| b.cells.len()).sum();
+    let workload = total_reach_cells
+        .max(spec.network.branches.len())
+        .saturating_mul(effective_steps);
+    if workload > MAX_RIVER_NETWORK_WORKLOAD {
+        return Err(unprocessable(format!(
+            "river-network workload {workload} exceeds maximum {MAX_RIVER_NETWORK_WORKLOAD}"
+        )));
+    }
+
+    let timeout_secs = state.config.limits.job_timeout_secs;
+    let record = state.basin_jobs.submit(
+        Arc::clone(&state.river_network_semaphore),
+        spec,
+        timeout_secs,
+    );
+    Ok((StatusCode::ACCEPTED, Json(record)))
+}
+
+async fn get_basin_job(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Path(job_id): Path<String>,
+) -> Result<Json<BasinJobRecord>, (StatusCode, Json<ErrorResponse>)> {
+    if !state.config.features.allow_async_jobs && !has_internal_token(&headers) {
+        return Err(forbidden(
+            "async 1D basin jobs are disabled on this server",
+        ));
+    }
+    state
+        .basin_jobs
+        .get(&job_id)
+        .map(Json)
+        .ok_or_else(|| not_found(format!("basin job {job_id} not found")))
+}
+
+async fn delete_basin_job(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Path(job_id): Path<String>,
+) -> Result<Json<BasinJobRecord>, (StatusCode, Json<ErrorResponse>)> {
+    if !state.config.features.allow_async_jobs && !has_internal_token(&headers) {
+        return Err(forbidden(
+            "async 1D basin jobs are disabled on this server",
+        ));
+    }
+    state
+        .basin_jobs
+        .cancel(&job_id)
+        .map(Json)
+        .ok_or_else(|| not_found(format!("basin job {job_id} not found")))
+}
+
+fn unprocessable(message: String) -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(ErrorResponse { error: message }),
+    )
+}
+
 fn forbidden(message: &str) -> (StatusCode, Json<ErrorResponse>) {
     (
         StatusCode::FORBIDDEN,
@@ -2640,6 +2859,378 @@ mod job_queue_tests {
             .await
             .map_err(|e| e.to_string())?;
         assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
+        Ok(())
+    }
+
+    fn build_synthetic_river_network_spec(steps: usize) -> Result<RiverNetworkSpec, String> {
+        use arus_domain::{GridSpec, SpatialReference};
+        use arus_hydraulics::{GroundwaterSpec, HydraulicGeometryConfig, extract_river_network};
+
+        let cols = 12;
+        let rows = 9;
+        let mut cells = vec![None; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let d = if c < 6 {
+                    ((r as f64 - 2.0).abs()).min((r as f64 - 6.0).abs())
+                } else {
+                    (r as f64 - 4.0).abs()
+                };
+                cells[r * cols + c] = Some((40.0 - 2.5 * c as f64 + 3.0 * d).max(1.0));
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: cols,
+                rows,
+                dx_m: 1_000.0,
+                dy_m: 1_000.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "basin-job-test",
+            cells,
+        )
+        .map_err(|e| e.to_string())?;
+        let cfg = HydraulicGeometryConfig {
+            min_drainage_area_km2: 10.0,
+            ..HydraulicGeometryConfig::default()
+        };
+        let network = extract_river_network(&terrain, &cfg).map_err(|e| e.to_string())?;
+        let n_2d = cols * rows;
+        let z_vals: Vec<f64> = terrain.cells().iter().map(|z| z.unwrap_or(0.0)).collect();
+        let runoff_step: Vec<Vec<f64>> = network
+            .branches
+            .iter()
+            .map(|b| vec![0.5; b.cells.len()])
+            .collect();
+        Ok(RiverNetworkSpec {
+            terrain,
+            groundwater: GroundwaterSpec {
+                aquifer_bottom_m: z_vals.iter().map(|&z| z - 12.0).collect(),
+                specific_yield: vec![0.15; n_2d],
+                hydraulic_conductivity_m_per_s: vec![2e-4; n_2d],
+                surface_leakance_per_s: vec![1e-6; n_2d],
+                recharge_fraction: 1.0,
+                initial_head_m: Some(z_vals.iter().map(|&z| z - 1.5).collect()),
+                constant_head_m: None,
+                allow_losing_seepage: false,
+                step_interval_s: 0.0,
+                root_zone: None,
+            },
+            network,
+            downstream_stage_m: 12.0,
+            spin_up_infiltration_m: Vec::new(),
+            spin_up_pet_m: Vec::new(),
+            spin_up_dt_s: 86_400.0,
+            run_infiltration_m: vec![vec![0.0; n_2d]; steps],
+            run_pet_m: vec![vec![0.0; n_2d]; steps],
+            run_runoff_q_m3_s: vec![runoff_step; steps],
+            run_dt_s: 3_600.0,
+            junction_sync_dt_s: None,
+            downstream_stage_series_m: None,
+            enable_trunk_floodplain_spill: false,
+            probe_cells: Vec::new(),
+            controlled_releases: Vec::new(),
+            initial_checkpoint: None,
+            surface_frame_stride_steps: None,
+            run_surface_rain_m_per_s: None,
+            initial_stage_anchors: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn post_plan_applies_server_config_defaults_and_returns_decision() -> Result<(), String> {
+        use arus_api_types::{ComputeBackend, FidelityLevel};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let mut cfg = ServerConfig::default();
+        cfg.max_sim_cells_webgpu = 65_536;
+        cfg.allow_prescribed_bed_events = true;
+        cfg.compute_backend = "workstation-cuda".to_owned();
+        let state = ApiState::open(dir.path())
+            .map_err(|e| e.to_string())?
+            .with_config(cfg);
+        let app = router(state);
+
+        // 1. 15 km domain with local interventions -> L2 at 256x256 with coarse-cell warning.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plan")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"domain_width_m":15000.0,"domain_height_m":15000.0,"has_local_interventions":true}"#,
+                    ))
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .map_err(|e| e.to_string())?;
+        let decision: ExecutionPlanDecision =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        assert_eq!(decision.fidelity_level, FidelityLevel::L2LocalHydraulic2d);
+        assert_eq!(decision.recommended_cols, 256);
+        assert_eq!(decision.recommended_rows, 256);
+        assert!(decision.effective_dx_m > 50.0);
+        assert!(!decision.warnings.is_empty());
+
+        // 2. Prescribed breach picks up CUDA & allow_prescribed_bed_events from ServerConfig.
+        let l3_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plan")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"domain_width_m":3000.0,"domain_height_m":3000.0,"target_dx_m":10.0,"has_prescribed_breach":true}"#,
+                    ))
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(l3_resp.status(), StatusCode::OK);
+        let l3_bytes = axum::body::to_bytes(l3_resp.into_body(), 1024 * 64)
+            .await
+            .map_err(|e| e.to_string())?;
+        let l3_decision: ExecutionPlanDecision =
+            serde_json::from_slice(&l3_bytes).map_err(|e| e.to_string())?;
+        assert_eq!(
+            l3_decision.fidelity_level,
+            FidelityLevel::L3EngineeringCoupled
+        );
+        assert_eq!(
+            l3_decision.recommended_backend,
+            ComputeBackend::WorkstationCudaF64
+        );
+        assert!(
+            l3_decision
+                .allowed_interventions
+                .iter()
+                .any(|i| i == "prescribed_breach")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn basin_jobs_enforce_pre_body_auth_horizon_caps_and_reject_2d_interventions()
+    -> Result<(), String> {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+
+        // 1. Hosted default (allow_async_jobs = false) returns 403 BEFORE body parse.
+        let hosted_state = ApiState::open(dir.path())
+            .map_err(|e| e.to_string())?
+            .with_config(ServerConfig::hosted_default());
+        let hosted_app = router(hosted_state);
+        let auth_resp = hosted_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/basin-jobs")
+                    .header("content-type", "application/json")
+                    .body(Body::from("not valid json {{{"))
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(auth_resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Local mode rejects horizon_steps > 168 with 422.
+        let local_state = ApiState::open(dir.path()).map_err(|e| e.to_string())?;
+        let local_app = router(local_state);
+        let spec = build_synthetic_river_network_spec(2)?;
+        let over_horizon_body = serde_json::json!({
+            "spec": spec,
+            "horizon_steps": 169
+        });
+        let horizon_resp = local_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/basin-jobs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&over_horizon_body).map_err(|e| e.to_string())?,
+                    ))
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(horizon_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 3. Rejects 2D bund/pond surface interventions with 422.
+        let bad_2d_body = serde_json::json!({
+            "spec": spec,
+            "bunds": [{ "kind": "raise_levee", "delta_m": 1.5 }]
+        });
+        let int_resp = local_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/basin-jobs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&bad_2d_body).map_err(|e| e.to_string())?,
+                    ))
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(int_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let int_bytes = axum::body::to_bytes(int_resp.into_body(), 1024 * 64)
+            .await
+            .map_err(|e| e.to_string())?;
+        let int_text = std::str::from_utf8(&int_bytes).map_err(|e| e.to_string())?;
+        assert!(
+            int_text.contains("2D surface interventions are not physically valid on 1D catchment routing"),
+            "unexpected error body: {int_text}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn basin_jobs_post_get_and_delete_lifecycle_works() -> Result<(), String> {
+        use crate::basin_jobs::BasinJobStatus;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let state = ApiState::open(dir.path()).map_err(|e| e.to_string())?;
+        let app = router(state.clone());
+
+        // 1. Submit a 2-step job and poll GET until completed.
+        let spec = build_synthetic_river_network_spec(2)?;
+        let submit_body = serde_json::json!({
+            "spec": spec,
+            "storm_scale": 1.25,
+            "horizon_steps": 2
+        });
+        let post_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/basin-jobs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&submit_body).map_err(|e| e.to_string())?,
+                    ))
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(post_resp.status(), StatusCode::ACCEPTED);
+        let post_bytes = axum::body::to_bytes(post_resp.into_body(), 1024 * 64)
+            .await
+            .map_err(|e| e.to_string())?;
+        let created: BasinJobRecord =
+            serde_json::from_slice(&post_bytes).map_err(|e| e.to_string())?;
+        assert_eq!(created.status, BasinJobStatus::Queued);
+
+        let mut latest = created.clone();
+        for _ in 0..100 {
+            let get_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/v1/basin-jobs/{}", created.job_id))
+                        .body(Body::empty())
+                        .map_err(|e| e.to_string())?,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(get_resp.status(), StatusCode::OK);
+            let get_bytes = axum::body::to_bytes(get_resp.into_body(), 1024 * 64)
+                .await
+                .map_err(|e| e.to_string())?;
+            latest = serde_json::from_slice(&get_bytes).map_err(|e| e.to_string())?;
+            if matches!(
+                latest.status,
+                BasinJobStatus::Completed | BasinJobStatus::Failed | BasinJobStatus::Cancelled
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            latest.status,
+            BasinJobStatus::Completed,
+            "expected completed basin job, got: {latest:?}"
+        );
+        let summary = latest
+            .summary
+            .as_ref()
+            .ok_or_else(|| "missing RiverNetworkReport summary".to_owned())?;
+        assert!(summary.branch_count >= 1);
+        assert!(summary.accepted_time_s > 0.0);
+
+        // 2. Hold both semaphore permits so a new job stays queued, then DELETE it -> 200 cancelled.
+        let p1 = Arc::clone(&state.river_network_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|e| e.to_string())?;
+        let p2 = Arc::clone(&state.river_network_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let post2_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/basin-jobs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&submit_body).map_err(|e| e.to_string())?,
+                    ))
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(post2_resp.status(), StatusCode::ACCEPTED);
+        let post2_bytes = axum::body::to_bytes(post2_resp.into_body(), 1024 * 64)
+            .await
+            .map_err(|e| e.to_string())?;
+        let queued: BasinJobRecord =
+            serde_json::from_slice(&post2_bytes).map_err(|e| e.to_string())?;
+        assert_eq!(queued.status, BasinJobStatus::Queued);
+
+        let del_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/basin-jobs/{}", queued.job_id))
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_bytes = axum::body::to_bytes(del_resp.into_body(), 1024 * 64)
+            .await
+            .map_err(|e| e.to_string())?;
+        let cancelled: BasinJobRecord =
+            serde_json::from_slice(&del_bytes).map_err(|e| e.to_string())?;
+        assert_eq!(cancelled.status, BasinJobStatus::Cancelled);
+
+        drop(p1);
+        drop(p2);
         Ok(())
     }
 }

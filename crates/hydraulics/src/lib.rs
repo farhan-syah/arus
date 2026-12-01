@@ -15,6 +15,7 @@ pub mod gauge_match;
 pub mod hand;
 pub mod land_cover;
 pub mod pipes;
+pub mod planner;
 pub mod pools;
 pub mod reach_extract;
 pub mod river_network;
@@ -51,6 +52,7 @@ pub use pipes::{
     PipeConduitSummary, PipeLateralInflowSpec, PipeNodeKindSpec, PipeNodeRunSpec, PipeNodeSummary,
     PipeOutfallSpec, PipeSectionSpec,
 };
+pub use planner::ExecutionPlanner;
 pub use pools::{
     CoupledPoolsEngine, CulvertBarrelSpec, LevelPoolSpec, PoolFinalState, PoolKnotSpec,
     PoolStructureRunReport, PoolStructureRunSpec, PoolStructureSpec, PumpKnotSpec,
