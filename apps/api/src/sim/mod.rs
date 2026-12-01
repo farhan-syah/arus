@@ -16,7 +16,7 @@ use arus_geo::{EarthworkSummary, TerrainEdit, TerrainGrid, parse_esri_ascii_boun
 use arus_hydraulics::{
     BaseflowSpec, BoundaryAxisSpec, BoundaryFaceSpec, BoundaryForcingSpec, CoastalForcingSpec,
     EnvelopeSummary, FrameCaptureConfig, FrameSeries, GridMetadata, GroundwaterSpec, LandSpec,
-    ProbeSpec, RainIntervalSpec, SurfacePhysicsOverrides, SurfaceRunSpec,
+    ProbeSpec, RainIntervalSpec, SurfacePhysicsOverrides, SurfaceRunSpec, derive_urban_hydraulics,
 };
 use arus_jobs::{CancellationToken, StepBudget};
 use arus_model_api::WaterBudget;
@@ -604,6 +604,12 @@ pub struct CreateSimulationRequest {
     /// Optional per-cell saturated soil conductivity grid (`cols * rows`, `mm/hr`, `>= 0.0`; `0.0` = impervious).
     #[serde(default)]
     pub soil_conductivity_grid_mm_per_hr: Option<Vec<f64>>,
+    /// Optional urban pluvial storm-drain intake capacity (`mm/hr`, `0.0..=200.0`).
+    #[serde(default)]
+    pub urban_drain_mm_hr: Option<f64>,
+    /// Optional row-major 10 m global land-cover class codes (`cols * rows`) for per-cell urban hydraulics.
+    #[serde(default)]
+    pub land_cover_classes: Option<Vec<u8>>,
     /// Optional run ID whose exact binary checkpoint (`h`, `qx`, `qy`, soil state) seeds `t = 0`.
     #[serde(default)]
     pub resume_checkpoint_run_id: Option<String>,
@@ -1018,6 +1024,26 @@ fn validate_request(
             ));
         }
     }
+    if let Some(mm_hr) = req.urban_drain_mm_hr
+        && (!mm_hr.is_finite() || !(0.0..=200.0).contains(&mm_hr))
+    {
+        return Err((
+            422,
+            "urban_drain_mm_hr must be finite in [0.0, 200.0]".to_owned(),
+        ));
+    }
+    if let Some(lc) = &req.land_cover_classes
+        && lc.len() != req.cols * req.rows
+    {
+        return Err((
+            422,
+            format!(
+                "land_cover_classes length ({}) != cols*rows ({})",
+                lc.len(),
+                req.cols * req.rows
+            ),
+        ));
+    }
     if !req.evaporation_mm_per_day.is_finite() || req.evaporation_mm_per_day < 0.0 {
         return Err((
             422,
@@ -1311,6 +1337,21 @@ fn compute_request_hash(req: &CreateSimulationRequest) -> [u8; 32] {
             for &v in kg {
                 hash_f64(&mut h, v);
             }
+        }
+    }
+    match req.urban_drain_mm_hr {
+        None => h.update([0u8]),
+        Some(mm_hr) => {
+            h.update([1u8]);
+            hash_f64(&mut h, mm_hr);
+        }
+    }
+    match &req.land_cover_classes {
+        None => h.update([0u8]),
+        Some(lc) => {
+            h.update([1u8]);
+            hash_usize(&mut h, lc.len());
+            h.update(lc.as_slice());
         }
     }
     hash_f64(&mut h, req.evaporation_mm_per_day);
@@ -2235,6 +2276,29 @@ where
         }
         adjusted
     });
+    let urban_drain_cap: Option<Vec<f64>> = if let Some(lc) = &req.land_cover_classes
+        && lc.len() == cols * rows
+    {
+        let urban = derive_urban_hydraulics(lc, req.urban_drain_mm_hr.unwrap_or(30.0));
+        manning_per_cell = Some(urban.manning_n);
+        Some(
+            urban
+                .drainage_capacity_m_per_s
+                .into_iter()
+                .map(|d| d * effective_time_compression)
+                .collect(),
+        )
+    } else if let Some(mm_hr) = req.urban_drain_mm_hr
+        && mm_hr > 0.0
+    {
+        Some(vec![
+            (mm_hr / 3_600_000.0) * effective_time_compression;
+            cols * rows
+        ])
+    } else {
+        None
+    };
+
     let mut engine = spec
         .build_engine_with_overrides(SurfacePhysicsOverrides {
             manning_n_per_cell: manning_per_cell.as_deref(),
@@ -2250,7 +2314,7 @@ where
                 None
             },
             interval_losses: Some(&interval_losses),
-            drainage_capacity_m_per_s: None,
+            drainage_capacity_m_per_s: urban_drain_cap.as_deref(),
             initial_checkpoint: initial_checkpoint.as_deref(),
             subgrid_fine_dem: req
                 .subgrid_fine_dem
@@ -2337,4 +2401,74 @@ where
         subgrid_wet_fraction,
         subgrid_wse_m,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_req() -> CreateSimulationRequest {
+        serde_json::from_str(
+            r#"{"cols":4,"rows":4,"dx_m":50.0,"rainfall_mm_per_hr":80.0,"duration_s":30.0}"#,
+        )
+        .expect("valid base request")
+    }
+
+    #[test]
+    fn urban_drain_mm_hr_validation_rejects_out_of_range_and_non_finite() {
+        let limits = ExecutionLimits::interactive();
+
+        let mut ok_req = base_req();
+        ok_req.urban_drain_mm_hr = Some(0.0);
+        assert!(validate_request(&ok_req, limits).is_ok());
+
+        ok_req.urban_drain_mm_hr = Some(30.0);
+        assert!(validate_request(&ok_req, limits).is_ok());
+
+        ok_req.urban_drain_mm_hr = Some(200.0);
+        assert!(validate_request(&ok_req, limits).is_ok());
+
+        for bad in [-0.1, 200.1, f64::NAN, f64::INFINITY] {
+            let mut req = base_req();
+            req.urban_drain_mm_hr = Some(bad);
+            let err = validate_request(&req, limits).expect_err("expected 422");
+            assert_eq!(err.0, 422);
+        }
+    }
+
+    #[test]
+    fn land_cover_classes_validation_checks_grid_length() {
+        let limits = ExecutionLimits::interactive();
+
+        let mut ok_req = base_req();
+        ok_req.land_cover_classes = Some(vec![50; 16]);
+        assert!(validate_request(&ok_req, limits).is_ok());
+
+        let mut bad_req = base_req();
+        bad_req.land_cover_classes = Some(vec![50; 15]);
+        let err = validate_request(&bad_req, limits).expect_err("expected 422");
+        assert_eq!(err.0, 422);
+    }
+
+    #[test]
+    fn cache_key_differentiates_urban_drain_and_land_cover() {
+        let base = base_req();
+        let h_none = compute_request_hash(&base);
+
+        let mut with_drain_30 = base.clone();
+        with_drain_30.urban_drain_mm_hr = Some(30.0);
+        let h_drain_30 = compute_request_hash(&with_drain_30);
+
+        let mut with_drain_60 = base.clone();
+        with_drain_60.urban_drain_mm_hr = Some(60.0);
+        let h_drain_60 = compute_request_hash(&with_drain_60);
+
+        let mut with_lc = with_drain_30.clone();
+        with_lc.land_cover_classes = Some(vec![50; 16]);
+        let h_lc = compute_request_hash(&with_lc);
+
+        assert_ne!(h_none, h_drain_30);
+        assert_ne!(h_drain_30, h_drain_60);
+        assert_ne!(h_drain_30, h_lc);
+    }
 }

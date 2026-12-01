@@ -106,6 +106,7 @@ const state = {
     enableEvap: true,
     enableDrain: true,
     stormDrainScore: 0.5,
+    urbanDrainMmHr: 0,
     tideMode: 'live', // live | spring-high | off
     compute: 'auto', // auto | server
   },
@@ -2691,6 +2692,7 @@ async function buildRequestPayload() {
     drainage_mm_per_hr: drainHr,
     storm_drain_score: Number.isFinite(sc.stormDrainScore) ? Math.min(1, Math.max(0, sc.stormDrainScore)) : 0.5,
     storm_drain_grid: Array.isArray(state.stormDrainGrid) && state.stormDrainGrid.length === cols * rows ? state.stormDrainGrid : null,
+    urban_drain_mm_hr: Number.isFinite(sc.urbanDrainMmHr) && sc.urbanDrainMmHr > 0 ? Math.min(200, sc.urbanDrainMmHr) : null,
     evaporation_mm_per_day: evapDay,
     observed_gauges: sc.startDry ? [] : (state.observedGauges || []),
     wind_x_m_per_s: sc.windX || 0,
@@ -2867,13 +2869,24 @@ async function tryLoadPrecomputedLive(basinId) {
 
 async function loadInitialLiveOrSim() {
   const qs = new URLSearchParams(window.location.search);
-  const isCustomParamSim = qs.get('presentation') === '1' || qs.get('fixed') === '1' || qs.has('rain');
+  const isAutoRunSim = qs.get('presentation') === '1' || qs.get('fixed') === '1';
+  const hasSharedSimParams = qs.has('rain') || qs.has('drain_mm_hr') || qs.has('dur');
+  const isSimulateRoute = qs.get('tab') === 'simulate' || state.profile === 'researcher';
   const ctxBasin = state.serverContext?.context?.basin_id;
-  if (!isCustomParamSim && ctxBasin && await tryLoadPrecomputedLive(ctxBasin)) {
+  if (!isAutoRunSim && !(isSimulateRoute && hasSharedSimParams) && ctxBasin && await tryLoadPrecomputedLive(ctxBasin)) {
     return;
   }
-  // In Simulate tab without pre-cached data, wait for user to click Run Simulation
-  if (state.profile === 'researcher' && !isCustomParamSim) return;
+  // In Simulate tab without presentation/fixed auto-run, wait for user to review and click Run Simulation
+  if (isSimulateRoute && !isAutoRunSim) {
+    if (hasSharedSimParams) {
+      updateSimDraftSummary();
+      openSimModal();
+      if (typeof showToast === 'function') {
+        showToast('Scenario loaded from link — review parameters and click Run Simulation.');
+      }
+    }
+    return;
+  }
   await runSimulation(false);
 }
 
@@ -4668,7 +4681,7 @@ function wireUi() {
       mode: 'forecast', horizon: '5d', rainMult: 1.0, stressMmDay: 150, stressDays: 3, stressPadM: 0,
       rainfallMmHr: 280, durationS: 360, hyetograph: 'peak-storm', soil: 'impervious',
       boundary: 'transmissive', manningN: 0.035, windX: 0, startDry: false,
-      enableEvap: true, enableDrain: true, tideMode: 'live', compute: 'auto', stormDrainScore: 0.5,
+      enableEvap: true, enableDrain: true, tideMode: 'live', compute: 'auto', stormDrainScore: 0.5, urbanDrainMmHr: 0,
     };
     populateSimModal();
   });
@@ -5612,6 +5625,9 @@ window.arusDirector = {
     }
     if (typeof opts.storm_drain_score === 'number' && Number.isFinite(opts.storm_drain_score)) {
       state.simConfig.stormDrainScore = Math.min(1, Math.max(0, opts.storm_drain_score));
+    }
+    if (typeof opts.urban_drain_mm_hr === 'number' && Number.isFinite(opts.urban_drain_mm_hr)) {
+      state.simConfig.urbanDrainMmHr = Math.min(200, Math.max(0, opts.urban_drain_mm_hr));
     }
     if (Array.isArray(opts.storm_drain_grid)) {
       state.stormDrainGrid = opts.storm_drain_grid.map(v => Math.min(1, Math.max(0, Number(v) || 0)));
@@ -7381,6 +7397,7 @@ function buildShareUrl() {
     if (sc.startDry) qs.set('start_dry', '1');
     if (!sc.enableEvap) qs.set('evap', '0');
     if (!sc.enableDrain) qs.set('drain', '0');
+    if (sc.urbanDrainMmHr > 0) qs.set('drain_mm_hr', String(sc.urbanDrainMmHr));
     if (sc.tideMode !== 'live') qs.set('tide', sc.tideMode);
     if (sc.soil !== 'impervious') qs.set('soil', sc.soil);
   }
@@ -7564,6 +7581,9 @@ function populateSimModal() {
     updateStormDrainLabel(sdPct);
   }
   updateStormDrainGridStatus();
+  if ($('sim-urban-drain')) {
+    $('sim-urban-drain').value = String(Number.isFinite(sc.urbanDrainMmHr) ? sc.urbanDrainMmHr : 0);
+  }
   $('sim-tide-mode').value = sc.tideMode;
   $('sim-compute').value = sc.compute;
   $('sim-rain').value = String(sc.rainfallMmHr);
@@ -7594,6 +7614,10 @@ function applySimModalDraft(shouldRun = false) {
   sc.enableDrain = $('sim-enable-drain').checked;
   if ($('sim-storm-drain')) {
     sc.stormDrainScore = Math.min(1, Math.max(0, (parseFloat($('sim-storm-drain').value) || 0) / 100));
+  }
+  if ($('sim-urban-drain')) {
+    const ud = parseFloat($('sim-urban-drain').value);
+    sc.urbanDrainMmHr = Number.isFinite(ud) ? Math.min(200, Math.max(0, ud)) : 0;
   }
   sc.tideMode = $('sim-tide-mode').value;
   sc.compute = $('sim-compute').value;
@@ -7928,6 +7952,10 @@ function applyStartupParams() {
   if (qs.get('start_dry') === '1') state.simConfig.startDry = true;
   if (qs.get('evap') === '0') state.simConfig.enableEvap = false;
   if (qs.get('drain') === '0') state.simConfig.enableDrain = false;
+  const drainMmHr = parseFloat(qs.get('drain_mm_hr'));
+  if (Number.isFinite(drainMmHr) && drainMmHr >= 0 && drainMmHr <= 200) {
+    state.simConfig.urbanDrainMmHr = drainMmHr;
+  }
   if (qs.get('tide') && ['live', 'spring-high', 'off'].includes(qs.get('tide'))) {
     state.simConfig.tideMode = qs.get('tide');
   }

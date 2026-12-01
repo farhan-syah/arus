@@ -698,6 +698,10 @@ fn StudioShell() -> Element {
                                 }
                             }
                             div { class: "field",
+                                span { class: "field-label", "Urban Storm Drain (mm/hr)" }
+                                input { id: "sim-urban-drain", class: "ctl-select", r#type: "number", min: "0", max: "200", step: "5", value: "0", placeholder: "0 = off" }
+                            }
+                            div { class: "field",
                                 span { class: "field-label", "Coastal Tide-Lock" }
                                 select { id: "sim-tide-mode", class: "ctl-select",
                                     option { value: "live", selected: true, "Live Hourly Tide" }
