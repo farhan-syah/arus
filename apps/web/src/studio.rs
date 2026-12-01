@@ -124,6 +124,13 @@ fn StudioShell() -> Element {
             span { id: "focus-chip-text", "Focus" }
             button { id: "btn-focus-clear", class: "btn btn-xs", "aria-label": "Clear boundary focus", "×" }
         }
+        div { id: "tool-hud", class: "hud tool-hud hidden", role: "status", "aria-live": "polite",
+            span { class: "tool-hud-dot", "aria-hidden": "true" }
+            span { id: "tool-hud-title", class: "tool-hud-title", "" }
+            span { class: "tool-hud-sep", "aria-hidden": "true", "·" }
+            span { id: "tool-hud-hint", class: "tool-hud-hint", "" }
+            button { id: "btn-tool-hud-done", class: "btn btn-xs tool-hud-done", r#type: "button", "Done (Esc)" }
+        }
         div { class: "mobile-dock mobile-only",
             button { id: "btn-mob-tools", class: "hud mob-pill", title: "Toggle Simulation Workbench", "Tools ▾" }
             button { id: "btn-mob-summary", class: "hud mob-pill", title: "Toggle Flood Outlook & Index",
@@ -132,16 +139,22 @@ fn StudioShell() -> Element {
             }
             button { id: "btn-mob-layers", class: "hud mob-pill", title: "Toggle Map Layers & Legend", "Layers ▾" }
         }
-        div { id: "sim-progress", class: "sim-overlay hidden", role: "dialog", "aria-modal": "true", "aria-live": "polite",
+        div { id: "sim-progress", class: "sim-overlay hidden", role: "status", "aria-live": "polite",
             div { class: "hud sim-overlay-card",
                 div { class: "sim-overlay-head",
                     div { class: "sim-overlay-title-row",
                         span { class: "sim-spinner sim-spinner-lg" }
                         strong { "Running Simulation" }
                     }
-                    span { id: "sim-elapsed", class: "sim-elapsed", "00:00.0" }
+                    div { class: "sim-overlay-meta",
+                        span { id: "sim-prog-pct", class: "sim-prog-pct", "" }
+                        span { id: "sim-elapsed", class: "sim-elapsed", "00:00.0" }
+                    }
                 }
                 div { id: "sim-progress-text", class: "sim-overlay-sub", "Preparing scenario…" }
+                div { class: "sim-prog-track",
+                    div { id: "sim-prog-fill", class: "sim-prog-fill indeterminate" }
+                }
                 div { class: "sim-stepper",
                     div { id: "sim-step-0", class: "sim-step active", "1. Terrain DEM" }
                     div { id: "sim-step-1", class: "sim-step", "2. Rainfall & Tide" }
@@ -149,8 +162,8 @@ fn StudioShell() -> Element {
                     div { id: "sim-step-3", class: "sim-step", "4. Rendering" }
                 }
                 div { class: "sim-overlay-foot",
-                    span { class: "sim-overlay-note", "Canvas locked until solve completes." }
-                    button { id: "btn-sim-abort", class: "btn", r#type: "button", "Cancel" }
+                    span { class: "sim-overlay-note", "Esc to cancel · Draft edits preserved" }
+                    button { id: "btn-sim-abort", class: "btn btn-xs sim-abort-btn", r#type: "button", "Cancel" }
                 }
             }
         }
@@ -232,10 +245,40 @@ fn StudioShell() -> Element {
                     input { id: "file-asc", r#type: "file", accept: ".asc,.txt", style: "display:none;" }
                 }
                 div { class: "tool-grid",
-                    button { class: "btn tool-btn", "data-tool": "pick", "Pick Basin" }
-                    button { class: "btn tool-btn", "data-tool": "floodpin", title: "Drop observed ground-report flood depth pin to seed initial water", "Flood Pin" }
-                    button { class: "btn tool-btn", "data-tool": "bund", title: "Click points along a riverbank to draw a continuous levee bund", "Bund Line" }
-                    button { class: "btn tool-btn", "data-tool": "pond", "Pond -0.8m" }
+                    button { class: "btn tool-btn", "data-tool": "pick", title: "Click anywhere on the map to recenter the simulation domain",
+                        svg { class: "tool-ico", width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true",
+                            circle { cx: "12", cy: "12", r: "7" }
+                            line { x1: "12", y1: "2", x2: "12", y2: "6" }
+                            line { x1: "12", y1: "18", x2: "12", y2: "22" }
+                            line { x1: "2", y1: "12", x2: "6", y2: "12" }
+                            line { x1: "18", y1: "12", x2: "22", y2: "12" }
+                        }
+                        span { "Pick Basin" }
+                    }
+                    button { class: "btn tool-btn", "data-tool": "floodpin", title: "Drop observed ground-report flood depth pin to seed initial water",
+                        svg { class: "tool-ico", width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true",
+                            path { d: "M12 22s7-6.2 7-12a7 7 0 1 0-14 0c0 5.8 7 12 7 12z" }
+                            circle { cx: "12", cy: "10", r: "2.5" }
+                        }
+                        span { "Flood Pin" }
+                    }
+                    button { class: "btn tool-btn", "data-tool": "bund", title: "Click points along a riverbank to draw a continuous levee bund",
+                        svg { class: "tool-ico", width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true",
+                            path { d: "M3 17l5-7 6 4 7-9" }
+                            circle { cx: "3", cy: "17", r: "2" }
+                            circle { cx: "8", cy: "10", r: "2" }
+                            circle { cx: "14", cy: "14", r: "2" }
+                            circle { cx: "21", cy: "5", r: "2" }
+                        }
+                        span { "Bund Line" }
+                    }
+                    button { class: "btn tool-btn", "data-tool": "pond", title: "Click inside the dashed domain to excavate a -0.8m detention pond",
+                        svg { class: "tool-ico", width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true",
+                            path { d: "M2 12c2 0 2-2 4-2s2 2 4 2 2-2 4-2 2 2 4 2 2-2 4-2" }
+                            path { d: "M3 17c2.5 2 5.5 3 9 3s6.5-1 9-3" }
+                        }
+                        span { "Pond -0.8m" }
+                    }
                 }
 
                 div { id: "floodpin-bar", class: "intervention-bar hidden",
@@ -295,8 +338,20 @@ fn StudioShell() -> Element {
                     span { class: "sec-title", "Inspect Results" }
                 }
                 div { class: "tool-grid",
-                    button { class: "btn tool-btn active", "data-tool": "inspect", "Inspect Cell" }
-                    button { class: "btn tool-btn", "data-tool": "xsection", "Profile A–B" }
+                    button { class: "btn tool-btn", "data-tool": "inspect", title: "Click any cell on the map to plot its flood hydrograph",
+                        svg { class: "tool-ico", width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true",
+                            polyline { points: "22 12 18 12 15 20 9 4 6 12 2 12" }
+                        }
+                        span { "Inspect Cell" }
+                    }
+                    button { class: "btn tool-btn", "data-tool": "xsection", title: "Click Point A then Point B on the map to plot a terrain & water profile",
+                        svg { class: "tool-ico", width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true",
+                            circle { cx: "5", cy: "17", r: "2.5" }
+                            circle { cx: "19", cy: "7", r: "2.5" }
+                            line { x1: "7.2", y1: "15.4", x2: "16.8", y2: "8.6" }
+                        }
+                        span { "Profile A–B" }
+                    }
                 }
                 div { class: "sec-head",
                     span { class: "sec-title", "GIS Exports" }
@@ -347,7 +402,7 @@ fn StudioShell() -> Element {
                 button { class: "btn", "data-layer": "velocity", "Velocity" }
                 button { class: "btn", "data-layer": "hazard", "Hazard" }
                 button { class: "btn", "data-layer": "arrival", "Arrival" }
-                button { class: "btn", "data-layer": "diff", "Δh Diff" }
+                button { class: "btn hidden", "data-layer": "diff", "Δh Diff" }
             }
             div { id: "legend-bar", class: "legend-bar" }
             div { id: "legend-ticks", class: "legend-ticks" }

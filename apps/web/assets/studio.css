@@ -316,9 +316,10 @@ button, input, select, textarea {
 .drawer {
   top: 66px;
   left: 12px;
-  width: 256px;
+  width: 268px;
   max-height: calc(100vh - 140px);
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -344,13 +345,39 @@ button, input, select, textarea {
 
 .tool-grid {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 5px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
 }
 .tool-btn {
-  padding: 6px 6px;
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 6px;
+  font-size: 11.5px;
+  font-weight: 500;
   text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+.tool-btn .tool-ico {
+  flex-shrink: 0;
+  opacity: 0.82;
+}
+.tool-btn:hover .tool-ico {
+  opacity: 1;
+}
+.tool-btn.active {
+  border-color: var(--accent);
+  background: rgba(2, 132, 199, 0.14);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.22);
+}
+.tool-btn.active .tool-ico {
+  opacity: 1;
 }
 
 .divider {
@@ -360,19 +387,33 @@ button, input, select, textarea {
 }
 
 .intervention-bar {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 5px;
+  gap: 6px;
   padding: 6px 8px;
   border-radius: 8px;
   background: rgba(13, 148, 136, 0.10);
   border: 1px solid rgba(13, 148, 136, 0.28);
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--ink-1);
 }
-.iv-actions { display: flex; gap: 4px; }
+.intervention-bar > span {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.iv-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
 
 .field {
   display: flex;
@@ -443,6 +484,8 @@ input[type="range"] {
 }
 .ctl-select-xs {
   width: auto;
+  min-width: 0;
+  max-width: 100%;
   height: 24px;
   font-size: 11px;
   padding: 0 4px;
@@ -901,23 +944,24 @@ input[type="range"] {
 }
 .sim-overlay {
   position: fixed;
-  inset: 0;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
   z-index: 95;
-  background: rgba(15, 23, 42, 0.36);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
+  pointer-events: auto;
+  max-width: calc(100vw - 24px);
+}
+.sim-overlay.has-bottom-bar {
+  bottom: 78px;
 }
 .sim-overlay-card {
   position: static;
-  width: min(400px, 92vw);
-  padding: 16px 18px;
+  width: min(420px, calc(100vw - 24px));
+  padding: 13px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 9px;
+  border-color: var(--hud-border-hi);
 }
 .sim-overlay-head {
   display: flex;
@@ -928,13 +972,25 @@ input[type="range"] {
 .sim-overlay-title-row {
   display: flex;
   align-items: center;
-  gap: 9px;
-  font-size: 14px;
+  gap: 8px;
+  font-size: 13.5px;
   color: var(--ink-1);
 }
+.sim-overlay-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sim-prog-pct {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
 .sim-spinner-lg {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
   border-width: 2.5px;
 }
 .sim-elapsed {
@@ -942,10 +998,45 @@ input[type="range"] {
   font-size: 12px;
   font-weight: 600;
   color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
 }
 .sim-overlay-sub {
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--ink-2);
+}
+.sim-prog-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--hud-well);
+  border: 1px solid var(--hud-border);
+  overflow: hidden;
+}
+.sim-prog-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #0284c7, #38bdf8);
+  transition: width 220ms ease;
+}
+.sim-prog-fill.indeterminate {
+  width: 42%;
+  background: linear-gradient(90deg, transparent 0%, #0284c7 35%, #38bdf8 65%, transparent 100%);
+  animation: sim-prog-shimmer 1.35s ease-in-out infinite;
+}
+@keyframes sim-prog-shimmer {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(260%); }
+}
+.sim-abort-btn {
+  padding: 4px 11px;
+  font-weight: 600;
+}
+.sim-abort-btn:hover {
+  border-color: rgba(225, 29, 72, 0.55);
+  color: var(--danger);
+  background: rgba(225, 29, 72, 0.10);
 }
 .sim-stepper {
   display: grid;
@@ -1430,6 +1521,69 @@ a.btn {
   font-size: 12px;
   font-weight: 600;
   color: var(--ink-1);
+}
+.tool-hud {
+  position: fixed;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 36;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 320px);
+  padding: 6px 8px 6px 12px;
+  border-radius: 999px;
+  border-color: var(--hud-border-hi);
+  font-size: 12px;
+  color: var(--ink-1);
+  pointer-events: auto;
+}
+.tool-hud-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.22);
+  flex-shrink: 0;
+}
+.tool-hud-title {
+  font-weight: 600;
+  color: var(--ink-1);
+  white-space: nowrap;
+}
+.tool-hud-sep {
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+.tool-hud-hint {
+  color: var(--ink-2);
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tool-hud-done {
+  flex-shrink: 0;
+  margin-left: 2px;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-weight: 600;
+}
+[data-profile="public"] #tool-hud,
+[data-presentation="true"] #tool-hud {
+  display: none !important;
+}
+@media (max-width: 820px) {
+  .tool-hud {
+    top: 112px;
+    max-width: calc(100vw - 24px);
+    padding: 5px 8px 5px 10px;
+    font-size: 11.5px;
+  }
+  .tool-hud-hint {
+    max-width: 180px;
+  }
 }
 .fb-track {
   touch-action: none;

@@ -2020,6 +2020,7 @@ function handleMapClick(lon, lat) {
     return;
   }
 
+  if (state.tool !== 'inspect') return;
   state.selectedCell = { col: hit.col, row: hit.row };
   renderHydrographInspector();
 }
@@ -2704,6 +2705,28 @@ async function buildRequestPayload() {
   };
 }
 
+function applySimulateViewportBounds(bounds) {
+  if (!map) return;
+  if (!Array.isArray(bounds) || bounds.length < 4) {
+    map.setMaxBounds(null);
+    return;
+  }
+  const w = Number(bounds[0]);
+  const s = Number(bounds[1]);
+  const e = Number(bounds[2]);
+  const n = Number(bounds[3]);
+  if (![w, s, e, n].every(Number.isFinite) || e <= w || n <= s) {
+    map.setMaxBounds(null);
+    return;
+  }
+  const padW = (e - w) * 0.35;
+  const padH = (n - s) * 0.35;
+  map.setMaxBounds([
+    [Math.max(-180, w - padW), Math.max(-85, s - padH)],
+    [Math.min(180, e + padW), Math.min(85, n + padH)],
+  ]);
+}
+
 function applyLoadedSimulation(grid, frames, runId, engineLabel, framesBuf = null) {
   state.grid = grid;
   state.frames = frames;
@@ -2720,6 +2743,9 @@ function applyLoadedSimulation(grid, frames, runId, engineLabel, framesBuf = nul
   seedParticles();
   ensureMapLayers();
   updateDomainOutline(state.grid.metadata.wgs84_bounds);
+  if (state.profile === 'researcher') {
+    applySimulateViewportBounds(state.grid?.metadata?.wgs84_bounds);
+  }
   lastRasterKey = '';
 
   const scrubber = $('scrubber');
@@ -2727,6 +2753,7 @@ function applyLoadedSimulation(grid, frames, runId, engineLabel, framesBuf = nul
   scrubber.value = String(state.frameIdx);
   updateHonestyPill();
   updateTimeReadout();
+  syncDiffLayerVisibility();
   setLayer(state.layer);
 }
 
@@ -2937,6 +2964,10 @@ function runBrowserSimulation(payload, abortSignal) {
     const onMsg = (e) => {
       const msg = e.data;
       if (!msg || msg.id !== id) return;
+      if (msg.type === 'progress') {
+        setSimProgress(msg.text || 'Solving in browser (WebGPU / WASM)…', 2, typeof msg.pct === 'number' ? msg.pct : null);
+        return;
+      }
       cleanup();
       if (!msg.ok) {
         reject(new Error(msg.error || 'Browser WASM solver error'));
@@ -3015,19 +3046,20 @@ function setSimPhase(phase) {
   if (next === 'draft') {
     updateSimDraftSummary();
     if (state.profile === 'researcher' && (state.tool === 'inspect' || state.tool === 'xsection')) {
-      setTool('bund');
+      setTool(null);
     }
     if ($('inspector')) $('inspector').classList.add('hidden');
     $('sim-dir-drawer')?.classList.add('hidden');
   } else if (next === 'results') {
     updateSimResultMeta();
-    if (state.profile === 'researcher' && !['inspect', 'xsection'].includes(state.tool)) {
-      setTool('inspect');
+    if (state.profile === 'researcher' && state.tool && !['inspect', 'xsection'].includes(state.tool)) {
+      setTool(null);
     }
   }
+  updateToolHud();
 }
 
-function setSimProgress(text, stageIdx = -1) {
+function setSimProgress(text, stageIdx = -1, pct = null) {
   const overlay = $('sim-progress');
   if (!overlay) return;
   if (!text) {
@@ -3038,7 +3070,29 @@ function setSimProgress(text, stageIdx = -1) {
     }
     return;
   }
+  const fb = $('forecast-bar');
+  const tl = $('timeline');
+  const barVisible = [fb, tl].some((el) => el && !el.classList.contains('hidden') && window.getComputedStyle(el).display !== 'none');
+  overlay.classList.toggle('has-bottom-bar', barVisible);
+
   if ($('sim-progress-text')) $('sim-progress-text').textContent = text;
+  const fill = $('sim-prog-fill');
+  const pctEl = $('sim-prog-pct');
+  const resolvedPct = (typeof pct === 'number' && Number.isFinite(pct))
+    ? Math.max(0, Math.min(100, pct))
+    : (stageIdx === 3 ? 92 : null);
+  if (fill) {
+    if (resolvedPct !== null) {
+      fill.classList.remove('indeterminate');
+      fill.style.width = `${resolvedPct.toFixed(1)}%`;
+    } else {
+      fill.classList.add('indeterminate');
+      fill.style.width = '';
+    }
+  }
+  if (pctEl) {
+    pctEl.textContent = resolvedPct !== null ? `${Math.round(resolvedPct)}%` : '';
+  }
   if (overlay.classList.contains('hidden')) {
     simProgressStartMs = performance.now();
     if ($('sim-elapsed')) $('sim-elapsed').textContent = '00:00.0';
@@ -3227,7 +3281,8 @@ async function runSimulation(compareMode) {
                 err.name = 'AbortError';
                 throw err;
               }
-              setSimProgress(`Solving basin job… ${Math.round(rec.progress_pct || 0)}%`);
+              const pctVal = Number(rec.progress_pct || 0);
+              setSimProgress(`Solving basin job… ${Math.round(pctVal)}%`, 2, pctVal);
               await new Promise((r) => setTimeout(r, 450));
             }
           } finally {
@@ -4116,20 +4171,87 @@ function updateInterventionBar() {
   $('btn-compare').disabled = count === 0;
 }
 
+function getActiveToolHudSpec(tool) {
+  if (!tool) return null;
+  if (tool === 'pick') {
+    return { title: 'Pick Basin', hint: 'Click anywhere on the map to recenter domain' };
+  }
+  if (tool === 'floodpin') {
+    return { title: 'Flood Pin', hint: 'Click inside dashed domain to place · Esc to exit' };
+  }
+  if (tool === 'bund') {
+    const h = parseFloat($('bund-height')?.value || '2.0') || 2.0;
+    return { title: `Bund Line (+${h.toFixed(1)} m)`, hint: 'Draw inside dashed domain · Esc to exit' };
+  }
+  if (tool === 'pond') {
+    return { title: 'Pond (−0.8 m)', hint: 'Click inside dashed domain to excavate · Esc to exit' };
+  }
+  if (tool === 'inspect') {
+    return { title: 'Inspect Cell', hint: 'Click any cell on the map to plot hydrograph · Esc to exit' };
+  }
+  if (tool === 'xsection') {
+    return { title: 'Profile A–B', hint: 'Click Point A then Point B on the map · Esc to exit' };
+  }
+  return null;
+}
+
+function updateToolHud() {
+  const hud = $('tool-hud');
+  const spec = state.profile === 'researcher' ? getActiveToolHudSpec(state.tool) : null;
+  if (hud) {
+    if (spec) {
+      if ($('tool-hud-title')) $('tool-hud-title').textContent = spec.title;
+      if ($('tool-hud-hint')) $('tool-hud-hint').textContent = spec.hint;
+      hud.classList.remove('hidden');
+    } else {
+      hud.classList.add('hidden');
+    }
+  }
+  if (map) {
+    const canvas = map.getCanvas();
+    if (canvas) {
+      if (spec) {
+        canvas.style.cursor = 'crosshair';
+      } else if (!state.pickingStressSite && !state.pinDropMode) {
+        canvas.style.cursor = '';
+      }
+    }
+  }
+}
+
+function syncDiffLayerVisibility() {
+  const hasDiff = Boolean(state.diffData && state.diffData.delta_max_depth_m);
+  document.querySelectorAll('[data-layer="diff"]').forEach((el) => {
+    el.classList.toggle('hidden', !hasDiff);
+  });
+  if (!hasDiff && state.layer === 'diff') {
+    state.layer = 'depth';
+    document.querySelectorAll('[data-layer]').forEach((el) => {
+      el.classList.toggle('active', el.dataset.layer === 'depth');
+    });
+  }
+}
+
 function setTool(tool) {
-  state.tool = tool;
+  const next = tool || null;
+  state.tool = next;
+  if (next === 'pick' && map) {
+    map.setMaxBounds(null);
+  }
   document.querySelectorAll('[data-tool]').forEach((el) => {
-    el.classList.toggle('active', el.dataset.tool === tool);
+    el.classList.toggle('active', Boolean(next) && el.dataset.tool === next);
   });
   updateFloodPinBar();
+  updateToolHud();
   if (map && layersReady && map.getLayer('arus-domain-outline')) {
     const isPres = document.documentElement.dataset.presentation === 'true';
-    const showBox = !isPres && !state.boundaryGeoJson && ['pick', 'floodpin', 'bund', 'pond'].includes(tool);
+    const showBox = !isPres && !state.boundaryGeoJson && ['pick', 'floodpin', 'bund', 'pond'].includes(next);
     map.setLayoutProperty('arus-domain-outline', 'visibility', showBox ? 'visible' : 'none');
   }
 }
 
 function setLayer(layer) {
+  syncDiffLayerVisibility();
   if (layer === 'diff' && !state.diffData) layer = 'depth';
   if (!['depth', 'velocity', 'hazard', 'arrival', 'diff'].includes(layer)) layer = 'depth';
   state.layer = layer;
@@ -4577,8 +4699,13 @@ function wireUi() {
     el.addEventListener('click', () => setUiProfile(el.dataset.profile, true));
   });
   document.querySelectorAll('[data-tool]').forEach((el) => {
-    el.addEventListener('click', () => setTool(el.dataset.tool));
+    el.addEventListener('click', () => {
+      const next = el.dataset.tool;
+      setTool(state.tool === next ? null : next);
+    });
   });
+  $('btn-tool-hud-done')?.addEventListener('click', () => setTool(null));
+  $('bund-height')?.addEventListener('change', () => updateToolHud());
   document.querySelectorAll('[data-layer]').forEach((el) => {
     el.addEventListener('click', () => {
       state.displayPrefs.layer = el.dataset.layer;
@@ -4699,7 +4826,18 @@ function wireUi() {
   });
 
   $('btn-share').addEventListener('click', copyShareLink);
-  $('btn-sim-abort').addEventListener('click', () => { if (state.activeAbort) state.activeAbort.abort(); });
+  $('btn-sim-abort').addEventListener('click', () => {
+    if (state.activeAbort) {
+      state.activeAbort.abort();
+    } else {
+      if (state.simWorker) {
+        try { state.simWorker.terminate(); } catch (_) {}
+        state.simWorker = null;
+      }
+      setSimProgress(null);
+      if (state.profile === 'researcher') setSimPhase('draft');
+    }
+  });
   $('btn-toast-close').addEventListener('click', () => $('toast-bar').classList.add('hidden'));
   $('btn-toast-retry').addEventListener('click', () => {
     $('toast-bar').classList.add('hidden');
@@ -4952,8 +5090,8 @@ function wireUi() {
         state.pickingStressSite = false;
         document.body.classList.remove('picking-site');
         showToast('Site pick cancelled.');
-      } else if (state.tool !== 'inspect' && (state.profile !== 'researcher' || state.simPhase === 'results')) {
-        setTool('inspect');
+      } else if (state.profile === 'researcher' && state.tool) {
+        setTool(null);
       }
       return;
     }
@@ -5792,12 +5930,13 @@ function setUiProfile(profile, persist = false) {
     el.classList.toggle('active', el.dataset.profile === state.profile);
   });
   if (state.profile === 'public') {
-    if (state.tool !== 'inspect') setTool('inspect');
+    if (state.tool) setTool(null);
     if (state.layer === 'diff') setLayer('depth');
     if ($('inspector')) $('inspector').classList.add('hidden');
     $('sim-dir-drawer')?.classList.add('hidden');
     if (map) {
       try { map.setTerrain(null); } catch (_) {}
+      map.setMaxBounds(null);
       map.setMaxZoom(15.5);
       if (map.getZoom() > 15.5) map.setZoom(15.5);
     }
@@ -5826,7 +5965,14 @@ function setUiProfile(profile, persist = false) {
     refreshSavedCountBadge();
     const hasCustomSim = Boolean(state.frames.length && state.activeEngine && state.activeEngine !== 'Live · Cached');
     setSimPhase(hasCustomSim ? 'results' : 'draft');
+    if (hasCustomSim && state.grid?.metadata?.wgs84_bounds) {
+      applySimulateViewportBounds(state.grid.metadata.wgs84_bounds);
+    } else if (map) {
+      map.setMaxBounds(null);
+    }
   }
+  syncDiffLayerVisibility();
+  updateToolHud();
   updateLiveMetrics();
   if (persist) saveUserPrefs({ profile: state.profile });
 }
@@ -6747,6 +6893,8 @@ function startCleanSimDraft() {
   state.xsecPts = [];
   state.selectedCell = null;
   state.staticVectorsDirty = true;
+  if (map) map.setMaxBounds(null);
+  syncDiffLayerVisibility();
   updateInterventionBar();
   updateFloodPinBar();
   renderFloodCanvas(false);
@@ -6896,6 +7044,7 @@ async function openSimDirRun(meta) {
     if (typeof cfg.antecedentMm === 'number') state.antecedentMm = cfg.antecedentMm;
     if (Array.isArray(cfg.observedGauges)) state.observedGauges = cfg.observedGauges.map((x) => ({ ...x }));
     state.diffData = null;
+    syncDiffLayerVisibility();
     if (state.layer === 'diff') setLayer('depth');
     if (cfg.boundaryGeoJson) {
       state.activeBoundaryName = cfg.boundaryName || null;
@@ -6955,6 +7104,7 @@ async function forkSimDirRun(meta) {
   state.selectedCell = null;
   state.lastBundCell = null;
   state.uploadedDem = null;
+  syncDiffLayerVisibility();
   if (state.layer === 'diff') setLayer('depth');
   if (cfg.boundaryGeoJson) {
     state.activeBoundaryName = cfg.boundaryName || null;
@@ -8144,6 +8294,17 @@ function ecmwfRainHrRgba(mmHr) {
 const wxAnim = {
   rainCanvas: null,
   windCanvas: null,
+  offCanvas: null,
+  offCtx: null,
+  imgData: null,
+  stormCanvas: null,
+  stormCtx: null,
+  stormImgData: null,
+  stormCompCanvas: null,
+  stormCompCtx: null,
+  uField: null,
+  vField: null,
+  projCache: null,
   field: null,       // { gw, gh, u: Float32Array, v: Float32Array, w, h }
   particles: [],
   rafId: null,
@@ -8296,11 +8457,10 @@ async function ensureGlobalWeatherMeta() {
   } catch (_) {}
   wxAnim.metaLoading = false;
   if (wxAnim.meta) {
+    const { s0, s1 } = pickGlobalStepBracket(wxAnim.meta);
+    if (!wxAnim.stepCache.has(s0)) ensureGlobalWeatherStep(s0);
+    if (s1 !== s0 && !wxAnim.stepCache.has(s1)) ensureGlobalWeatherStep(s1);
     if (overlayState.showWeather) renderWeatherOverlay(true);
-    else {
-      const stepH = pickGlobalStepH(wxAnim.meta);
-      if (!wxAnim.stepCache.has(stepH)) ensureGlobalWeatherStep(stepH);
-    }
   }
   return wxAnim.meta;
 }
@@ -8430,16 +8590,40 @@ function renderWeatherOverlay(force) {
   wxAnim.lastKey = key;
 
   // True geographic (lon, lat) projection from the 0.25-deg global RGBA texture
-  const gw = 200;
-  const gh = 125;
-  const uField = new Float32Array(gw * gh);
-  const vField = new Float32Array(gw * gh);
-  const off = document.createElement('canvas');
-  off.width = gw;
-  off.height = gh;
-  const octx = off.getContext('2d');
-  const img = octx.createImageData(gw, gh);
+  const gw = 120;
+  const gh = 75;
+  const cellCount = gw * gh;
+
+  if (!wxAnim.offCanvas || wxAnim.offCanvas.width !== gw || wxAnim.offCanvas.height !== gh) {
+    wxAnim.offCanvas = document.createElement('canvas');
+    wxAnim.offCanvas.width = gw;
+    wxAnim.offCanvas.height = gh;
+    wxAnim.offCtx = wxAnim.offCanvas.getContext('2d');
+    wxAnim.imgData = wxAnim.offCtx.createImageData(gw, gh);
+    wxAnim.stormCanvas = document.createElement('canvas');
+    wxAnim.stormCanvas.width = gw;
+    wxAnim.stormCanvas.height = gh;
+    wxAnim.stormCtx = wxAnim.stormCanvas.getContext('2d');
+    wxAnim.stormImgData = wxAnim.stormCtx.createImageData(gw, gh);
+    wxAnim.uField = new Float32Array(cellCount);
+    wxAnim.vField = new Float32Array(cellCount);
+  }
+  const off = wxAnim.offCanvas;
+  const octx = wxAnim.offCtx;
+  const img = wxAnim.imgData;
   const out = img.data;
+  out.fill(0);
+
+  const stormOff = wxAnim.stormCanvas;
+  const soctx = wxAnim.stormCtx;
+  const stormImg = wxAnim.stormImgData;
+  const stormOut = stormImg.data;
+  stormOut.fill(0);
+
+  const uField = wxAnim.uField;
+  const vField = wxAnim.vField;
+  uField.fill(0);
+  vField.fill(0);
 
   const tw = tex.width;
   const th = tex.height;
@@ -8450,78 +8634,113 @@ function renderWeatherOverlay(force) {
   const vMin = wxAnim.meta.v_range_ms ? wxAnim.meta.v_range_ms[0] : -40;
   const vSpan = wxAnim.meta.v_range_ms ? (wxAnim.meta.v_range_ms[1] - vMin) : 80;
   const tpMax = Number(wxAnim.meta.tp3h_max_mm || 60);
-  const stormOff = document.createElement('canvas');
-  stormOff.width = gw;
-  stormOff.height = gh;
-  const soctx = stormOff.getContext('2d');
-  const stormImg = soctx.createImageData(gw, gh);
-  const stormOut = stormImg.data;
+  const zoom = map.getZoom();
+  const spdScale = Math.min(0.15, Math.max(0.05, 0.035 + zoom * 0.014));
   let hasStorm = false;
 
-  for (let gy = 0; gy < gh; gy++) {
-    const sy = ((gy + 0.5) / gh) * h;
-    for (let gx = 0; gx < gw; gx++) {
-      const sx = ((gx + 0.5) / gw) * w;
-      const ll = map.unproject([sx, sy]);
-      if (ll.lat > 85.0 || ll.lat < -85.0) continue;
-      const lonNorm = ((((ll.lng + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
-      const latNorm = ((90.0 - Math.max(-90.0, Math.min(90.0, ll.lat))) / 180.0) * (th - 1);
-      const c0 = Math.floor(lonNorm) % tw;
-      const c1 = (c0 + 1) % tw;
-      const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
-      const r1 = Math.min(th - 1, r0 + 1);
-      const tx = lonNorm - Math.floor(lonNorm);
-      const ty = latNorm - r0;
-
-      const i00 = (r0 * tw + c0) * 4;
-      const i10 = (r0 * tw + c1) * 4;
-      const i01 = (r1 * tw + c0) * 4;
-      const i11 = (r1 * tw + c1) * 4;
-      const w00 = (1 - tx) * (1 - ty);
-      const w10 = tx * (1 - ty);
-      const w01 = (1 - tx) * ty;
-      const w11 = tx * ty;
-
-      let rB = td[i00]*w00 + td[i10]*w10 + td[i01]*w01 + td[i11]*w11;
-      let gB = td[i00+1]*w00 + td[i10+1]*w10 + td[i01+1]*w01 + td[i11+1]*w11;
-      const bB0 = td[i00+2]*w00 + td[i10+2]*w10 + td[i01+2]*w01 + td[i11+2]*w11;
-      const f0 = bB0 / 255.0;
-      let mmHr = (f0 * f0 * tpMax) / 3.0;
-      if (td1) {
-        const rB1 = td1[i00]*w00 + td1[i10]*w10 + td1[i01]*w01 + td1[i11]*w11;
-        const gB1 = td1[i00+1]*w00 + td1[i10+1]*w10 + td1[i01+1]*w01 + td1[i11+1]*w11;
-        const bB1 = td1[i00+2]*w00 + td1[i10+2]*w10 + td1[i01+2]*w01 + td1[i11+2]*w11;
-        const f1 = bB1 / 255.0;
-        const mmHr1 = (f1 * f1 * tpMax) / 3.0;
-        rB = rB * (1 - alpha) + rB1 * alpha;
-        gB = gB * (1 - alpha) + gB1 * alpha;
-        mmHr = mmHr * (1 - alpha) + mmHr1 * alpha;
-      }
-
-      const uMs = uMin + (rB / 255.0) * uSpan;
-      const vMs = vMin + (gB / 255.0) * vSpan;
-
-      // Exact screen-space velocity scaled calmly by zoom: +u = east (+x), +v = north (-y)
-      const spdScale = Math.min(0.15, Math.max(0.05, 0.035 + map.getZoom() * 0.014));
-      const gi = gy * gw + gx;
-      uField[gi] = uMs * spdScale;
-      vField[gi] = -vMs * spdScale;
-
-      const rgba = ecmwfRainHrRgba(mmHr);
-      if (rgba) {
-        const pi = gi * 4;
-        out[pi] = rgba[0];
-        out[pi + 1] = rgba[1];
-        out[pi + 2] = rgba[2];
-        out[pi + 3] = rgba[3];
-        if (mmHr >= 2.5) {
-          hasStorm = true;
-          const intensity = Math.min(1.0, (mmHr - 2.5) / 5.5);
-          stormOut[pi] = 255;
-          stormOut[pi + 1] = 255;
-          stormOut[pi + 2] = 235;
-          stormOut[pi + 3] = Math.round(intensity * 215);
+  const projKey = `${ctr.lng.toFixed(4)}:${ctr.lat.toFixed(4)}:${zoom.toFixed(3)}:${w}x${h}:${tw}x${th}`;
+  let pc = wxAnim.projCache;
+  if (!pc || pc.key !== projKey || pc.valid.length !== cellCount) {
+    if (!pc || pc.valid.length !== cellCount) {
+      pc = {
+        key: projKey,
+        i00: new Uint32Array(cellCount),
+        i10: new Uint32Array(cellCount),
+        i01: new Uint32Array(cellCount),
+        i11: new Uint32Array(cellCount),
+        w00: new Float32Array(cellCount),
+        w10: new Float32Array(cellCount),
+        w01: new Float32Array(cellCount),
+        w11: new Float32Array(cellCount),
+        valid: new Uint8Array(cellCount),
+      };
+      wxAnim.projCache = pc;
+    } else {
+      pc.key = projKey;
+    }
+    const { i00, i10, i01, i11, w00, w10, w01, w11, valid } = pc;
+    for (let gy = 0; gy < gh; gy++) {
+      const sy = ((gy + 0.5) / gh) * h;
+      const rowBase = gy * gw;
+      for (let gx = 0; gx < gw; gx++) {
+        const gi = rowBase + gx;
+        const sx = ((gx + 0.5) / gw) * w;
+        const ll = map.unproject([sx, sy]);
+        if (ll.lat > 85.0 || ll.lat < -85.0) {
+          valid[gi] = 0;
+          continue;
         }
+        valid[gi] = 1;
+        const lonNorm = ((((ll.lng + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
+        const latNorm = ((90.0 - Math.max(-90.0, Math.min(90.0, ll.lat))) / 180.0) * (th - 1);
+        const c0 = Math.floor(lonNorm) % tw;
+        const c1 = (c0 + 1) % tw;
+        const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
+        const r1 = Math.min(th - 1, r0 + 1);
+        const tx = lonNorm - Math.floor(lonNorm);
+        const ty = latNorm - r0;
+        i00[gi] = (r0 * tw + c0) * 4;
+        i10[gi] = (r0 * tw + c1) * 4;
+        i01[gi] = (r1 * tw + c0) * 4;
+        i11[gi] = (r1 * tw + c1) * 4;
+        w00[gi] = (1 - tx) * (1 - ty);
+        w10[gi] = tx * (1 - ty);
+        w01[gi] = (1 - tx) * ty;
+        w11[gi] = tx * ty;
+      }
+    }
+  }
+
+  const { i00: pI00, i10: pI10, i01: pI01, i11: pI11, w00: pW00, w10: pW10, w01: pW01, w11: pW11, valid: pValid } = pc;
+  const oneMinusAlpha = 1 - alpha;
+  for (let gi = 0; gi < cellCount; gi++) {
+    if (!pValid[gi]) continue;
+    const i00 = pI00[gi];
+    const i10 = pI10[gi];
+    const i01 = pI01[gi];
+    const i11 = pI11[gi];
+    const w00 = pW00[gi];
+    const w10 = pW10[gi];
+    const w01 = pW01[gi];
+    const w11 = pW11[gi];
+
+    let rB = td[i00]*w00 + td[i10]*w10 + td[i01]*w01 + td[i11]*w11;
+    let gB = td[i00+1]*w00 + td[i10+1]*w10 + td[i01+1]*w01 + td[i11+1]*w11;
+    const bB0 = td[i00+2]*w00 + td[i10+2]*w10 + td[i01+2]*w01 + td[i11+2]*w11;
+    const f0 = bB0 / 255.0;
+    let mmHr = (f0 * f0 * tpMax) / 3.0;
+    if (td1) {
+      const rB1 = td1[i00]*w00 + td1[i10]*w10 + td1[i01]*w01 + td1[i11]*w11;
+      const gB1 = td1[i00+1]*w00 + td1[i10+1]*w10 + td1[i01+1]*w01 + td1[i11+1]*w11;
+      const bB1 = td1[i00+2]*w00 + td1[i10+2]*w10 + td1[i01+2]*w01 + td1[i11+2]*w11;
+      const f1 = bB1 / 255.0;
+      const mmHr1 = (f1 * f1 * tpMax) / 3.0;
+      rB = rB * oneMinusAlpha + rB1 * alpha;
+      gB = gB * oneMinusAlpha + gB1 * alpha;
+      mmHr = mmHr * oneMinusAlpha + mmHr1 * alpha;
+    }
+
+    const uMs = uMin + (rB / 255.0) * uSpan;
+    const vMs = vMin + (gB / 255.0) * vSpan;
+
+    // Exact screen-space velocity scaled calmly by zoom: +u = east (+x), +v = north (-y)
+    uField[gi] = uMs * spdScale;
+    vField[gi] = -vMs * spdScale;
+
+    const rgba = ecmwfRainHrRgba(mmHr);
+    if (rgba) {
+      const pi = gi * 4;
+      out[pi] = rgba[0];
+      out[pi + 1] = rgba[1];
+      out[pi + 2] = rgba[2];
+      out[pi + 3] = rgba[3];
+      if (mmHr >= 2.5) {
+        hasStorm = true;
+        const intensity = Math.min(1.0, (mmHr - 2.5) / 5.5);
+        stormOut[pi] = 255;
+        stormOut[pi + 1] = 255;
+        stormOut[pi + 2] = 235;
+        stormOut[pi + 3] = Math.round(intensity * 215);
       }
     }
   }
@@ -8560,10 +8779,17 @@ function renderWeatherOverlay(force) {
       wxAnim.boltTile = tile;
     }
     soctx.putImageData(stormImg, 0, 0);
-    const sc = document.createElement('canvas');
-    sc.width = w;
-    sc.height = h;
-    const sctx = sc.getContext('2d');
+    if (!wxAnim.stormCompCanvas || wxAnim.stormCompCanvas.width !== w || wxAnim.stormCompCanvas.height !== h) {
+      wxAnim.stormCompCanvas = document.createElement('canvas');
+      wxAnim.stormCompCanvas.width = w;
+      wxAnim.stormCompCanvas.height = h;
+      wxAnim.stormCompCtx = wxAnim.stormCompCanvas.getContext('2d');
+    }
+    const sc = wxAnim.stormCompCanvas;
+    const sctx = wxAnim.stormCompCtx;
+    sctx.save();
+    sctx.globalCompositeOperation = 'source-over';
+    sctx.clearRect(0, 0, w, h);
     sctx.imageSmoothingEnabled = true;
     sctx.filter = 'blur(3px)';
     sctx.drawImage(stormOff, 0, 0, w, h);
@@ -8575,6 +8801,7 @@ function renderWeatherOverlay(force) {
       sctx.fillRect(0, 0, w, h);
       rctx.drawImage(sc, 0, 0);
     }
+    sctx.restore();
   }
 
   wxAnim.field = { gw, gh, u: uField, v: vField, w, h };

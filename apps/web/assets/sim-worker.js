@@ -36,18 +36,23 @@ async function hasUsableWebGpuAdapter() {
 self.onmessage = async (event) => {
   const { id, payloadJson, preferWebGpu } = event.data || {};
   try {
+    self.postMessage({ id, type: 'progress', pct: 15, text: 'Initializing browser solver…' });
     const mod = await ensureWasm();
     let result = null;
     if (preferWebGpu !== false && (await hasUsableWebGpuAdapter())) {
+      self.postMessage({ id, type: 'progress', pct: 35, text: 'Solving 2D shallow water (WebGPU)…' });
       try {
         result = await mod.run_surface_webgpu(payloadJson);
       } catch (_) {
         // Automatic fallback to WASM CPU when WebGPU device creation or dispatch fails.
+        self.postMessage({ id, type: 'progress', pct: 40, text: 'Solving 2D shallow water (WASM CPU)…' });
         result = mod.run_surface_wasm_cpu(payloadJson);
       }
     } else {
+      self.postMessage({ id, type: 'progress', pct: 35, text: 'Solving 2D shallow water (WASM CPU)…' });
       result = mod.run_surface_wasm_cpu(payloadJson);
     }
+    self.postMessage({ id, type: 'progress', pct: 95, text: 'Packing simulation frames…' });
 
     const framesBin = result.framesBin;
     const buffer =
