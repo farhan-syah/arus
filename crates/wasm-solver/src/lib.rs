@@ -132,6 +132,13 @@ struct SpatialRainGrid {
     et0_mm: Vec<Vec<f64>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StormStop {
+    pub start_min: f64,
+    pub end_min: f64,
+    pub rain_mm_hr: f64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct WasmSimRequest {
     #[serde(default = "default_lon")]
@@ -169,6 +176,8 @@ struct WasmSimRequest {
     #[serde(default)]
     hourly_rain_mm: Vec<f64>,
     #[serde(default)]
+    storm_stops: Option<Vec<StormStop>>,
+    #[serde(default)]
     nowcast_15min_mm: Vec<f64>,
     #[serde(default)]
     spatial_rain_grid: Option<SpatialRainGrid>,
@@ -196,6 +205,35 @@ struct WasmSimRequest {
     storm_drain_score: f64,
     #[serde(default)]
     storm_drain_grid: Option<Vec<f64>>,
+    #[serde(default)]
+    urban_drain_mm_hr: Option<f64>,
+    #[serde(default)]
+    land_cover_classes: Option<Vec<u8>>,
+}
+
+fn derive_urban_hydraulics(classes: &[u8], urban_drain_mm_hr: f64) -> (Vec<f64>, Vec<f64>) {
+    let n = classes.len();
+    let mut manning_n = Vec::with_capacity(n);
+    let mut drain_m_s = Vec::with_capacity(n);
+    let urban_drain = if urban_drain_mm_hr.is_finite() && urban_drain_mm_hr > 0.0 {
+        urban_drain_mm_hr / 3_600_000.0
+    } else {
+        0.0
+    };
+    for &code in classes {
+        let (roughness, drain) = match code {
+            50 => (0.025, urban_drain),
+            80 => (0.030, 0.0),
+            60 => (0.035, 0.0),
+            20 | 30 | 40 => (0.045, 0.0),
+            90 | 95 => (0.070, 0.0),
+            10 => (0.100, 0.0),
+            _ => (0.045, 0.0),
+        };
+        manning_n.push(roughness);
+        drain_m_s.push(drain);
+    }
+    (manning_n, drain_m_s)
 }
 
 const fn default_storm_drain_score() -> f64 {
@@ -445,25 +483,66 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
     };
     let channel_accum_min = ((n as f64).sqrt() * 0.28).max(5.0) as u32;
 
+    let has_storm_stops = req.storm_stops.as_ref().is_some_and(|s| !s.is_empty());
     let has_spatial = req.spatial_rain_grid.as_ref().is_some_and(|g| {
         g.nx >= 2 && g.ny >= 2 && g.hourly_mm.len() == g.nx * g.ny && !g.hourly_mm[0].is_empty()
     });
-    let has_nwp = has_spatial || !req.hourly_rain_mm.is_empty();
+    let has_nwp = !has_storm_stops && (has_spatial || !req.hourly_rain_mm.is_empty());
 
-    let manning: Vec<f64> = if has_nwp {
-        cells
+    let effective_time_compression = if let Some(stops) =
+        req.storm_stops.as_ref().filter(|s| !s.is_empty())
+    {
+        let total_storm_s = stops
             .iter()
-            .enumerate()
-            .map(|(idx, z_opt)| match *z_opt {
-                Some(_) if accum[idx] >= channel_accum_min => 0.032,
-                Some(z) if z <= low_z_cutoff => 0.060,
-                Some(_) => 0.110,
-                None => req.manning_n,
-            })
-            .collect()
+            .filter(|s| s.end_min.is_finite() && s.end_min > 0.0)
+            .map(|s| s.end_min * 60.0)
+            .fold(0.0_f64, f64::max);
+        (total_storm_s / req.duration_s).clamp(1.0, 240.0)
+    } else if has_nwp {
+        let n_hours = if let Some(sg) = &req.spatial_rain_grid
+            && has_spatial
+        {
+            sg.hourly_mm[0].len()
+        } else {
+            req.hourly_rain_mm.len()
+        };
+        ((n_hours as f64) * 3600.0 / req.duration_s).clamp(1.0, 240.0)
     } else {
-        vec![req.manning_n; n]
+        1.0
     };
+
+    let (manning, urban_drain_cap): (Vec<f64>, Option<Vec<f64>>) =
+        if let Some(lc) = &req.land_cover_classes
+            && lc.len() == n
+        {
+            let (lc_manning, lc_drain) =
+                derive_urban_hydraulics(lc, req.urban_drain_mm_hr.unwrap_or(30.0));
+            let scaled_drain = lc_drain
+                .into_iter()
+                .map(|d| d * effective_time_compression)
+                .collect();
+            (lc_manning, Some(scaled_drain))
+        } else {
+            let base_manning = if has_nwp {
+                cells
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, z_opt)| match *z_opt {
+                        Some(_) if accum[idx] >= channel_accum_min => 0.032,
+                        Some(z) if z <= low_z_cutoff => 0.060,
+                        Some(_) => 0.110,
+                        None => req.manning_n,
+                    })
+                    .collect()
+            } else {
+                vec![req.manning_n; n]
+            };
+            let uniform_drain = req
+                .urban_drain_mm_hr
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .map(|mm_hr| vec![(mm_hr / 3_600_000.0) * effective_time_compression; n]);
+            (base_manning, uniform_drain)
+        };
 
     let grid = CartesianGrid::new(cols, rows, req.dx_m, req.dx_m).map_err(|e| e.to_string())?;
     let projected_crs = format!(
@@ -509,7 +588,7 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
             maximum_deficit,
         } => Some(SurfaceF32Soil::uniform(
             n,
-            conductivity_m_per_s as f32,
+            (conductivity_m_per_s * effective_time_compression) as f32,
             suction_m as f32,
             maximum_deficit as f32,
         )),
@@ -533,7 +612,77 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
     };
 
     let mut intervals = Vec::new();
-    if has_nwp {
+    if let Some(stops) = req.storm_stops.as_ref().filter(|s| !s.is_empty()) {
+        let mut sorted_stops: Vec<StormStop> = stops
+            .iter()
+            .filter(|s| {
+                s.start_min.is_finite()
+                    && s.end_min.is_finite()
+                    && s.rain_mm_hr.is_finite()
+                    && s.start_min >= 0.0
+                    && s.end_min > s.start_min
+            })
+            .cloned()
+            .collect();
+        sorted_stops.sort_by(|a, b| a.start_min.total_cmp(&b.start_min));
+        let time_compression = effective_time_compression;
+        let spring_tide_drain_scale = if req.tide_mode == TideMode::SpringHigh {
+            0.25
+        } else {
+            1.0
+        };
+        let eff_drain = base_drain_m_s * spring_tide_drain_scale * time_compression;
+        let withdrawal_vec: Vec<f32> = (0..n)
+            .map(|idx| {
+                if !active[idx] {
+                    0.0
+                } else {
+                    let urban_d = urban_drain_cap.as_ref().map_or(0.0, |g| g[idx]);
+                    (eff_drain + urban_d) as f32
+                }
+            })
+            .collect();
+        let dry_evap = (base_evap_m_s * time_compression) as f32;
+        let wet_evap = (base_evap_m_s * 0.15 * time_compression) as f32;
+        let mut cursor_s = 0.0_f64;
+        for stop in &sorted_stops {
+            let seg_start_s = (stop.start_min * 60.0 / time_compression).clamp(0.0, req.duration_s);
+            let seg_end_s = (stop.end_min * 60.0 / time_compression).clamp(0.0, req.duration_s);
+            if seg_start_s > cursor_s + 1e-6 {
+                intervals.push(ForcingInterval {
+                    end_s: seg_start_s,
+                    rain: vec![0.0; n],
+                    evap: vec![dry_evap; n],
+                    withdrawal: withdrawal_vec.clone(),
+                });
+                cursor_s = seg_start_s;
+            }
+            if seg_end_s > cursor_s + 1e-6 {
+                let rain_rate =
+                    ((stop.rain_mm_hr.max(0.0) / 3_600_000.0) * time_compression) as f32;
+                let evap_rate = if stop.rain_mm_hr > 0.2 {
+                    wet_evap
+                } else {
+                    dry_evap
+                };
+                intervals.push(ForcingInterval {
+                    end_s: seg_end_s,
+                    rain: vec![rain_rate; n],
+                    evap: vec![evap_rate; n],
+                    withdrawal: withdrawal_vec.clone(),
+                });
+                cursor_s = seg_end_s;
+            }
+        }
+        if cursor_s < req.duration_s - 1e-6 {
+            intervals.push(ForcingInterval {
+                end_s: req.duration_s,
+                rain: vec![0.0; n],
+                evap: vec![dry_evap; n],
+                withdrawal: withdrawal_vec,
+            });
+        }
+    } else if has_nwp {
         let n_hours = if let Some(sg) = &req.spatial_rain_grid
             && has_spatial
         {
@@ -688,11 +837,15 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
                             max_drop = max_drop.max(z - nz);
                         }
                     }
-                    let slope = max_drop / req.dx_m.max(1.0);
+                    let dx_m = req.dx_m.max(1.0);
+                    let slope = max_drop / dx_m;
                     let relief_m = (z - low_z_cutoff).max(0.0);
-                    let upland_mm_hr = if slope > 0.015 {
-                        ((slope - 0.015) / 0.035).clamp(0.0, 1.0) * 18.0
-                            + ((relief_m - 20.0).max(0.0) / 80.0).clamp(0.0, 1.0) * 10.0
+                    let dx_slope_scale = (500.0 / dx_m).clamp(0.25, 1.0);
+                    let slope_cutoff = 0.030 * dx_slope_scale;
+                    let slope_span = 0.050 * dx_slope_scale;
+                    let upland_mm_hr = if slope > slope_cutoff {
+                        ((slope - slope_cutoff) / slope_span).clamp(0.0, 1.0) * 2.0
+                            + ((relief_m - 40.0).max(0.0) / 120.0).clamp(0.0, 1.0) * 1.0
                     } else {
                         0.0
                     };
@@ -722,9 +875,11 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
                     } else {
                         0.0
                     };
+                    let urban_d = urban_drain_cap.as_ref().map_or(0.0, |g| g[idx]);
                     withdrawal[idx] = ((base_drain_m_s * (0.25 + sd_factor)
                         + (upland_mm_hr + sea_outfall_mm_hr) / 3_600_000.0)
-                        * time_compression) as f32;
+                        * time_compression
+                        + urban_d) as f32;
                 }
             }
             intervals.push(ForcingInterval {
@@ -736,28 +891,52 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
         }
     } else {
         let rain_rate = (req.rainfall_mm_per_hr / 3_600_000.0) as f32;
-        let evap_rate = base_evap_m_s as f32;
-        let drain_rate = base_drain_m_s as f32;
+        let spring_tide_drain_scale = if req.tide_mode == TideMode::SpringHigh {
+            0.25
+        } else {
+            1.0
+        };
+        let eff_drain = base_drain_m_s * spring_tide_drain_scale;
+        let withdrawal_vec: Vec<f32> = (0..n)
+            .map(|idx| {
+                if !active[idx] {
+                    0.0
+                } else {
+                    let urban_d = urban_drain_cap.as_ref().map_or(0.0, |g| g[idx]);
+                    (eff_drain + urban_d) as f32
+                }
+            })
+            .collect();
         match req.hyetograph {
             HyetographPreset::Uniform => {
                 intervals.push(ForcingInterval {
                     end_s: req.duration_s,
                     rain: vec![rain_rate; n],
-                    evap: vec![evap_rate; n],
-                    withdrawal: vec![drain_rate; n],
+                    evap: vec![base_evap_m_s as f32; n],
+                    withdrawal: withdrawal_vec,
                 });
             }
             HyetographPreset::PeakStorm => {
-                let mults = [0.4f32, 1.35, 1.9, 0.9, 0.3, 0.0];
-                let seg_s = req.duration_s / (mults.len() as f64);
-                for (i, &m) in mults.iter().enumerate() {
-                    intervals.push(ForcingInterval {
-                        end_s: ((i + 1) as f64) * seg_s,
-                        rain: vec![rain_rate * m; n],
-                        evap: vec![evap_rate; n],
-                        withdrawal: vec![drain_rate; n],
-                    });
-                }
+                let t1 = req.duration_s * 0.25;
+                let t2 = req.duration_s * 0.55;
+                intervals.push(ForcingInterval {
+                    end_s: t1,
+                    rain: vec![rain_rate * 0.65; n],
+                    evap: vec![base_evap_m_s as f32; n],
+                    withdrawal: withdrawal_vec.clone(),
+                });
+                intervals.push(ForcingInterval {
+                    end_s: t2,
+                    rain: vec![rain_rate * 1.6; n],
+                    evap: vec![(base_evap_m_s * 0.5) as f32; n],
+                    withdrawal: withdrawal_vec.clone(),
+                });
+                intervals.push(ForcingInterval {
+                    end_s: req.duration_s,
+                    rain: vec![0.0; n],
+                    evap: vec![(base_evap_m_s * 1.8) as f32; n],
+                    withdrawal: withdrawal_vec,
+                });
             }
         }
     }
@@ -1168,4 +1347,186 @@ pub fn run_surface_wasm_cpu(spec_json: String) -> Result<JsValue, JsValue> {
         ledger,
         collector,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_cpu_frames(req: &WasmSimRequest) -> Result<(Vec<(f64, Vec<f64>)>, SurfaceSolverF32Ledger), String> {
+        let prob = prepare_problem(req)?;
+        let client = CpuRuntime::default_client(&CpuDevice::new());
+        let solver = SurfaceSolverF32::<CpuRuntime>::new(
+            client,
+            prob.domain.clone(),
+            prob.initial.clone(),
+            solver_config(),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut solver = attach_options(solver, &prob)?;
+
+        let mut frames = Vec::new();
+        let init_state = solver.state().map_err(|e| e.to_string())?;
+        frames.push((0.0, init_state.iter().map(|c| c.h).collect()));
+
+        let target_frames = MAX_BROWSER_FRAMES.saturating_sub(1).max(1);
+        let frame_dt = prob.duration_s / (target_frames as f64);
+        let mut next_frame_s = frame_dt;
+        let mut total_steps = 0usize;
+
+        for iv in &prob.intervals {
+            while solver.time_s() < iv.end_s - 1e-6 {
+                let stop_s = next_frame_s.min(iv.end_s);
+                let remaining = MAX_BROWSER_STEPS.saturating_sub(total_steps);
+                if remaining == 0 {
+                    break;
+                }
+                let taken = solver
+                    .advance_to(stop_s, &iv.rain, &iv.evap, &iv.withdrawal, remaining)
+                    .map_err(|e| e.to_string())?;
+                total_steps += taken;
+                if solver.time_s() + 1e-6 >= next_frame_s && frames.len() < MAX_BROWSER_FRAMES {
+                    let cells = solver.state().map_err(|e| e.to_string())?;
+                    frames.push((solver.time_s(), cells.iter().map(|c| c.h).collect()));
+                    while next_frame_s <= solver.time_s() + 1e-6 {
+                        next_frame_s += frame_dt;
+                    }
+                }
+            }
+        }
+        Ok((frames, solver.ledger()))
+    }
+
+    #[test]
+    fn storm_stops_dry_lead_in_peak_and_urban_drain_recession() -> Result<(), String> {
+        let mut req: WasmSimRequest = serde_json::from_str(
+            r#"{
+                "cols": 6,
+                "rows": 6,
+                "dx_m": 20.0,
+                "duration_s": 360.0,
+                "boundary": {"kind": "closed"},
+                "start_dry": true,
+                "enable_evaporation": false,
+                "enable_drainage": false,
+                "urban_drain_mm_hr": 30.0,
+                "storm_stops": [
+                    {"start_min": 0.0, "end_min": 60.0, "rain_mm_hr": 0.0},
+                    {"start_min": 60.0, "end_min": 120.0, "rain_mm_hr": 55.0},
+                    {"start_min": 120.0, "end_min": 360.0, "rain_mm_hr": 0.0}
+                ]
+            }"#,
+        )
+        .map_err(|e| e.to_string())?;
+        req.terrain_elevations_m = Some(vec![Some(10.0); 36]);
+
+        let (frames, ledger) = run_cpu_frames(&req)?;
+        if frames.len() < 10 {
+            return Err(format!("expected >= 10 frames, got {}", frames.len()));
+        }
+
+        let mean_h = |hs: &[f64]| hs.iter().sum::<f64>() / (hs.len() as f64);
+
+        for (t, hs) in frames.iter().filter(|(t, _)| *t <= 58.0) {
+            if mean_h(hs) >= 1e-6 {
+                return Err(format!("expected dry lead-in at t={t}s, got {}m", mean_h(hs)));
+            }
+        }
+
+        let mut peak_idx = 0usize;
+        let mut peak_depth = -1.0f64;
+        for (i, (_, hs)) in frames.iter().enumerate() {
+            let m = mean_h(hs);
+            if m > peak_depth {
+                peak_depth = m;
+                peak_idx = i;
+            }
+        }
+        let peak_time_s = frames[peak_idx].0;
+        let final_depth = frames
+            .last()
+            .map(|(_, hs)| mean_h(hs))
+            .ok_or_else(|| "missing final frame".to_owned())?;
+
+        if peak_depth <= 0.015 {
+            return Err(format!("expected ponding > 0.015m, got {peak_depth}m"));
+        }
+        if !(95.0..=150.0).contains(&peak_time_s) {
+            return Err(format!("expected peak near 120s, got {peak_time_s}s"));
+        }
+        if peak_idx >= frames.len() - 1 {
+            return Err(format!("peak must not be at final frame (peak_idx={peak_idx})"));
+        }
+        if final_depth >= peak_depth * 0.25 {
+            return Err(format!(
+                "expected recession after rain stops: peak={peak_depth}m, final={final_depth}m"
+            ));
+        }
+        if ledger.withdrawal_m3 <= 0.0 {
+            return Err("expected positive urban drainage withdrawal_m3".to_owned());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn urban_drain_mm_hr_and_peak_storm_parity() -> Result<(), String> {
+        let mut req_no_drain: WasmSimRequest = serde_json::from_str(
+            r#"{
+                "cols": 6,
+                "rows": 6,
+                "dx_m": 20.0,
+                "rainfall_mm_per_hr": 100.0,
+                "hyetograph": "peak-storm",
+                "duration_s": 360.0,
+                "boundary": {"kind": "closed"},
+                "start_dry": true,
+                "enable_evaporation": false,
+                "enable_drainage": false
+            }"#,
+        )
+        .map_err(|e| e.to_string())?;
+        req_no_drain.terrain_elevations_m = Some(vec![Some(10.0); 36]);
+
+        let prob = prepare_problem(&req_no_drain)?;
+        if prob.intervals.len() != 3 {
+            return Err(format!(
+                "PeakStorm must have 3 intervals matching server, got {}",
+                prob.intervals.len()
+            ));
+        }
+        if (prob.intervals[0].end_s - 90.0).abs() > 1e-6
+            || (prob.intervals[1].end_s - 198.0).abs() > 1e-6
+            || (prob.intervals[2].end_s - 360.0).abs() > 1e-6
+        {
+            return Err("PeakStorm interval boundaries do not match 0.25/0.55/1.0".to_owned());
+        }
+        if prob.intervals[2].rain[0] != 0.0 {
+            return Err("PeakStorm final recession bin must have 0 rain".to_owned());
+        }
+
+        let mut req_drain = req_no_drain.clone();
+        req_drain.urban_drain_mm_hr = Some(40.0);
+
+        let (frames_no_drain, _) = run_cpu_frames(&req_no_drain)?;
+        let (frames_drain, ledger_drain) = run_cpu_frames(&req_drain)?;
+
+        let final_no_drain = frames_no_drain
+            .last()
+            .map(|(_, hs)| hs.iter().sum::<f64>() / (hs.len() as f64))
+            .ok_or_else(|| "missing final frame".to_owned())?;
+        let final_drain = frames_drain
+            .last()
+            .map(|(_, hs)| hs.iter().sum::<f64>() / (hs.len() as f64))
+            .ok_or_else(|| "missing final frame".to_owned())?;
+
+        if final_drain >= final_no_drain * 0.75 {
+            return Err(format!(
+                "urban_drain_mm_hr did not reduce final depth: no_drain={final_no_drain}m, drain={final_drain}m"
+            ));
+        }
+        if ledger_drain.withdrawal_m3 <= 0.0 {
+            return Err("expected positive withdrawal_m3 with urban_drain_mm_hr".to_owned());
+        }
+        Ok(())
+    }
 }

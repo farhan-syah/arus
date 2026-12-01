@@ -373,3 +373,99 @@ async fn interactive_simulation_frames_compare_exports_and_bounds_work() -> Resu
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn compare_preserves_multi_day_horizon_and_storm_stops() -> Result<(), String> {
+    let temp = TempDir::new().map_err(|e| e.to_string())?;
+    let state = ApiState::open(temp.path()).map_err(|e| e.to_string())?;
+    let app = router(state);
+
+    // 48h hourly_rain_mm over 720s (240x compression, > 24h / 360s) must not be truncated.
+    let hourly_48 = vec![12.0; 48];
+    let body_48 = serde_json::json!({
+        "cols": 6,
+        "rows": 6,
+        "dx_m": 25.0,
+        "duration_s": 720.0,
+        "boundary": {"kind": "closed"},
+        "start_dry": true,
+        "hourly_rain_mm": hourly_48,
+        "interventions": [{"col": 2, "row": 2, "delta_m": -0.4, "reason": "pond"}]
+    });
+    let resp_48 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/compare")
+                .header("content-type", "application/json")
+                .body(Body::from(body_48.to_string()))
+                .map_err(|e| e.to_string())?,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(resp_48.status(), StatusCode::OK);
+    let cmp_48: serde_json::Value = serde_json::from_slice(
+        &to_bytes(resp_48.into_body(), 1024 * 1024)
+            .await
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let base_id = cmp_48["baseline_run_id"]
+        .as_str()
+        .ok_or_else(|| "missing baseline_run_id".to_owned())?;
+    let summary_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/runs/{base_id}/grid"))
+                .body(Body::empty())
+                .map_err(|e| e.to_string())?,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(summary_resp.status(), StatusCode::OK);
+    let summary_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(summary_resp.into_body(), 1024 * 1024)
+            .await
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let accepted = summary_json["accepted_time_s"]
+        .as_f64()
+        .ok_or_else(|| "missing accepted_time_s".to_owned())?;
+    assert!(
+        accepted >= 719.0,
+        "compare truncated duration_s: expected >= 719s, got {accepted}s"
+    );
+
+    // storm_stops through /api/v1/compare must also succeed without truncation.
+    let body_stops = serde_json::json!({
+        "cols": 6,
+        "rows": 6,
+        "dx_m": 25.0,
+        "duration_s": 480.0,
+        "boundary": {"kind": "closed"},
+        "start_dry": true,
+        "urban_drain_mm_hr": 30.0,
+        "storm_stops": [
+            {"start_min": 0.0, "end_min": 60.0, "rain_mm_hr": 0.0},
+            {"start_min": 60.0, "end_min": 120.0, "rain_mm_hr": 55.0},
+            {"start_min": 120.0, "end_min": 360.0, "rain_mm_hr": 0.0}
+        ],
+        "interventions": [{"col": 2, "row": 2, "delta_m": -0.4, "reason": "pond"}]
+    });
+    let resp_stops = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/compare")
+                .header("content-type", "application/json")
+                .body(Body::from(body_stops.to_string()))
+                .map_err(|e| e.to_string())?,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(resp_stops.status(), StatusCode::OK);
+    Ok(())
+}

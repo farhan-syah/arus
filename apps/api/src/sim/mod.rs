@@ -50,6 +50,7 @@ pub const MAX_INTERVENTIONS: usize = 2048;
 pub const MAX_OBSERVED_GAUGES: usize = 64;
 pub const MAX_HOURLY_TIDE: usize = 240;
 pub const MAX_NOWCAST_BINS: usize = 64;
+pub const MAX_STORM_STOPS: usize = 256;
 /// Maximum 2D grid cells permitted in an async high-resolution basin job (`512x512`).
 pub const MAX_JOB_CELLS: usize = 262_144;
 /// Maximum solver steps permitted in an async high-resolution basin job.
@@ -502,6 +503,14 @@ pub struct SpatialRainGrid {
     pub weather_code: Vec<Vec<u16>>,
 }
 
+/// Piecewise-constant storm hyetograph stop (`[start_min, end_min)` at `rain_mm_hr`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StormStop {
+    pub start_min: f64,
+    pub end_min: f64,
+    pub rain_mm_hr: f64,
+}
+
 /// Request body for `POST /api/v1/simulations` and `POST /api/v1/compare`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateSimulationRequest {
@@ -552,6 +561,9 @@ pub struct CreateSimulationRequest {
     /// build-up and dry-window recession.
     #[serde(default)]
     pub hourly_rain_mm: Vec<f64>,
+    /// Optional piecewise-constant storm hyetograph stops (`[start_min, end_min)` at `rain_mm_hr`).
+    #[serde(default)]
+    pub storm_stops: Option<Vec<StormStop>>,
     /// Optional 15-minute radar / nowcast precipitation series (mm per 15-min interval, e.g.
     /// hours 0–6) seamlessly blended ahead of hourly NWP forcing for flash-flood resolution.
     #[serde(default)]
@@ -1172,6 +1184,49 @@ fn validate_request(
             "spatial_rain_grid values must be finite nonnegative".to_owned(),
         ));
     }
+    let has_storm_stops = req.storm_stops.as_ref().is_some_and(|s| !s.is_empty());
+    if let Some(stops) = &req.storm_stops {
+        if stops.len() > MAX_STORM_STOPS {
+            return Err((
+                422,
+                format!("storm_stops cannot exceed {MAX_STORM_STOPS} entries"),
+            ));
+        }
+        for s in stops {
+            if !s.start_min.is_finite()
+                || !s.end_min.is_finite()
+                || !s.rain_mm_hr.is_finite()
+                || s.start_min < 0.0
+                || s.end_min <= s.start_min
+                || !(0.0..=1000.0).contains(&s.rain_mm_hr)
+            {
+                return Err((
+                    422,
+                    "storm_stops entries must have finite 0 <= start_min < end_min and rain_mm_hr in [0, 1000]".to_owned(),
+                ));
+            }
+        }
+        let mut sorted = stops.clone();
+        sorted.sort_by(|a, b| a.start_min.total_cmp(&b.start_min));
+        for pair in sorted.windows(2) {
+            if pair[1].start_min < pair[0].end_min - 1e-9 {
+                return Err((422, "storm_stops intervals must not overlap".to_owned()));
+            }
+        }
+        if let Some(last) = sorted.last() {
+            let total_storm_s = last.end_min * 60.0;
+            let compression = total_storm_s / req.duration_s;
+            if compression > 240.0 + 1e-6 {
+                return Err((
+                    422,
+                    format!(
+                        "time compression {compression:.1}x exceeds 240x limit for {:.1} min storm over {}s; increase duration_s or shorten storm_stops",
+                        last.end_min, req.duration_s
+                    ),
+                ));
+            }
+        }
+    }
     let n_hours = req
         .spatial_rain_grid
         .as_ref()
@@ -1179,7 +1234,7 @@ fn validate_request(
             g.nx >= 2 && g.ny >= 2 && g.hourly_mm.len() == g.nx * g.ny && !g.hourly_mm[0].is_empty()
         })
         .map_or(req.hourly_rain_mm.len(), |g| g.hourly_mm[0].len());
-    if n_hours > 0 {
+    if !has_storm_stops && n_hours > 0 {
         let compression = (n_hours as f64) * 3600.0 / req.duration_s;
         if compression > 240.0 + 1e-6 {
             return Err((
@@ -1282,6 +1337,18 @@ fn compute_request_hash(req: &CreateSimulationRequest) -> [u8; 32] {
     hash_usize(&mut h, req.hourly_rain_mm.len());
     for &v in &req.hourly_rain_mm {
         hash_f64(&mut h, v);
+    }
+    match &req.storm_stops {
+        None => h.update([0u8]),
+        Some(stops) => {
+            h.update([1u8]);
+            hash_usize(&mut h, stops.len());
+            for s in stops {
+                hash_f64(&mut h, s.start_min);
+                hash_f64(&mut h, s.end_min);
+                hash_f64(&mut h, s.rain_mm_hr);
+            }
+        }
     }
     hash_usize(&mut h, req.nowcast_15min_mm.len());
     for &v in &req.nowcast_15min_mm {
@@ -1747,7 +1814,62 @@ where
         .as_ref()
         .is_some_and(|g| has_spatial && g.soil_moisture_init.len() == g.nx * g.ny);
 
-    if has_spatial || !req.hourly_rain_mm.is_empty() {
+    if let Some(stops) = req.storm_stops.as_ref().filter(|s| !s.is_empty()) {
+        let mut sorted_stops = stops.clone();
+        sorted_stops.sort_by(|a, b| a.start_min.total_cmp(&b.start_min));
+        let total_storm_s = sorted_stops
+            .iter()
+            .map(|s| s.end_min * 60.0)
+            .fold(0.0_f64, f64::max);
+        let time_compression = (total_storm_s / req.duration_s).clamp(1.0, 240.0);
+        effective_time_compression = time_compression;
+        let spring_tide_drain_scale = if req.tide_mode == TideMode::SpringHigh {
+            0.25
+        } else {
+            1.0
+        };
+        let eff_drain = base_drain_m_per_s * spring_tide_drain_scale * time_compression;
+        let mut cursor_s = 0.0_f64;
+        for stop in &sorted_stops {
+            let seg_start_s = (stop.start_min * 60.0 / time_compression).clamp(0.0, req.duration_s);
+            let seg_end_s = (stop.end_min * 60.0 / time_compression).clamp(0.0, req.duration_s);
+            if seg_start_s > cursor_s + 1e-6 {
+                forcing.push(RainIntervalSpec {
+                    start_s: warmup_s + cursor_s,
+                    end_s: warmup_s + seg_start_s,
+                    uniform_rain_m_per_s: 0.0,
+                    boundaries: boundary_forcings.clone(),
+                });
+                interval_losses.push((base_evap_mean_m_per_s * time_compression, eff_drain));
+                cursor_s = seg_start_s;
+            }
+            if seg_end_s > cursor_s + 1e-6 {
+                let rain_rate = (stop.rain_mm_hr.max(0.0) / 3_600_000.0) * time_compression;
+                let evap_rate = if stop.rain_mm_hr > 0.2 {
+                    base_evap_mean_m_per_s * 0.15 * time_compression
+                } else {
+                    base_evap_mean_m_per_s * time_compression
+                };
+                forcing.push(RainIntervalSpec {
+                    start_s: warmup_s + cursor_s,
+                    end_s: warmup_s + seg_end_s,
+                    uniform_rain_m_per_s: rain_rate,
+                    boundaries: boundary_forcings.clone(),
+                });
+                interval_losses.push((evap_rate, eff_drain));
+                cursor_s = seg_end_s;
+            }
+        }
+        if cursor_s < req.duration_s - 1e-6 {
+            forcing.push(RainIntervalSpec {
+                start_s: warmup_s + cursor_s,
+                end_s: warmup_s + req.duration_s,
+                uniform_rain_m_per_s: 0.0,
+                boundaries: boundary_forcings,
+            });
+            interval_losses.push((base_evap_mean_m_per_s * time_compression, eff_drain));
+        }
+    } else if has_spatial || !req.hourly_rain_mm.is_empty() {
         // Full physical 2D forcing:
         // (1) Spatial NWP rainfall + D8 upstream channel routing + perimeter river entry inflow
         // (2) Live FAO-56 Penman-Monteith ET0 (temperature, humidity, solar/cloud, wind; suppressed during active rain)
@@ -2470,5 +2592,146 @@ mod tests {
         assert_ne!(h_none, h_drain_30);
         assert_ne!(h_drain_30, h_drain_60);
         assert_ne!(h_drain_30, h_lc);
+    }
+
+    #[test]
+    fn storm_stops_validation_and_cache_hash() {
+        let limits = ExecutionLimits::interactive();
+        let mut req = base_req();
+        req.duration_s = 360.0;
+        req.storm_stops = Some(vec![
+            StormStop {
+                start_min: 0.0,
+                end_min: 60.0,
+                rain_mm_hr: 0.0,
+            },
+            StormStop {
+                start_min: 60.0,
+                end_min: 120.0,
+                rain_mm_hr: 55.0,
+            },
+            StormStop {
+                start_min: 120.0,
+                end_min: 360.0,
+                rain_mm_hr: 0.0,
+            },
+        ]);
+        assert!(validate_request(&req, limits).is_ok());
+
+        let h_a = compute_request_hash(&req);
+        let mut req_b = req.clone();
+        req_b.storm_stops = Some(vec![StormStop {
+            start_min: 60.0,
+            end_min: 120.0,
+            rain_mm_hr: 80.0,
+        }]);
+        let h_b = compute_request_hash(&req_b);
+        assert_ne!(h_a, h_b);
+
+        // Overlapping stops rejected
+        let mut overlap = req.clone();
+        overlap.storm_stops = Some(vec![
+            StormStop {
+                start_min: 0.0,
+                end_min: 70.0,
+                rain_mm_hr: 10.0,
+            },
+            StormStop {
+                start_min: 60.0,
+                end_min: 120.0,
+                rain_mm_hr: 50.0,
+            },
+        ]);
+        assert_eq!(validate_request(&overlap, limits).expect_err("overlap").0, 422);
+
+        // Invalid range rejected
+        let mut bad_end = req.clone();
+        bad_end.storm_stops = Some(vec![StormStop {
+            start_min: 60.0,
+            end_min: 60.0,
+            rain_mm_hr: 50.0,
+        }]);
+        assert_eq!(validate_request(&bad_end, limits).expect_err("zero span").0, 422);
+    }
+
+    #[test]
+    fn storm_stops_dry_lead_in_cloudburst_and_urban_recession() {
+        let mut req: CreateSimulationRequest = serde_json::from_str(
+            r#"{
+                "cols": 6,
+                "rows": 6,
+                "dx_m": 20.0,
+                "duration_s": 360.0,
+                "boundary": {"kind": "closed"},
+                "start_dry": true,
+                "enable_evaporation": false,
+                "enable_drainage": false,
+                "urban_drain_mm_hr": 30.0,
+                "storm_stops": [
+                    {"start_min": 0.0, "end_min": 60.0, "rain_mm_hr": 0.0},
+                    {"start_min": 60.0, "end_min": 120.0, "rain_mm_hr": 55.0},
+                    {"start_min": 120.0, "end_min": 360.0, "rain_mm_hr": 0.0}
+                ]
+            }"#,
+        )
+        .expect("valid storm_stops request");
+        req.terrain_elevations_m = Some(vec![Some(10.0); 36]);
+
+        let limits = ExecutionLimits::interactive();
+        let token = CancellationToken::new();
+        let sim = execute_blocking(
+            "test-storm-stops".to_owned(),
+            &req,
+            None,
+            &token,
+            limits,
+            |_, _| {},
+        )
+        .expect("storm_stops simulation succeeds");
+
+        let frames = &sim.series.frames;
+        assert!(frames.len() >= 10, "expected >= 10 frames, got {}", frames.len());
+
+        let mean_depth = |depth: &[f32]| -> f64 {
+            depth.iter().map(|&d| f64::from(d)).sum::<f64>() / (depth.len() as f64)
+        };
+
+        // 0-60 min maps to 0-60 s solver time (60x compression): must stay dry (0.00 m).
+        for f in frames.iter().filter(|f| f64::from(f.time_s) <= 58.0) {
+            assert!(
+                mean_depth(&f.depth_m) < 1e-6,
+                "expected dry lead-in at t={}s, got {}m",
+                f.time_s,
+                mean_depth(&f.depth_m)
+            );
+        }
+
+        // Peak must occur around t = 120 s (120 min physical), NOT at the final frame (360 s).
+        let (peak_idx, peak_depth) = frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i, mean_depth(&f.depth_m)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("non-empty frames");
+        let peak_time_s = f64::from(frames[peak_idx].time_s);
+        let final_depth = mean_depth(&frames.last().expect("last frame").depth_m);
+
+        assert!(
+            peak_depth > 0.015,
+            "expected meaningful ponding during 55 mm/hr burst, got {peak_depth}m"
+        );
+        assert!(
+            (95.0..=150.0).contains(&peak_time_s),
+            "expected peak near 120s (120 min), got {peak_time_s}s"
+        );
+        assert!(
+            peak_idx < frames.len() - 1,
+            "peak must not be at final frame (peak_idx={peak_idx}, len={})",
+            frames.len()
+        );
+        assert!(
+            final_depth < peak_depth * 0.25,
+            "expected urban_drain_mm_hr recession after rain stops: peak={peak_depth}m, final={final_depth}m"
+        );
     }
 }
