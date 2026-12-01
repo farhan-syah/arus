@@ -8206,45 +8206,63 @@ async function ensureGlobalWeatherStep(stepH) {
   }
 }
 
-function pickGlobalStepH(meta) {
+function pickGlobalStepBracket(meta) {
   const steps = Array.isArray(meta?.steps_h) && meta.steps_h.length ? meta.steps_h : [0];
   const runMs = Date.parse(meta.run_utc || '') || Date.now();
   const targetMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : Date.now();
-  const wantH = Math.max(0, (targetMs - runMs) / 3600000);
-  let best = steps[0];
-  let bestDiff = Math.abs(steps[0] - wantH);
-  for (const s of steps) {
-    const d = Math.abs(s - wantH);
-    if (d < bestDiff) { bestDiff = d; best = s; }
+  const wantH = Math.max(steps[0], Math.min(steps[steps.length - 1], (targetMs - runMs) / 3600000));
+  let s0 = steps[0];
+  let s1 = steps[0];
+  for (let i = 0; i < steps.length; i++) {
+    if (steps[i] <= wantH) {
+      s0 = steps[i];
+      s1 = steps[Math.min(steps.length - 1, i + 1)];
+    } else {
+      break;
+    }
   }
-  return best;
+  const alpha = s1 > s0 ? Math.max(0, Math.min(1, (wantH - s0) / (s1 - s0))) : 0;
+  return { s0, s1, alpha };
+}
+
+function pickGlobalStepH(meta) {
+  const { s0, s1, alpha } = pickGlobalStepBracket(meta);
+  return alpha >= 0.5 ? s1 : s0;
 }
 
 function sampleGlobalRainMmHr(lon, lat) {
   if (!wxAnim.meta) return null;
-  const stepH = pickGlobalStepH(wxAnim.meta);
-  const tex = wxAnim.stepCache.get(stepH);
-  if (!tex) return null;
-  const tw = tex.width;
-  const th = tex.height;
-  const td = tex.data;
-  const lonNorm = ((((lon + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
-  const latNorm = ((90.0 - Math.max(-90.0, Math.min(90.0, lat))) / 180.0) * (th - 1);
-  const c0 = Math.floor(lonNorm) % tw;
-  const c1 = (c0 + 1) % tw;
-  const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
-  const r1 = Math.min(th - 1, r0 + 1);
-  const tx = lonNorm - Math.floor(lonNorm);
-  const ty = latNorm - r0;
-  const i00 = (r0 * tw + c0) * 4;
-  const i10 = (r0 * tw + c1) * 4;
-  const i01 = (r1 * tw + c0) * 4;
-  const i11 = (r1 * tw + c1) * 4;
-  const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
-  const bB = td[i00 + 2] * w00 + td[i10 + 2] * w10 + td[i01 + 2] * w01 + td[i11 + 2] * w11;
-  const f = bB / 255.0;
+  const { s0, s1, alpha } = pickGlobalStepBracket(wxAnim.meta);
+  const tex0 = wxAnim.stepCache.get(s0);
+  const tex1 = s1 !== s0 ? wxAnim.stepCache.get(s1) : tex0;
+  const texA = tex0 || tex1;
+  if (!texA) return null;
   const tpMax = Number(wxAnim.meta.tp3h_max_mm || 60);
-  return (f * f * tpMax) / 3.0;
+  const sampleOne = (tex) => {
+    const tw = tex.width;
+    const th = tex.height;
+    const td = tex.data;
+    const lonNorm = ((((lon + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
+    const latNorm = ((90.0 - Math.max(-90.0, Math.min(90.0, lat))) / 180.0) * (th - 1);
+    const c0 = Math.floor(lonNorm) % tw;
+    const c1 = (c0 + 1) % tw;
+    const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
+    const r1 = Math.min(th - 1, r0 + 1);
+    const tx = lonNorm - Math.floor(lonNorm);
+    const ty = latNorm - r0;
+    const i00 = (r0 * tw + c0) * 4;
+    const i10 = (r0 * tw + c1) * 4;
+    const i01 = (r1 * tw + c0) * 4;
+    const i11 = (r1 * tw + c1) * 4;
+    const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+    const bB = td[i00 + 2] * w00 + td[i10 + 2] * w10 + td[i01 + 2] * w01 + td[i11 + 2] * w11;
+    const f = bB / 255.0;
+    return (f * f * tpMax) / 3.0;
+  };
+  if (tex0 && tex1 && tex0 !== tex1 && alpha > 0.001) {
+    return sampleOne(tex0) * (1 - alpha) + sampleOne(tex1) * alpha;
+  }
+  return sampleOne(texA);
 }
 
 function renderWeatherOverlay(force) {
@@ -8271,15 +8289,17 @@ function renderWeatherOverlay(force) {
     ensureGlobalWeatherMeta();
     return;
   }
-  const stepH = pickGlobalStepH(wxAnim.meta);
-  const tex = wxAnim.stepCache.get(stepH);
-  if (!tex) {
-    ensureGlobalWeatherStep(stepH);
-    return;
-  }
+  const { s0, s1, alpha } = pickGlobalStepBracket(wxAnim.meta);
+  const tex0 = wxAnim.stepCache.get(s0);
+  const tex1 = s1 !== s0 ? wxAnim.stepCache.get(s1) : tex0;
+  if (!tex0) ensureGlobalWeatherStep(s0);
+  if (s1 !== s0 && !tex1) ensureGlobalWeatherStep(s1);
+  const tex = tex0 || tex1;
+  if (!tex) return;
+  const blendBoth = Boolean(tex0 && tex1 && tex0 !== tex1 && alpha > 0.001 && tex0.width === tex1.width && tex0.height === tex1.height);
 
   const ctr = map.getCenter();
-  const key = `g:${stepH}:${ctr.lng.toFixed(3)}:${ctr.lat.toFixed(3)}:${map.getZoom().toFixed(2)}:${w}x${h}`;
+  const key = `g:${s0}-${s1}:${blendBoth ? alpha.toFixed(2) : (tex0 ? '0' : '1')}:${ctr.lng.toFixed(3)}:${ctr.lat.toFixed(3)}:${map.getZoom().toFixed(2)}:${w}x${h}`;
   if (!force && wxAnim.lastKey === key) return;
   wxAnim.lastKey = key;
 
@@ -8298,6 +8318,7 @@ function renderWeatherOverlay(force) {
   const tw = tex.width;
   const th = tex.height;
   const td = tex.data;
+  const td1 = blendBoth ? tex1.data : null;
   const uMin = wxAnim.meta.u_range_ms ? wxAnim.meta.u_range_ms[0] : -40;
   const uSpan = wxAnim.meta.u_range_ms ? (wxAnim.meta.u_range_ms[1] - uMin) : 80;
   const vMin = wxAnim.meta.v_range_ms ? wxAnim.meta.v_range_ms[0] : -40;
@@ -8335,14 +8356,24 @@ function renderWeatherOverlay(force) {
       const w01 = (1 - tx) * ty;
       const w11 = tx * ty;
 
-      const rB = td[i00]*w00 + td[i10]*w10 + td[i01]*w01 + td[i11]*w11;
-      const gB = td[i00+1]*w00 + td[i10+1]*w10 + td[i01+1]*w01 + td[i11+1]*w11;
-      const bB = td[i00+2]*w00 + td[i10+2]*w10 + td[i01+2]*w01 + td[i11+2]*w11;
+      let rB = td[i00]*w00 + td[i10]*w10 + td[i01]*w01 + td[i11]*w11;
+      let gB = td[i00+1]*w00 + td[i10+1]*w10 + td[i01+1]*w01 + td[i11+1]*w11;
+      const bB0 = td[i00+2]*w00 + td[i10+2]*w10 + td[i01+2]*w01 + td[i11+2]*w11;
+      const f0 = bB0 / 255.0;
+      let mmHr = (f0 * f0 * tpMax) / 3.0;
+      if (td1) {
+        const rB1 = td1[i00]*w00 + td1[i10]*w10 + td1[i01]*w01 + td1[i11]*w11;
+        const gB1 = td1[i00+1]*w00 + td1[i10+1]*w10 + td1[i01+1]*w01 + td1[i11+1]*w11;
+        const bB1 = td1[i00+2]*w00 + td1[i10+2]*w10 + td1[i01+2]*w01 + td1[i11+2]*w11;
+        const f1 = bB1 / 255.0;
+        const mmHr1 = (f1 * f1 * tpMax) / 3.0;
+        rB = rB * (1 - alpha) + rB1 * alpha;
+        gB = gB * (1 - alpha) + gB1 * alpha;
+        mmHr = mmHr * (1 - alpha) + mmHr1 * alpha;
+      }
 
       const uMs = uMin + (rB / 255.0) * uSpan;
       const vMs = vMin + (gB / 255.0) * vSpan;
-      const f = bB / 255.0;
-      const mmHr = (f * f * tpMax) / 3.0;
 
       // Exact screen-space velocity scaled calmly by zoom: +u = east (+x), +v = north (-y)
       const spdScale = Math.min(0.15, Math.max(0.05, 0.035 + map.getZoom() * 0.014));
