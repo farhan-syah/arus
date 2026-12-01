@@ -2891,6 +2891,66 @@ function resolveActiveFidelity(overrideBackend = null) {
   return resolveFidelityPreset(presetId, { maxCells, backend });
 }
 
+let executionPlanSeq = 0;
+let executionPlanController = null;
+
+async function fetchExecutionPlan(resolvedOverride = null) {
+  const noteEl = $('sim-fidelity-note');
+  if (!noteEl) return null;
+  const sc = state.simConfig || {};
+  const res = resolvedOverride || resolveActiveFidelity();
+  const cols = state.boundaryGrid ? state.boundaryGrid.cols : res.cols;
+  const rows = state.boundaryGrid ? state.boundaryGrid.rows : res.rows;
+  const dxM = state.boundaryGrid ? state.boundaryGrid.dxM : 30.0;
+  const domainWidthM = Math.max(10.0, cols * dxM);
+  const domainHeightM = Math.max(10.0, rows * dxM);
+  const horizonHoursMap = { '6h': 6, '1d': 24, '2d': 48, '3d': 72, '5d': 120 };
+  const forecastHorizonH = horizonHoursMap[sc.horizon] || Math.max(0.25, (Number(sc.durationS) || 360) / 3600);
+  const payload = {
+    domain_width_m: domainWidthM,
+    domain_height_m: domainHeightM,
+    target_dx_m: dxM,
+    forecast_horizon_h: forecastHorizonH,
+    has_local_interventions: Array.isArray(state.interventions) && state.interventions.length > 0,
+    has_drainage_network: Boolean(sc.enableDrain && (Number(sc.urbanDrainMmHr) > 0 || Number(sc.stormDrainScore) > 0)),
+    has_prescribed_breach: false,
+    has_webgpu: hasWebGpuSupport(),
+  };
+
+  const reqSeq = ++executionPlanSeq;
+  if (executionPlanController) {
+    try { executionPlanController.abort(); } catch (_) {}
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  executionPlanController = controller;
+
+  try {
+    const resp = await fetch(apiUrl('api/v1/plan'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller ? controller.signal : undefined,
+    });
+    if (!resp.ok || reqSeq !== executionPlanSeq) return null;
+    const plan = await resp.json();
+    if (reqSeq !== executionPlanSeq || !plan || typeof plan !== 'object') return null;
+    state.lastExecutionPlan = plan;
+    const warnings = Array.isArray(plan.warnings)
+      ? plan.warnings.filter((w) => typeof w === 'string' && w.trim().length > 0)
+      : [];
+    const baseNote = noteEl.dataset.baseNote || res.note;
+    if (warnings.length > 0) {
+      noteEl.textContent = `${baseNote} · ${warnings.join(' · ')}`;
+      noteEl.classList.add('clamped');
+    } else {
+      noteEl.textContent = baseNote;
+    }
+    return plan;
+  } catch (_) {
+    return null;
+  }
+}
+
 function updateFidelityPresetNote(resolvedOverride = null) {
   const sel = $('sim-fidelity-preset');
   const noteEl = $('sim-fidelity-note');
@@ -2898,8 +2958,10 @@ function updateFidelityPresetNote(resolvedOverride = null) {
   if (sel && sel.value !== presetId) sel.value = presetId;
   if (!noteEl) return;
   const res = resolvedOverride || resolveActiveFidelity();
+  noteEl.dataset.baseNote = res.note;
   noteEl.textContent = res.note;
   noteEl.classList.toggle('clamped', Boolean(res.clamped));
+  void fetchExecutionPlan(res);
 }
 
 const VALID_INITIAL_STATE_SOURCES = new Set([
@@ -8589,6 +8651,7 @@ function applySimModalDraft(shouldRun = false) {
   saveUserPrefs({ simConfig: sc });
   $('sim-modal').classList.add('hidden');
   updateSimDraftSummary();
+  updateFidelityPresetNote();
   renderTimelineRainSparkline();
 
   let runCompare = false;

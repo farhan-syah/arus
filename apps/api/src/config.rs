@@ -8,13 +8,14 @@ use crate::sim::{
     JOB_TIMEOUT_SECS, MAX_CACHED_RUNS, MAX_INTERACTIVE_CELLS, MAX_JOB_CELLS, SIM_TIMEOUT_SECS,
 };
 
-/// Deployment mode distinguishing self-hosted power-user runs from public hosted servers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Deployment mode distinguishing self-hosted, hosted, and workstation ARUS deployments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeMode {
     #[default]
     Local,
     Hosted,
+    Workstation,
 }
 
 /// Default Studio UI profile exposed to visitors before browser-local overrides.
@@ -298,15 +299,25 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
-    /// Resolves the effective UI profile (`Hosted -> Public`, `Local -> Researcher`) when omitted.
+    /// Resolves the effective UI profile (`Hosted -> Public`, `Local | Workstation -> Researcher`) when omitted.
     #[must_use]
     pub const fn effective_ui_profile(&self) -> UiProfile {
         match self.default_ui_profile {
             Some(profile) => profile,
             None => match self.mode {
                 RuntimeMode::Hosted => UiProfile::Public,
-                RuntimeMode::Local => UiProfile::Researcher,
+                RuntimeMode::Local | RuntimeMode::Workstation => UiProfile::Researcher,
             },
+        }
+    }
+
+    /// Returns the default configuration preset for the selected `RuntimeMode`.
+    #[must_use]
+    pub fn from_mode(mode: RuntimeMode) -> Self {
+        match mode {
+            RuntimeMode::Local => Self::default(),
+            RuntimeMode::Hosted => Self::hosted_default(),
+            RuntimeMode::Workstation => Self::workstation_default(),
         }
     }
 
@@ -319,6 +330,37 @@ impl ServerConfig {
                 "Screening simulation only. Follow official national hydrological and meteorological warnings."
                     .to_owned(),
             ),
+            ..Self::default()
+        }
+    }
+
+    /// Preset for dedicated engineering workstations with multi-project budgets and F64 compute.
+    #[must_use]
+    pub fn workstation_default() -> Self {
+        let compute_backend = if cfg!(feature = "cuda") {
+            "workstation-cuda-f64".to_owned()
+        } else {
+            "server-cpu-f64".to_owned()
+        };
+        Self {
+            mode: RuntimeMode::Workstation,
+            features: FeatureFlags {
+                allow_simulation: true,
+                allow_interventions: true,
+                allow_byod_dem_upload: true,
+                allow_mp4_export: true,
+                allow_async_jobs: true,
+                allow_direct_nwp_fetch: true,
+                allow_gis_export: true,
+            },
+            max_project_count: 32,
+            max_resident_slots: 8,
+            max_running_simulations: 4,
+            max_frame_cache_bytes: 2 * 1024 * 1024 * 1024,
+            max_gpu_bytes: 4 * 1024 * 1024 * 1024,
+            max_sim_cells_server: 1_048_576,
+            allow_prescribed_bed_events: true,
+            compute_backend,
             ..Self::default()
         }
     }
@@ -414,6 +456,47 @@ mod tests {
         assert_eq!(cfg.max_sim_cells_server, 16_384);
         assert!(!cfg.allow_prescribed_bed_events);
         assert_eq!(cfg.compute_backend, "webgpu-wasm");
+        Ok(())
+    }
+
+    #[test]
+    fn workstation_default_sets_budgets_features_and_round_trips_json() -> Result<(), String> {
+        let cfg = ServerConfig::workstation_default();
+        cfg.validate()?;
+        assert_eq!(cfg.mode, RuntimeMode::Workstation);
+        assert_eq!(cfg.effective_ui_profile(), UiProfile::Researcher);
+        assert!(cfg.features.allow_simulation);
+        assert!(cfg.features.allow_interventions);
+        assert!(cfg.features.allow_byod_dem_upload);
+        assert!(cfg.features.allow_async_jobs);
+        assert!(cfg.features.allow_gis_export);
+        assert!(cfg.allow_prescribed_bed_events);
+        assert_eq!(cfg.max_project_count, 32);
+        assert_eq!(cfg.max_resident_slots, 8);
+        assert_eq!(cfg.max_running_simulations, 4);
+        assert_eq!(cfg.max_frame_cache_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.max_gpu_bytes, 4 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.max_sim_cells_server, 1_048_576);
+        let expected_backend = if cfg!(feature = "cuda") {
+            "workstation-cuda-f64"
+        } else {
+            "server-cpu-f64"
+        };
+        assert_eq!(cfg.compute_backend, expected_backend);
+
+        let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+        let parsed: ServerConfig = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        parsed.validate()?;
+        assert_eq!(parsed, cfg);
+        assert_eq!(ServerConfig::from_mode(RuntimeMode::Workstation), cfg);
+
+        let args = <crate::ApiArgs as clap::Parser>::try_parse_from([
+            "arus-api",
+            "--mode",
+            "workstation",
+        ])
+        .map_err(|e| e.to_string())?;
+        assert_eq!(args.mode, Some(RuntimeMode::Workstation));
         Ok(())
     }
 }

@@ -8,6 +8,7 @@ pub mod capabilities;
 pub mod codec;
 pub mod coupled;
 pub mod coupled_spec;
+pub mod coupling;
 pub mod demo;
 pub mod drainage;
 pub mod frames;
@@ -36,6 +37,7 @@ pub use coupled::{
 pub use coupled_spec::{
     BankLinkSpec, ChannelReachSpec, CoupledRunReport, CoupledRunSpec, RectangularChannelCellSpec,
 };
+pub use coupling::{EntryCell, InflowCouplingSpec, distribute_inflow_hydrograph_q};
 pub use demo::{
     ClosedBasinDemoReport, NativeWorkerDemoReport, run_closed_basin_demo, run_native_worker_demo,
 };
@@ -90,7 +92,8 @@ pub use spec::{
 pub use hydr::solver::CoastalForcing;
 pub use subgrid::{SubgridFieldProjection, SubgridTerrainAdapter};
 pub use surface::{
-    LocationProbe, ProbeSample, SurfaceEngine, check_volume_conservation, domain_from_terrain,
+    BedUpdateDiagnostics, BreachMode, LocationProbe, PrescribedBreachSchedule, ProbeSample,
+    SurfaceEngine, check_volume_conservation, domain_from_terrain,
 };
 pub use surface_f32::{SpatialOrderSpec, SurfaceEngineF32, SurfaceF32RunReport, SurfaceF32RunSpec};
 pub use watershed_catalog::{

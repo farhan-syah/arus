@@ -24,8 +24,19 @@ async fn serve(args: ApiArgs) -> Result<(), String> {
     if args.catalog.exists() {
         state = state.with_catalog(args.catalog);
     }
-    if let Some(config_path) = args.config {
-        let cfg = ServerConfig::load_json(&config_path)?;
+    let cfg = match (args.config, args.mode) {
+        (Some(config_path), mode_override) => {
+            let mut loaded = ServerConfig::load_json(&config_path)?;
+            if let Some(mode) = mode_override {
+                loaded.mode = mode;
+                loaded.validate()?;
+            }
+            Some(loaded)
+        }
+        (None, Some(mode)) => Some(ServerConfig::from_mode(mode)),
+        (None, None) => None,
+    };
+    if let Some(cfg) = cfg {
         state = state.with_config(cfg);
     }
     if let Some(context_dir) = args.context_dir {

@@ -2158,6 +2158,9 @@ pub struct ApiArgs {
     /// Optional server runtime config JSON file (feature toggles, default view, limits).
     #[arg(long)]
     pub config: Option<PathBuf>,
+    /// Optional runtime mode preset (`local`, `hosted`, `workstation`).
+    #[arg(long, value_enum)]
+    pub mode: Option<RuntimeMode>,
     /// Optional directory containing published basin context JSON files served at `/api/v1/context`.
     #[arg(long)]
     pub context_dir: Option<PathBuf>,
