@@ -3630,6 +3630,19 @@ function updateLiveMetrics() {
       const dArr = (state.envelopeMode && e?.max_depth_m) ? e.max_depth_m : ov.frames[fIdx].depth;
       const aMask = m.active_mask;
       const cKm2 = (m.dx_m * m.dx_m) / 1_000_000;
+      const finerBoxes = [];
+      for (const ov2 of state.liveOverlays.values()) {
+        const m2 = ov2.grid?.metadata;
+        if (!m2 || !Array.isArray(m2.wgs84_bounds) || m2.wgs84_bounds.length !== 4) continue;
+        const dx2 = Number.isFinite(ov2.dx_m) ? ov2.dx_m : Number(m2.dx_m);
+        if (!Number.isFinite(dx2) || dx2 >= selfDxM) continue;
+        if (!((ov2.tier === 'urban-2d' && selfDxM > 100) || (dx2 < selfDxM * 0.5))) continue;
+        const [fW, fS, fE, fN] = m2.wgs84_bounds;
+        if (!(fE < bMinLon || fW > bMaxLon || fN < bMinLat || fS > bMaxLat)) {
+          finerBoxes.push(m2.wgs84_bounds);
+        }
+      }
+      const hasFiner = finerBoxes.length > 0;
       let basinHits = 0;
       for (let r = 0; r < rows; r++) {
         const lat = bMinLat + ((r + 0.5) / rows) * (bMaxLat - bMinLat);
@@ -3639,7 +3652,14 @@ function updateLiveMetrics() {
           if (lon < vMinLon || lon > vMaxLon) continue;
           const cellIdx = r * cols + c;
           if (!aMask[cellIdx]) continue;
-          if (isPointCoveredByFinerLiveBasin(lon, lat, selfDxM)) continue;
+          if (hasFiner) {
+            let covered = false;
+            for (let fi = 0; fi < finerBoxes.length; fi++) {
+              const fb = finerBoxes[fi];
+              if (lon >= fb[0] && lon <= fb[2] && lat >= fb[1] && lat <= fb[3]) { covered = true; break; }
+            }
+            if (covered) continue;
+          }
           if (state.boundaryGeoJson && !pointInGeom(lon, lat, state.boundaryGeoJson)) continue;
           basinHits++;
           totalCells++;
