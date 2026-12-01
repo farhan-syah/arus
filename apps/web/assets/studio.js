@@ -2852,18 +2852,12 @@ async function tryLoadPrecomputedLive(basinId) {
     // Pre-computed Live caches span 5 days (120 hours) from the latest forecast cycle
     state.spanHours = 120;
     const cycleMs = Date.parse(state.serverContext?.context?.cycle_iso || '');
-    if (Number.isFinite(cycleMs)) state.startEpochMs = cycleMs;
+    const nowSnap15Ms = Math.floor(Date.now() / 900_000) * 900_000;
+    state.startEpochMs = (Number.isFinite(cycleMs) && (Date.now() - cycleMs) < 3 * 3600_000)
+      ? Math.max(Math.floor(cycleMs / 900_000) * 900_000, nowSnap15Ms)
+      : (Number.isFinite(cycleMs) ? Math.floor(cycleMs / 900_000) * 900_000 : nowSnap15Ms);
     renderForecastSegments();
     applyLoadedSimulation(grid, frames, grid.run_id || `live-${basinId}`, 'Live · Cached', buf);
-    const hourBaseMs = Math.floor((state.startEpochMs || Date.now()) / 3600_000) * 3600_000;
-    const nowHr = Math.max(0, Math.min(state.spanHours, Math.floor((Date.now() - hourBaseMs) / 3600_000)));
-    if (nowHr > 0 && frames.length > 1) {
-      state.forecastHour = nowHr;
-      state.frameIdx = Math.min(frames.length - 1, Math.round((nowHr / state.spanHours) * (frames.length - 1)));
-      if ($('scrubber')) $('scrubber').value = String(state.frameIdx);
-      updateTimeReadout();
-      renderFloodCanvas(true);
-    }
     loadAllPrecomputedLiveBasins(basinId);
     return true;
   } catch (_) {
@@ -3988,8 +3982,8 @@ function getCurrentFrameEpochMs() {
     || (state.serverContext?.context?.cycle_iso ? Date.parse(state.serverContext.context.cycle_iso) : Date.now());
   if (state.spanHours > 0) {
     if (Number.isFinite(state.forecastHour)) {
-      const hourBaseMs = Math.floor(rawBaseMs / 3600_000) * 3600_000;
-      return hourBaseMs + state.forecastHour * 3600_000;
+      const baseSnap15Ms = Math.floor(rawBaseMs / 900_000) * 900_000;
+      return baseSnap15Ms + state.forecastHour * 3600_000;
     }
     return rawBaseMs + (cur / tot) * state.spanHours * 3600 * 1000;
   }
