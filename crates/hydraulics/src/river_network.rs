@@ -822,8 +822,10 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
                     continue;
                 }
                 if let Some(cs) = st.get(ci) {
-                    let bankfull_d = (c.initial_depth_m / 0.30).clamp(3.2, 7.5);
-                    let over = (cs.depth_m - bankfull_d).max(0.0) as f32;
+                    let bankfull_d = (c.initial_depth_m / 0.45).clamp(2.2, 12.0);
+                    let bank_elev_m = (c.bed_elevation_m + bankfull_d).max(2.4);
+                    let stage_m = c.bed_elevation_m + cs.depth_m;
+                    let over = (stage_m - bank_elev_m).max(0.0) as f32;
                     if over >= 0.05 {
                         channel_overbank_m.push((c.aquifer_cell, over));
                     }

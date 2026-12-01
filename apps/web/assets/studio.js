@@ -3616,7 +3616,7 @@ function updateLiveMetrics() {
       } else if (statesArr.length <= 2) {
         viewportLabel = statesArr.join(' & ');
       } else {
-        viewportLabel = `Malaysia (${statesArr.length} states in view)`;
+        viewportLabel = `Malaysia (${statesArr.length} catchments in view)`;
       }
     }
   } else {
@@ -7981,15 +7981,15 @@ function renderShelterMarkers() {
 function ecmwfRainHrRgba(mmHr) {
   const v = Math.max(0, mmHr);
   const stops = [
-    [0.0,   111, 111, 111,  85],
-    [0.2,    60, 116, 160, 165],
-    [2.0,    59, 161, 161, 185],
-    [2.67,   59, 161,  61, 205],
-    [3.33,  130, 161,  59, 215],
-    [5.0,   161, 161,  59, 225],
-    [6.67,  161,  59,  59, 232],
-    [10.33, 161,  59, 161, 240],
-    [16.67, 168, 168, 168, 245],
+    [0.0,   111, 111, 111,  38],
+    [0.2,    60, 116, 160,  95],
+    [2.0,    59, 161, 161, 120],
+    [2.67,   59, 161,  61, 138],
+    [3.33,  130, 161,  59, 150],
+    [5.0,   161, 161,  59, 162],
+    [6.67,  161,  59,  59, 175],
+    [10.33, 161,  59, 161, 188],
+    [16.67, 168, 168, 168, 196],
   ];
   if (v >= stops[stops.length - 1][0]) {
     const s = stops[stops.length - 1];
