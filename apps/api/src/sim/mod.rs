@@ -2250,6 +2250,7 @@ where
                 None
             },
             interval_losses: Some(&interval_losses),
+            drainage_capacity_m_per_s: None,
             initial_checkpoint: initial_checkpoint.as_deref(),
             subgrid_fine_dem: req
                 .subgrid_fine_dem

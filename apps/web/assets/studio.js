@@ -257,6 +257,41 @@ rasterCanvas.height = 384;
 const rasterCtx = rasterCanvas.getContext('2d');
 let lastRasterKey = '';
 
+function ensureRasterCanvasSize(cols, rows) {
+  const rSize = Math.min(512, Math.max(384, cols || 384, rows || 384));
+  if (rasterCanvas.width !== rSize || rasterCanvas.height !== rSize) {
+    rasterCanvas.width = rSize;
+    rasterCanvas.height = rSize;
+  }
+  return rSize;
+}
+
+function resolveLiveBasinResolution(grid) {
+  const rawDx = Number(grid?.metadata?.dx_m);
+  const dxM = Number.isFinite(rawDx) && rawDx > 0 ? rawDx : 500;
+  const tier = (typeof grid?.tier === 'string' && grid.tier)
+    ? grid.tier
+    : (dxM <= 100 ? 'urban-2d' : 'regional');
+  return { dx_m: dxM, tier };
+}
+
+function isPointCoveredByFinerLiveBasin(lon, lat, selfDxM) {
+  if (!Number.isFinite(selfDxM) || selfDxM <= 0) return false;
+  for (const ov of state.liveOverlays.values()) {
+    const m = ov.grid?.metadata;
+    if (!m || !Array.isArray(m.wgs84_bounds) || m.wgs84_bounds.length !== 4) continue;
+    const ovDx = Number.isFinite(ov.dx_m) ? ov.dx_m : Number(m.dx_m);
+    if (!Number.isFinite(ovDx) || ovDx >= selfDxM) continue;
+    const isFiner = (ov.tier === 'urban-2d' && selfDxM > 100) || (ovDx < selfDxM * 0.5);
+    if (!isFiner) continue;
+    const [minLon, minLat, maxLon, maxLat] = m.wgs84_bounds;
+    if (lon >= minLon && lon <= maxLon && lat >= minLat && lat <= maxLat) {
+      return true;
+    }
+  }
+  return false;
+}
+
 let map = null;
 let layersReady = false;
 let initialSimTriggered = false;
@@ -1405,6 +1440,7 @@ function sampleBilinear(arr, active, cols, rows, fx, fy) {
 function updateSmoothWaterImage(meta, env, frame) {
   const cols = meta.cols;
   const rows = meta.rows;
+  ensureRasterCanvasSize(cols, rows);
   const W = rasterCanvas.width;
   const H = rasterCanvas.height;
   const img = rasterCtx.createImageData(W, H);
@@ -1540,7 +1576,14 @@ function renderSecondaryLiveOverlays(forceRaster) {
   const vMaxLon = vb.getEast();
   const vMinLat = vb.getSouth();
   const vMaxLat = vb.getNorth();
-  for (const [basinId, ov] of state.liveOverlays.entries()) {
+  const sortedOverlays = Array.from(state.liveOverlays.entries()).sort((a, b) => {
+    const dxA = Number.isFinite(a[1].dx_m) ? a[1].dx_m : (Number(a[1].grid?.metadata?.dx_m) || 500);
+    const dxB = Number.isFinite(b[1].dx_m) ? b[1].dx_m : (Number(b[1].grid?.metadata?.dx_m) || 500);
+    if (dxB !== dxA) return dxB - dxA;
+    return a[0].localeCompare(b[0]);
+  });
+  let addedAnyLayer = false;
+  for (const [basinId, ov] of sortedOverlays) {
     const srcId = `arus-live-img-${basinId}`;
     const layerId = `arus-live-layer-${basinId}`;
     if (!showSecondary || basinId === state.liveBasinId) {
@@ -1562,12 +1605,13 @@ function renderSecondaryLiveOverlays(forceRaster) {
       ov.lastKey = key;
       let url = state.frameRasterCache.get(key);
       if (!url) {
+        const cols = meta.cols;
+        const rows = meta.rows;
+        ensureRasterCanvasSize(cols, rows);
         const W = rasterCanvas.width;
         const H = rasterCanvas.height;
         const img = rasterCtx.createImageData(W, H);
         const data = img.data;
-        const cols = meta.cols;
-        const rows = meta.rows;
         let speedArr = null;
         if (state.layer === 'velocity' || state.layer === 'hazard') {
           speedArr = new Float32Array(cols * rows);
@@ -1649,20 +1693,29 @@ function renderSecondaryLiveOverlays(forceRaster) {
       } else {
         try {
           map.addSource(srcId, { type: 'image', url, coordinates: coords });
-          map.addLayer(
-            {
-              id: layerId,
-              type: 'raster',
-              source: srcId,
-              paint: { 'raster-opacity': floodOpacityExpr(state.displayPrefs.floodOpacity), 'raster-resampling': 'linear', 'raster-fade-duration': 0 },
-            },
-            anchor,
-          );
+          const isUrban = ov.tier === 'urban-2d' || (Number.isFinite(ov.dx_m) && ov.dx_m <= 100);
+          const layerSpec = {
+            id: layerId,
+            type: 'raster',
+            source: srcId,
+            paint: { 'raster-opacity': floodOpacityExpr(state.displayPrefs.floodOpacity), 'raster-resampling': 'linear', 'raster-fade-duration': 0 },
+          };
+          if (isUrban) layerSpec.minzoom = 9.5;
+          map.addLayer(layerSpec, anchor);
+          addedAnyLayer = true;
         } catch (_) {}
       }
     }
     if (map.getLayer(layerId) && map.getLayoutProperty(layerId, 'visibility') !== 'visible') {
       map.setLayoutProperty(layerId, 'visibility', 'visible');
+    }
+  }
+  if (addedAnyLayer) {
+    for (const [basinId] of sortedOverlays) {
+      const layerId = `arus-live-layer-${basinId}`;
+      if (map.getLayer(layerId)) {
+        try { map.moveLayer(layerId, anchor); } catch (_) {}
+      }
     }
   }
 }
@@ -2037,6 +2090,8 @@ function lookupPointAcrossBasins(lon, lat) {
   let best = null;
   let bestDepth = -1;
   let bestPeak = -1;
+  let bestDx = Infinity;
+  let bestIsUrban = false;
   let fallback = null;
   const scoreHit = (hit) => {
     const fIdx = Math.min(state.frameIdx, hit.frames.length - 1);
@@ -2049,10 +2104,26 @@ function lookupPointAcrossBasins(lon, lat) {
       const hit = tryGrid(ov.grid, ov.frames, basinId, ov.rainGrid);
       if (hit && hit.active) {
         const [cur, pk] = scoreHit(hit);
-        if (!best || cur > bestDepth + 1e-6 || (Math.abs(cur - bestDepth) <= 1e-6 && pk > bestPeak)) {
+        const ovDx = Number.isFinite(ov.dx_m) ? ov.dx_m : (Number(ov.grid?.metadata?.dx_m) || 500);
+        const ovUrban = ov.tier === 'urban-2d' || ovDx <= 100;
+        let wins = false;
+        if (!best) {
+          wins = true;
+        } else if (ovUrban !== bestIsUrban) {
+          wins = ovUrban;
+        } else if (ovDx < bestDx * 0.5) {
+          wins = true;
+        } else if (bestDx < ovDx * 0.5) {
+          wins = false;
+        } else {
+          wins = cur > bestDepth + 1e-6 || (Math.abs(cur - bestDepth) <= 1e-6 && pk > bestPeak);
+        }
+        if (wins) {
           best = hit;
           bestDepth = cur;
           bestPeak = pk;
+          bestDx = ovDx;
+          bestIsUrban = ovUrban;
         }
       } else if (hit && !fallback) {
         fallback = hit;
@@ -2685,7 +2756,8 @@ async function fetchOnePrecomputedLiveBasin(id) {
       } catch (_) {}
     }
     if (frames.length) {
-      state.liveOverlays.set(id, { grid, frames, rainGrid, lastKey: '' });
+      const { dx_m, tier } = resolveLiveBasinResolution(grid);
+      state.liveOverlays.set(id, { grid, frames, rainGrid, lastKey: '', dx_m, tier });
       return true;
     }
   } catch (_) {
@@ -2775,13 +2847,23 @@ async function tryLoadPrecomputedLive(basinId) {
         if (typeof v === 'string' && v) state.serverAlertPlaces.set(k, v);
       }
     }
-    state.liveOverlays.set(basinId, { grid, frames, rainGrid: primaryRain, lastKey: '' });
+    const { dx_m, tier } = resolveLiveBasinResolution(grid);
+    state.liveOverlays.set(basinId, { grid, frames, rainGrid: primaryRain, lastKey: '', dx_m, tier });
     // Pre-computed Live caches span 5 days (120 hours) from the latest forecast cycle
     state.spanHours = 120;
     const cycleMs = Date.parse(state.serverContext?.context?.cycle_iso || '');
     if (Number.isFinite(cycleMs)) state.startEpochMs = cycleMs;
     renderForecastSegments();
     applyLoadedSimulation(grid, frames, grid.run_id || `live-${basinId}`, 'Live · Cached', buf);
+    const hourBaseMs = Math.floor((state.startEpochMs || Date.now()) / 3600_000) * 3600_000;
+    const nowHr = Math.max(0, Math.min(state.spanHours, Math.floor((Date.now() - hourBaseMs) / 3600_000)));
+    if (nowHr > 0 && frames.length > 1) {
+      state.forecastHour = nowHr;
+      state.frameIdx = Math.min(frames.length - 1, Math.round((nowHr / state.spanHours) * (frames.length - 1)));
+      if ($('scrubber')) $('scrubber').value = String(state.frameIdx);
+      updateTimeReadout();
+      renderFloodCanvas(true);
+    }
     loadAllPrecomputedLiveBasins(basinId);
     return true;
   } catch (_) {
@@ -3549,6 +3631,7 @@ function updateLiveMetrics() {
       if (bMaxLon < vMinLon || bMinLon > vMaxLon || bMaxLat < vMinLat || bMinLat > vMaxLat) continue;
       const cols = m.cols;
       const rows = m.rows;
+      const selfDxM = Number.isFinite(ov.dx_m) ? ov.dx_m : Number(m.dx_m);
       const fIdx = Math.min(state.frameIdx, ov.frames.length - 1);
       const dArr = (state.envelopeMode && e?.max_depth_m) ? e.max_depth_m : ov.frames[fIdx].depth;
       const aMask = m.active_mask;
@@ -3562,6 +3645,7 @@ function updateLiveMetrics() {
           if (lon < vMinLon || lon > vMaxLon) continue;
           const cellIdx = r * cols + c;
           if (!aMask[cellIdx]) continue;
+          if (isPointCoveredByFinerLiveBasin(lon, lat, selfDxM)) continue;
           if (state.boundaryGeoJson && !pointInGeom(lon, lat, state.boundaryGeoJson)) continue;
           basinHits++;
           totalCells++;
@@ -3585,6 +3669,8 @@ function updateLiveMetrics() {
           const m = ov.grid?.metadata;
           const e = ov.grid?.envelope;
           if (!m || !ov.frames?.length) continue;
+          const selfDxM = Number.isFinite(ov.dx_m) ? ov.dx_m : Number(m.dx_m);
+          if (isPointCoveredByFinerLiveBasin(ctr.lng, ctr.lat, selfDxM)) continue;
           const [bMinLon, bMinLat, bMaxLon, bMaxLat] = m.wgs84_bounds;
           if (ctr.lng < bMinLon || ctr.lng > bMaxLon || ctr.lat < bMinLat || ctr.lat > bMaxLat) continue;
           const c = Math.min(m.cols - 1, Math.max(0, Math.floor(((ctr.lng - bMinLon) / (bMaxLon - bMinLon)) * m.cols)));
@@ -5766,10 +5852,11 @@ function computeAllLiveFloodClusters() {
   const sources = [];
   if (state.liveOverlays.size > 0) {
     for (const [basinId, ov] of state.liveOverlays.entries()) {
-      sources.push({ basinId, grid: ov.grid, frames: ov.frames });
+      const dx_m = Number.isFinite(ov.dx_m) ? ov.dx_m : Number(ov.grid?.metadata?.dx_m);
+      sources.push({ basinId, grid: ov.grid, frames: ov.frames, dx_m });
     }
   } else if (state.grid && state.frames.length) {
-    sources.push({ basinId: state.liveBasinId || 'local', grid: state.grid, frames: state.frames });
+    sources.push({ basinId: state.liveBasinId || 'local', grid: state.grid, frames: state.frames, dx_m: Number(state.grid?.metadata?.dx_m) });
   }
 
   const alertBounds = Array.isArray(state.serverConfig?.alert_bounds) && state.serverConfig.alert_bounds.length === 4
@@ -5846,6 +5933,7 @@ function computeAllLiveFloodClusters() {
 
         const cLat = peakDepth > 0 ? peakLat : sumLat / count;
         const cLon = peakDepth > 0 ? peakLon : sumLon / count;
+        if (isPointCoveredByFinerLiveBasin(cLon, cLat, src.dx_m)) continue;
         if (alertBounds) {
           const [aMinLon, aMinLat, aMaxLon, aMaxLat] = alertBounds;
           if (cLon < aMinLon || cLon > aMaxLon || cLat < aMinLat || cLat > aMaxLat) continue;

@@ -13,6 +13,7 @@ pub mod drainage;
 pub mod frames;
 pub mod gauge_match;
 pub mod hand;
+pub mod land_cover;
 pub mod pipes;
 pub mod pools;
 pub mod reach_extract;
@@ -61,6 +62,9 @@ pub use gauge_match::{
 };
 pub use hand::{
     HandGrid, compute_hand_grid, project_overbank_to_hand, project_overbank_to_hand_connected,
+};
+pub use land_cover::{
+    LandCoverClass, MM_PER_HR_TO_M_PER_S, UrbanHydraulicsGrid, derive_urban_hydraulics,
 };
 pub use reach_extract::{
     ChannelGeometryOverride, ExtractedBranch, ExtractedJunction, ExtractedMainstem,

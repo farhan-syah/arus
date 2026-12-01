@@ -1054,27 +1054,52 @@ async fn list_live_basins(State(state): State<ApiState>) -> Response {
                     && entry.path().join("frames.bin").is_file()
                 {
                     let mut bounds: Option<[f64; 4]> = None;
+                    let mut dx_m: Option<f64> = None;
+                    let mut cols: Option<u32> = None;
+                    let mut rows: Option<u32> = None;
+                    let mut explicit_tier: Option<String> = None;
                     if let Ok(raw) = std::fs::read_to_string(entry.path().join("grid.json"))
                         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                        && let Some(arr) = val
-                            .get("metadata")
-                            .and_then(|m| m.get("wgs84_bounds"))
-                            .and_then(|b| b.as_array())
-                        && arr.len() == 4
                     {
-                        if let (Some(w), Some(s), Some(e), Some(n)) = (
-                            arr[0].as_f64(),
-                            arr[1].as_f64(),
-                            arr[2].as_f64(),
-                            arr[3].as_f64(),
-                        ) {
-                            bounds = Some([w, s, e, n]);
+                        explicit_tier = val.get("tier").and_then(|v| v.as_str()).map(str::to_owned);
+                        if let Some(m) = val.get("metadata") {
+                            dx_m = m.get("dx_m").and_then(|v| v.as_f64());
+                            cols = m
+                                .get("cols")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|v| u32::try_from(v).ok());
+                            rows = m
+                                .get("rows")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|v| u32::try_from(v).ok());
+                            if let Some(arr) = m.get("wgs84_bounds").and_then(|b| b.as_array())
+                                && arr.len() == 4
+                                && let (Some(w), Some(s), Some(e), Some(n)) = (
+                                    arr[0].as_f64(),
+                                    arr[1].as_f64(),
+                                    arr[2].as_f64(),
+                                    arr[3].as_f64(),
+                                )
+                            {
+                                bounds = Some([w, s, e, n]);
+                            }
                         }
                     }
+                    let tier = explicit_tier.unwrap_or_else(|| {
+                        if dx_m.is_some_and(|d| d <= 100.0) {
+                            "urban-2d".to_owned()
+                        } else {
+                            "regional".to_owned()
+                        }
+                    });
                     out.push(name.to_owned());
                     meta_out.push(serde_json::json!({
                         "id": name,
                         "wgs84_bounds": bounds,
+                        "dx_m": dx_m,
+                        "cols": cols,
+                        "rows": rows,
+                        "tier": tier,
                     }));
                 }
             }
@@ -1815,6 +1840,60 @@ mod job_queue_tests {
             max_diff < 1e-4,
             "checkpoint resume must match uninterrupted run: max_diff={max_diff:.6} m"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_live_basins_reports_resolution_and_tier() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!(
+            "arus-live-basins-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let urban_dir = root.join("live").join("metro-core");
+        let regional_dir = root.join("live").join("river-basin");
+        std::fs::create_dir_all(&urban_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&regional_dir).map_err(|e| e.to_string())?;
+        std::fs::write(
+            urban_dir.join("grid.json"),
+            r#"{"metadata":{"cols":512,"rows":512,"dx_m":30.0,"wgs84_bounds":[10.0,20.0,10.2,20.2]}}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(urban_dir.join("frames.bin"), b"stub").map_err(|e| e.to_string())?;
+        std::fs::write(
+            regional_dir.join("grid.json"),
+            r#"{"tier":"regional","metadata":{"cols":120,"rows":100,"dx_m":500.0,"wgs84_bounds":[9.0,19.0,11.0,21.0]}}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(regional_dir.join("frames.bin"), b"stub").map_err(|e| e.to_string())?;
+
+        let mut state = ApiState::open(std::path::Path::new("/tmp/arus-live-basins-store"))
+            .map_err(|e| e.to_string())?;
+        state.context_dir = Some(root.clone());
+
+        let resp = list_live_basins(State(state)).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .map_err(|e| e.to_string())?;
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&root);
+
+        let meta = body
+            .get("meta")
+            .and_then(|v| v.as_array())
+            .ok_or("missing meta array")?;
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta[0]["id"], "metro-core");
+        assert_eq!(meta[0]["dx_m"], 30.0);
+        assert_eq!(meta[0]["cols"], 512);
+        assert_eq!(meta[0]["rows"], 512);
+        assert_eq!(meta[0]["tier"], "urban-2d");
+        assert_eq!(meta[1]["id"], "river-basin");
+        assert_eq!(meta[1]["dx_m"], 500.0);
+        assert_eq!(meta[1]["cols"], 120);
+        assert_eq!(meta[1]["rows"], 100);
+        assert_eq!(meta[1]["tier"], "regional");
         Ok(())
     }
 }

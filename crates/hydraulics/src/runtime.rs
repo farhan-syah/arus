@@ -13,10 +13,16 @@ pub type ReferenceRuntime = CpuRuntime;
 #[cfg(feature = "cuda")]
 pub type ReferenceRuntime = CudaRuntime;
 
-/// Builds the active `hydr` execution client (single-threaded CPU by default, CUDA GPU when `--features cuda`).
+/// Builds the active `hydr` execution client (single-threaded CPU by default, configurable via
+/// `ARUS_HYDR_THREADS`, or CUDA GPU when `--features cuda`).
 #[cfg(not(feature = "cuda"))]
 pub fn reference_cpu_client() -> CpuClient {
-    CpuClient::new(CpuDevice::new()).with_parallelism(ParallelismConfig::new(Some(1), None))
+    let threads = std::env::var("ARUS_HYDR_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1);
+    CpuClient::new(CpuDevice::new()).with_parallelism(ParallelismConfig::new(Some(threads), None))
 }
 
 /// Builds the active `hydr` CUDA client (device ordinal via `ARUS_CUDA_DEVICE`, default `0`).

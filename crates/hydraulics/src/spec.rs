@@ -342,6 +342,9 @@ pub struct SurfacePhysicsOverrides<'a> {
     pub interval_loss_grids: Option<&'a [Vec<f64>]>,
     /// Scalar fallback `(evap_m_s, drain_m_s)` per interval when `interval_loss_grids` is `None`.
     pub interval_losses: Option<&'a [(f64, f64)]>,
+    /// Optional per-cell storm-drainage intake capacity (`m/s`, `len == cols * rows`).
+    /// Applied as a depth-limited mass-conserving sink on active cells.
+    pub drainage_capacity_m_per_s: Option<&'a [f64]>,
     /// Optional exact binary checkpoint bytes (`ARUSHYDR`) preserving `h`, `qx`, `qy`, and soil state.
     pub initial_checkpoint: Option<&'a [u8]>,
     /// Optional fine-resolution DEM `(fine_cols, fine_rows, fine_elevations_m)` for subgrid 2D hydraulics.
@@ -384,6 +387,7 @@ impl SurfaceRunSpec {
         let interval_rain_grids = overrides.interval_rain_grids;
         let interval_loss_grids = overrides.interval_loss_grids;
         let interval_losses = overrides.interval_losses;
+        let drainage_capacity_m_per_s = overrides.drainage_capacity_m_per_s;
         let required_sources = match self.land {
             LandSpec::UniformImpervious => [SourceKind::Rain, SourceKind::ImperviousLand],
             LandSpec::UniformModifiedGreenAmpt { .. }
@@ -406,6 +410,23 @@ impl SurfaceRunSpec {
             self.terrain.grid().cell_count().ok_or_else(|| {
                 ModelError::InvalidInput("terrain cell count overflow".to_owned())
             })?;
+        if let Some(drain_grid) = drainage_capacity_m_per_s {
+            if drain_grid.len() != n {
+                return Err(ModelError::InvalidInput(format!(
+                    "drainage_capacity_m_per_s len {} != grid cell count {n}",
+                    drain_grid.len()
+                )));
+            }
+            if let Some((idx, &val)) = drain_grid
+                .iter()
+                .enumerate()
+                .find(|(_, v)| !v.is_finite() || **v < 0.0)
+            {
+                return Err(ModelError::InvalidInput(format!(
+                    "drainage_capacity_m_per_s[{idx}]={val} must be finite nonnegative"
+                )));
+            }
+        }
         let manning_cells = if let Some(per_cell) = overrides.manning_n_per_cell {
             if per_cell.len() != n {
                 return Err(ModelError::InvalidInput(format!(
@@ -584,7 +605,7 @@ impl SurfaceRunSpec {
                         })
                         .collect()
                 };
-                let potential_evaporation: Vec<f64> = if let Some(grid) =
+                let mut potential_evaporation: Vec<f64> = if let Some(grid) =
                     interval_loss_grids.and_then(|grids| grids.get(idx))
                     && grid.len() == n
                 {
@@ -611,6 +632,17 @@ impl SurfaceRunSpec {
                         })
                         .collect()
                 };
+                if let Some(drain_grid) = drainage_capacity_m_per_s {
+                    for ((slot, &is_active), &cap) in potential_evaporation
+                        .iter_mut()
+                        .zip(active.iter())
+                        .zip(drain_grid.iter())
+                    {
+                        if is_active && cap > 0.0 {
+                            *slot += cap;
+                        }
+                    }
+                }
                 ForcingInterval {
                     start: item.start_s,
                     end: item.end_s,
