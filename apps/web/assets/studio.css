@@ -982,6 +982,84 @@ body.has-forecast-bar .site-verdict {
   min-width: 0;
   flex: 1;
 }
+.sim-fidelity-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--hud-well);
+  border: 1px solid var(--hud-border);
+}
+.sim-fidelity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sim-fidelity-note {
+  font-size: 10.5px;
+  color: var(--ink-3);
+  line-height: 1.3;
+}
+.sim-fidelity-note.clamped {
+  color: #b45309;
+}
+.sim-provenance {
+  border-radius: 8px;
+  background: var(--hud-well);
+  border: 1px solid var(--hud-border);
+  font-size: 11px;
+  color: var(--ink-2);
+}
+.sim-provenance-summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  font-weight: 600;
+  color: var(--ink-2);
+  list-style: none;
+  user-select: none;
+}
+.sim-provenance-summary::-webkit-details-marker {
+  display: none;
+}
+.sim-provenance-summary::before {
+  content: "▸ ";
+  color: var(--ink-3);
+}
+.sim-provenance[open] .sim-provenance-summary::before {
+  content: "▾ ";
+}
+.sim-provenance-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 10px 8px 10px;
+  border-top: 1px solid var(--hud-border);
+  padding-top: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.sim-prov-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+.sim-prov-k {
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+.sim-prov-v {
+  color: var(--ink-1);
+  text-align: right;
+  word-break: break-word;
+}
+.sim-prov-warn {
+  color: #b45309;
+  font-weight: 600;
+}
 .sim-overlay {
   position: fixed;
   left: 50%;

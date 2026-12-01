@@ -24,7 +24,7 @@ use arus_web::{
     FONT_INTER_400, FONT_INTER_500, FONT_INTER_600, FONT_JBMONO_400, FONT_JBMONO_500, Locale,
     MAPLIBRE_CSS, MAPLIBRE_JS, SIM_WORKER_JS, STUDIO_CSS, STUDIO_JS, StudioSeoMetadata,
     render_index_page_html, render_run_page_html, render_sources_page_html,
-    render_studio_page_html_with_seo,
+    render_studio_page_html_with_seo, studio_module_asset,
 };
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -352,6 +352,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/assets/maplibre-gl.js", get(serve_maplibre_js))
         .route("/assets/maplibre-gl.css", get(serve_maplibre_css))
         .route("/assets/studio.js", get(serve_studio_js))
+        .route("/assets/studio/{*file}", get(serve_studio_module_asset))
         .route("/assets/sim-worker.js", get(serve_sim_worker_js))
         .route("/assets/wasm/{file}", get(serve_wasm_asset))
         .route("/assets/studio.css", get(serve_studio_css))
@@ -547,6 +548,18 @@ async fn serve_studio_js(headers: axum::http::HeaderMap) -> Response {
         STUDIO_JS.as_bytes(),
         &headers,
     )
+}
+
+async fn serve_studio_module_asset(Path(file): Path<String>) -> Response {
+    let Some((content_type, body)) = studio_module_asset(&file) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn serve_sim_worker_js(headers: axum::http::HeaderMap) -> Response {
@@ -2548,5 +2561,59 @@ mod job_queue_tests {
         assert!(cache.get(&k1).is_some());
         assert!(cache.get(&k2).is_none());
         assert!(cache.get(&k3).is_some());
+    }
+
+    #[tokio::test]
+    async fn studio_module_assets_serve_embedded_js_and_404_unknown() -> Result<(), String> {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let state = ApiState::open(dir.path()).map_err(|e| e.to_string())?;
+        let app = router(state);
+
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/studio/core/events.js")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let content_type = ok_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            content_type.starts_with("application/javascript"),
+            "unexpected content-type: {content_type}"
+        );
+        let cache_control = ok_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(cache_control, "no-cache");
+        let body = axum::body::to_bytes(ok_resp.into_body(), 1024 * 64)
+            .await
+            .map_err(|e| e.to_string())?;
+        let text = std::str::from_utf8(&body).map_err(|e| e.to_string())?;
+        assert!(text.contains("createEventBus"));
+
+        let not_found_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/studio/nope.js")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
+        Ok(())
     }
 }

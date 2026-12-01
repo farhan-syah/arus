@@ -1,6 +1,23 @@
 // ARUS 2026 Flood Simulation Studio Client
 // Driven by real hydr 0.1.0 binary Float32 frames (/api/v1/runs/{id}/grid & frames.bin).
 
+import { createEventBus } from './studio/core/events.js';
+import { createSelectionStore } from './studio/core/selection.js';
+import { createCapabilitiesStore } from './studio/core/capabilities.js';
+import { createHistoryStack } from './studio/core/history.js';
+import {
+  createSlotManager,
+  computeAdverseImpactSummary,
+  FIDELITY_PRESETS,
+  resolveFidelityPreset,
+} from './studio/state/slots.js';
+
+const studioBus = createEventBus();
+const studioCapabilities = createCapabilitiesStore();
+const studioSelection = createSelectionStore(studioBus);
+const studioHistory = createHistoryStack({ maxDepth: 50 });
+const studioSlots = createSlotManager(studioBus, studioCapabilities);
+
 // Resolve API and asset URLs relative to the mounted Studio directory (works at / and /arus/).
 const APP_BASE = new URL('.', window.location.href).href.replace(/\/$/, '');
 const apiUrl = (path) => `${APP_BASE}/${String(path).replace(/^\/+/, '')}`;
@@ -112,6 +129,14 @@ const state = {
     stormStops: [],
     tideMode: 'live', // live | spring-high | off
     compute: 'auto', // auto | server
+    fidelityPreset: 'balanced', // rapid | balanced | detailed
+  },
+  studio: {
+    bus: studioBus,
+    capabilities: studioCapabilities,
+    selection: studioSelection,
+    history: studioHistory,
+    slots: studioSlots,
   },
   stormDrainGrid: null,
   liveInterventions: [],
@@ -2305,8 +2330,8 @@ function renderSiteVerdict(isFrameTick = false) {
   const recInfo = computeRecessionSummary(idx, env.threshold_m || 0.15, frames);
 
   let lvl = 'low';
-  let label = 'DRY';
-  let msg = `Below ${Math.round(cut * 100)} cm flood cutoff for your ${fmtDepth(ffeM, 1)} floor. Safe for parked cars and normal access.`;
+  let label = 'NO FLOODING';
+  let msg = `Below ${Math.round(cut * 100)} cm flood cutoff for your ${fmtDepth(ffeM, 1)} floor. No flooding modelled within the forecast period — check official local warnings and ground conditions.`;
   if (netM >= 0.30) {
     lvl = 'danger';
     label = 'FLOOD EXPECTED';
@@ -2732,7 +2757,32 @@ function evaluateStormStopsAt(stops, minute) {
   return 0;
 }
 
-async function buildRequestPayload() {
+function hasWebGpuSupport() {
+  return typeof navigator !== 'undefined' && 'gpu' in navigator;
+}
+
+function resolveActiveFidelity(overrideBackend = null) {
+  const sc = state.simConfig;
+  const presetId = FIDELITY_PRESETS[sc.fidelityPreset] ? sc.fidelityPreset : 'balanced';
+  const backend = overrideBackend || (
+    sc.compute === 'auto' && state.wasmAvailable && hasWebGpuSupport() ? 'webgpu' : 'server'
+  );
+  const maxCells = studioCapabilities.maxCellsForBackend(backend);
+  return resolveFidelityPreset(presetId, { maxCells, backend });
+}
+
+function updateFidelityPresetNote(resolvedOverride = null) {
+  const sel = $('sim-fidelity-preset');
+  const noteEl = $('sim-fidelity-note');
+  const presetId = FIDELITY_PRESETS[state.simConfig.fidelityPreset] ? state.simConfig.fidelityPreset : 'balanced';
+  if (sel && sel.value !== presetId) sel.value = presetId;
+  if (!noteEl) return;
+  const res = resolvedOverride || resolveActiveFidelity();
+  noteEl.textContent = res.note;
+  noteEl.classList.toggle('clamped', Boolean(res.clamped));
+}
+
+async function buildRequestPayload(opts = {}) {
   const sc = state.simConfig;
   const landChoice = sc.soil === 'green-ampt'
     ? { kind: 'modified-green-ampt', suction_m: 0.11, conductivity_m_per_s: 0.000015, maximum_deficit: 0.35 }
@@ -2740,8 +2790,10 @@ async function buildRequestPayload() {
   const boundary = sc.boundary === 'closed'
     ? { kind: 'closed' }
     : { kind: 'transmissive' };
-  const cols = state.boundaryGrid ? state.boundaryGrid.cols : 64;
-  const rows = state.boundaryGrid ? state.boundaryGrid.rows : 56;
+  const resolvedFidelity = resolveActiveFidelity(opts.targetBackend || null);
+  updateFidelityPresetNote(resolvedFidelity);
+  const cols = state.boundaryGrid ? state.boundaryGrid.cols : resolvedFidelity.cols;
+  const rows = state.boundaryGrid ? state.boundaryGrid.rows : resolvedFidelity.rows;
   const dxM = state.boundaryGrid ? state.boundaryGrid.dxM : 30.0;
   const sampled = state.uploadedDem
     ? null
@@ -2876,6 +2928,23 @@ function applyLoadedSimulation(grid, frames, runId, engineLabel, framesBuf = nul
   if (framesBuf) state.lastFramesBuf = framesBuf;
   state.runId = runId;
   state.activeEngine = engineLabel || 'Server · F64';
+  studioSlots.addSlot({
+    id: state.lastCompareMode ? 'variant' : 'active',
+    role: state.lastCompareMode ? 'variant' : 'active',
+    label: state.lastCompareMode ? 'Variant B' : 'Active Simulation',
+    runId,
+    status: 'ready',
+    fidelityPreset: state.simConfig.fidelityPreset || 'balanced',
+    provenance: {
+      fidelity_level: grid?.fidelity_level || null,
+      initial_state_source: grid?.initial_state_source || null,
+      approximation_policy: grid?.approximation_policy || null,
+      terrain_provenance: grid?.terrain_provenance || grid?.metadata?.terrain_provenance || null,
+      compute_backend: state.activeEngine,
+    },
+    active: true,
+  });
+  studioBus.emit('simulation:loaded', { runId, engine: state.activeEngine });
   if (!state.userOverrideCutoff && grid?.metadata?.dx_m) {
     state.displayPrefs.depthCutoffM = grid.metadata.dx_m >= 300 ? 0.15 : 0.08;
   }
@@ -3183,14 +3252,65 @@ function updateSimDraftSummary() {
   el.textContent = `${modeStr} · ${initStr} · ${drainStr}${demTag}`;
 }
 
+function escapeProvHtml(v) {
+  return String(v ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[ch]));
+}
+
+function updateSimProvenancePanel() {
+  const body = $('sim-provenance-body');
+  if (!body) return;
+  const g = state.grid;
+  if (!g) {
+    body.textContent = 'No run provenance loaded.';
+    return;
+  }
+  const fidelity = g.fidelity_level || 'l2-local-hydraulic-2d';
+  const initSource = g.initial_state_source || (state.simConfig.startDry ? 'dry' : 'operational-checkpoint');
+  const approx = g.approximation_policy || null;
+  const tc = Number(approx?.time_compression);
+  const isCompressed = Number.isFinite(tc) && tc > 1.001;
+  const approxText = isCompressed
+    ? `${tc.toFixed(1)}× time compression`
+    : (approx?.is_approximated ? 'Approximated' : 'Exact (1.0×)');
+  const approxNotes = Array.isArray(approx?.notes) && approx.notes.length > 0
+    ? ` · ${approx.notes[0]}`
+    : '';
+  const tp = g.terrain_provenance;
+  let terrainText = g.metadata?.terrain_provenance || 'global_dem';
+  if (tp && typeof tp === 'object') {
+    const resStr = Number.isFinite(Number(tp.native_resolution_m))
+      ? ` (${Math.round(Number(tp.native_resolution_m))} m)`
+      : '';
+    terrainText = `${tp.source || terrainText}${resStr}`;
+  } else if (typeof tp === 'string' && tp.trim()) {
+    terrainText = tp;
+  }
+  const backend = state.activeEngine || 'Server · F64';
+  body.innerHTML = `
+    <div class="sim-prov-row"><span class="sim-prov-k">Fidelity</span><span class="sim-prov-v">${escapeProvHtml(fidelity)}</span></div>
+    <div class="sim-prov-row"><span class="sim-prov-k">Initial state</span><span class="sim-prov-v">${escapeProvHtml(initSource)}</span></div>
+    <div class="sim-prov-row"><span class="sim-prov-k">Approximation</span><span class="sim-prov-v${isCompressed ? ' sim-prov-warn' : ''}">${escapeProvHtml(approxText + approxNotes)}</span></div>
+    <div class="sim-prov-row"><span class="sim-prov-k">Terrain</span><span class="sim-prov-v">${escapeProvHtml(terrainText)}</span></div>
+    <div class="sim-prov-row"><span class="sim-prov-k">Compute</span><span class="sim-prov-v">${escapeProvHtml(backend)}</span></div>
+  `;
+}
+
 function updateSimResultMeta() {
   const el = $('sim-result-meta');
-  if (!el) return;
-  const m = state.grid?.metadata;
-  const gridStr = m ? `${m.cols}×${m.rows} · ${Math.round(m.dx_m)}m` : '—';
-  const eng = state.activeEngine || 'Solved';
-  const massOk = state.grid?.budget_assessment?.passed !== false ? 'Mass OK' : 'Mass Warn';
-  el.textContent = `${eng} · ${gridStr} · ${massOk}`;
+  if (el) {
+    const m = state.grid?.metadata;
+    const gridStr = m ? `${m.cols}×${m.rows} · ${Math.round(m.dx_m)}m` : '—';
+    const eng = state.activeEngine || 'Solved';
+    const massOk = state.grid?.budget_assessment?.passed !== false ? 'Mass OK' : 'Mass Warn';
+    el.textContent = `${eng} · ${gridStr} · ${massOk}`;
+  }
+  updateSimProvenancePanel();
 }
 
 function setSimPhase(phase) {
@@ -3303,7 +3423,7 @@ async function runSimulation(compareMode) {
   setSimProgress('Sampling terrain DEM…', 0);
   let solvedOk = false;
   try {
-    const payload = await buildRequestPayload();
+    let payload = await buildRequestPayload({ targetBackend: compareMode ? 'server' : null });
     if (abort.signal.aborted) return;
     setSimProgress('Applying rainfall & tide forcing…', 1);
     setSimProgress(compareMode ? 'Solving Baseline vs Intervention…' : 'Solving 2D shallow water…', 2);
@@ -3335,6 +3455,15 @@ async function runSimulation(compareMode) {
       state.selectedCell = null;
       state.frameRasterCache.clear();
       setSimProgress('Loading frames…');
+      studioSlots.addSlot({
+        id: 'baseline',
+        role: 'baseline',
+        label: 'Baseline A',
+        runId: state.diffData.baseline_run_id,
+        status: 'ready',
+        fidelityPreset: state.simConfig.fidelityPreset || 'balanced',
+        active: false,
+      });
       await loadRun(state.diffData.intervention_run_id);
       state.staticVectorsDirty = true;
       setLayer('diff');
@@ -3345,10 +3474,28 @@ async function runSimulation(compareMode) {
       const isBreach = state.baselineInterventions.length > 0;
       const breachedCells = Math.max(0, state.baselineInterventions.length - state.interventions.length);
       $('inspector-title').textContent = isBreach ? 'Bund Breach Δh Impact' : 'Intervention Δh Impact';
+      const variantMax = state.grid?.envelope?.max_depth_m || [];
+      const deltaArr = state.diffData.delta_max_depth_m || [];
+      const baselineMax = new Float32Array(Math.min(variantMax.length, deltaArr.length));
+      for (let i = 0; i < baselineMax.length; i++) {
+        baselineMax[i] = Math.max(0, (Number(variantMax[i]) || 0) - (Number(deltaArr[i]) || 0));
+      }
+      const impact = computeAdverseImpactSummary(
+        baselineMax,
+        variantMax,
+        state.grid?.metadata?.dx_m || 30.0,
+        state.displayPrefs.depthCutoffM || 0.08,
+      );
+      const areaRedLabel = `${impact.areaReductionPct >= 0 ? '−' : '+'}${Math.abs(impact.areaReductionPct).toFixed(1)}% (${impact.baselineFloodedKm2.toFixed(2)} → ${impact.variantFloodedKm2.toFixed(2)} km²)`;
+      const newlyFloodedHtml = impact.newlyFloodedKm2 > 0
+        ? `<div class="mini-stat"><div class="mini-k">Newly flooded area</div><div class="mini-v bad">${impact.newlyFloodedKm2.toFixed(2)} km² (+${fmtDepth(impact.maxIncreaseM, 2)})</div></div>`
+        : '';
       const earthworkRow = isBreach
         ? `<div class="mini-stat"><div class="mini-k">Breach Gap</div><div class="mini-v bad">${breachedCells} cells removed</div></div>`
         : `<div class="mini-stat"><div class="mini-k">Earthwork</div><div class="mini-v">${Math.round(state.diffData.earthwork.fill_volume_m3).toLocaleString()} m³ fill</div></div>`;
       $('inspector-stats').innerHTML = `
+        <div class="mini-stat"><div class="mini-k">Flooded area reduced</div><div class="mini-v ${impact.areaReductionPct >= 0 ? 'good' : 'bad'}">${areaRedLabel}</div></div>
+        ${newlyFloodedHtml}
         <div class="mini-stat"><div class="mini-k">${isBreach ? 'River Drawdown' : 'Protected'}</div><div class="mini-v good">${state.diffData.improved_cells} cells (−${fmtDepth(state.diffData.max_reduction_m, 2)})</div></div>
         <div class="mini-stat"><div class="mini-k">Worsened</div><div class="mini-v bad">${state.diffData.worsened_cells} cells (+${fmtDepth(state.diffData.max_worsening_m, 2)})</div></div>
         ${earthworkRow}
@@ -3388,6 +3535,14 @@ async function runSimulation(compareMode) {
           });
         }
       } else {
+        const maxServerCells = studioCapabilities.get().max_sim_cells_server;
+        if (!state.boundaryGrid && payload.cols * payload.rows > maxServerCells) {
+          const clamped = resolveActiveFidelity('server');
+          updateFidelityPresetNote(clamped);
+          setSimProgress(`Clamping to ${clamped.cols}×${clamped.rows} for Server F64…`, 0);
+          payload = await buildRequestPayload({ targetBackend: 'server' });
+          if (abort.signal.aborted) return;
+        }
         const allowAsyncJobs = state.serverConfig?.features?.allow_async_jobs !== false;
         const useAsyncJob = allowAsyncJobs && (payload.duration_s > 900 || payload.cols * payload.rows > 8192);
         let summary = null;
@@ -4594,7 +4749,7 @@ function setLayer(layer) {
     note.textContent = 'Flood arrival time (onset ETA from storm start).';
   } else {
     bar.style.background = 'linear-gradient(90deg, #0d9488, #cbd5e1 50%, #e11d48)';
-    ticks.innerHTML = `<span>−${fmtDepth(0.3, 1)} Safer</span><span>0</span><span>+${fmtDepth(0.3, 1)} Worse</span>`;
+    ticks.innerHTML = `<span>−${fmtDepth(0.3, 1)} Lower</span><span>0</span><span>+${fmtDepth(0.3, 1)} Higher</span>`;
     note.textContent = 'Max depth change: Breached/Edited minus Baseline.';
   }
   renderFloodCanvas(true);
@@ -5568,6 +5723,14 @@ function wireUi() {
     });
   }
   $('btn-run').addEventListener('click', () => runSimulation(false));
+  if ($('sim-fidelity-preset')) {
+    $('sim-fidelity-preset').addEventListener('change', () => {
+      const val = $('sim-fidelity-preset').value;
+      state.simConfig.fidelityPreset = FIDELITY_PRESETS[val] ? val : 'balanced';
+      updateFidelityPresetNote();
+      saveUserPrefs({ simConfig: state.simConfig });
+    });
+  }
   $('btn-storm-test')?.addEventListener('click', () => {
     state.simConfig.mode = 'forecast';
     state.simConfig.rainfallMmHr = 220;
@@ -8399,6 +8562,8 @@ async function fetchAndApplyServerConfig(qs) {
     if (!resp.ok) return;
     const cfg = await resp.json();
     state.serverConfig = cfg;
+    studioCapabilities.hydrate(cfg);
+    updateFidelityPresetNote();
     fetchCatalogBoundaries();
     if (cfg.instance_title) document.title = cfg.instance_title;
     if (Array.isArray(cfg.presets) && cfg.presets.length > 0) {
@@ -8650,18 +8815,27 @@ function applyStartupParams() {
   if (Object.keys(scen).length > 0) window.arusDirector.setScenario(scen);
 }
 
-window.addEventListener('DOMContentLoaded', async () => {
+window.arusStudio = state.studio;
+
+async function bootStudio() {
   const qs = new URLSearchParams(window.location.search);
   wireUi();
   initOverlayControls();
   await fetchAndApplyServerConfig(qs);
   applyUserPrefs(qs);
+  updateFidelityPresetNote();
   applyStartupParams();
   await fetchRegionalContext(qs);
   initMap();
   setLayer(state.layer || 'depth');
   requestAnimationFrame(animationLoop);
-});
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootStudio);
+} else {
+  bootStudio();
+}
 
 /* ===== Relief Centers (Shelters) + Rain & Wind (Arus QPF) Overlays ===== */
 const overlayState = {

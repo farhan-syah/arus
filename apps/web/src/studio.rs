@@ -15,6 +15,34 @@ pub const SIM_WORKER_JS: &str = include_str!("../assets/sim-worker.js");
 /// ARUS Studio stylesheet served at `/assets/studio.css`.
 pub const STUDIO_CSS: &str = include_str!("../assets/studio.css");
 
+/// Embedded Studio ES module assets served at `/assets/studio/{*file}` with zero runtime filesystem dependency.
+#[must_use]
+pub fn studio_module_asset(path: &str) -> Option<(&'static str, &'static str)> {
+    match path.trim_start_matches('/') {
+        "core/events.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_str!("../assets/studio/core/events.js"),
+        )),
+        "core/selection.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_str!("../assets/studio/core/selection.js"),
+        )),
+        "core/capabilities.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_str!("../assets/studio/core/capabilities.js"),
+        )),
+        "core/history.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_str!("../assets/studio/core/history.js"),
+        )),
+        "state/slots.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_str!("../assets/studio/state/slots.js"),
+        )),
+        _ => None,
+    }
+}
+
 /// Self-hosted Inter (400/500/600) and JetBrains Mono (400/500) Latin woff2 fonts.
 pub const FONT_INTER_400: &[u8] = include_bytes!("../assets/fonts/inter-400.woff2");
 pub const FONT_INTER_500: &[u8] = include_bytes!("../assets/fonts/inter-500.woff2");
@@ -239,6 +267,17 @@ fn StudioShell() -> Element {
                     div { id: "sim-draft-summary", class: "sim-summary-text", "2d Forecast · Live t=0 · Drain 50%" }
                     button { id: "btn-open-sim", class: "btn btn-xs", r#type: "button", title: "Configure rainfall, horizon, drainage, and physics", "Parameters…" }
                 }
+                div { class: "sim-fidelity-row",
+                    div { class: "sim-fidelity-head",
+                        span { class: "field-label", "Fidelity Preset" }
+                        select { id: "sim-fidelity-preset", class: "ctl-select ctl-select-xs", title: "Simulation grid resolution preset",
+                            option { value: "rapid", "Rapid (64×56)" }
+                            option { value: "balanced", selected: true, "Balanced (128×128)" }
+                            option { value: "detailed", "Detailed (256×256 · WebGPU)" }
+                        }
+                    }
+                    div { id: "sim-fidelity-note", class: "sim-fidelity-note", "Balanced (128×128) · WebGPU default" }
+                }
                 div { class: "sec-head",
                     span { class: "sec-title", "Pre-Sim Setup Tools" }
                     label { class: "upload-link", r#for: "file-asc", "Upload .ASC" }
@@ -342,6 +381,10 @@ fn StudioShell() -> Element {
 
             div { id: "sim-phase-results", class: "sim-phase-pane hidden",
                 div { id: "sim-result-meta", class: "sim-result-meta", "Completed simulation" }
+                details { id: "sim-provenance-box", class: "sim-provenance",
+                    summary { class: "sim-provenance-summary", "Model Information / Provenance" }
+                    div { id: "sim-provenance-body", class: "sim-provenance-body", "No run provenance loaded." }
+                }
                 div { class: "sec-head",
                     span { class: "sec-title", "Inspect Results" }
                 }
@@ -445,7 +488,7 @@ fn StudioShell() -> Element {
             div { class: "inspector-head",
                 div { class: "sv-title-wrap",
                     span { id: "sv-title", class: "inspector-title", "Site Flood Check" }
-                    span { id: "sv-badge", class: "lm-badge low", "DRY" }
+                    span { id: "sv-badge", class: "lm-badge low", "NO FLOODING" }
                 }
                 button { id: "btn-sv-close", class: "btn btn-xs", "aria-label": "Close site verdict", "✕" }
             }
@@ -1146,6 +1189,6 @@ pub fn render_studio_page_html_with_seo(_locale: Locale, seo: &StudioSeoMetadata
          <h1>{title}</h1><p>{desc}</p>\
          <p>Enable JavaScript to use the interactive 2D flood map, 5-day forecast scrubber, and simulation workbench.</p>\
          </main></noscript>\
-         <script src=\"assets/studio.js\"></script></body></html>"
+         <script type=\"module\" src=\"assets/studio.js\"></script></body></html>"
     )
 }
