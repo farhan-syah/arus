@@ -81,6 +81,18 @@ impl SurfaceEngine {
         Ok(self)
     }
 
+    /// Updates opt-in coastal wind, Coriolis, and atmospheric pressure forcing between intervals.
+    pub fn set_coastal_forcing(&mut self, coastal: CoastalForcing) -> Result<()> {
+        self.solver
+            .set_coastal_forcing(coastal)
+            .map_err(|error| ModelError::InvalidInput(error.to_string()))
+    }
+
+    /// Returns the active coastal momentum forcing configuration.
+    pub fn coastal_forcing(&self) -> CoastalForcing {
+        self.solver.coastal_forcing()
+    }
+
     /// Attaches opt-in subgrid terrain storage-elevation and face-conveyance tables.
     pub fn with_subgrid_terrain(mut self, subgrid: SubgridTerrain) -> Result<Self> {
         self.solver = self
@@ -387,6 +399,23 @@ impl SurfaceEngine {
             },
         })
     }
+}
+
+/// Checks whether a water-volume balance `residual_m3` is within scale- and precision-aware bounds:
+/// `|residual_m3| <= max(abs_tol_m3, rel_tol * |throughput_m3|)`.
+pub fn check_volume_conservation(
+    residual_m3: f64,
+    throughput_m3: f64,
+    abs_tol_m3: f64,
+    rel_tol: f64,
+) -> bool {
+    residual_m3.is_finite()
+        && throughput_m3.is_finite()
+        && abs_tol_m3.is_finite()
+        && rel_tol.is_finite()
+        && abs_tol_m3 >= 0.0
+        && rel_tol >= 0.0
+        && residual_m3.abs() <= abs_tol_m3.max(rel_tol * throughput_m3.abs())
 }
 
 fn locate_active_cell(domain: &Domain, x_m: f64, y_m: f64) -> Option<usize> {

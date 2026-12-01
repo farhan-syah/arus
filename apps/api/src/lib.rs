@@ -968,6 +968,10 @@ async fn get_run_grid(
     Ok(Json(RunGridResponse {
         run_id: sim.summary.run_id.clone(),
         classification: sim.summary.classification,
+        initial_state_source: sim.summary.initial_state_source,
+        approximation_policy: sim.summary.approximation_policy.clone(),
+        fidelity_level: sim.summary.fidelity_level,
+        terrain_provenance: sim.summary.terrain_provenance_detail.clone(),
         accepted_time_s: sim.summary.accepted_time_s,
         steps_taken: sim.summary.steps_taken,
         frame_count: sim.summary.frame_count,
@@ -2144,7 +2148,9 @@ mod job_queue_tests {
         )
         .map_err(|e| e.to_string())?;
         req.terrain_elevations_m = Some(elevs);
-        req.terrain_provenance = Some("BrowserTerrariumScreening".to_owned());
+        req.terrain_provenance = Some(arus_api_types::TerrainProvenance::from_source(
+            "BrowserTerrariumScreening",
+        ));
         req.hourly_rain_mm = vec![8.0; 24];
         let sim = state
             .interactive

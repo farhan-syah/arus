@@ -29,9 +29,11 @@ use crate::dem::{
 
 const FRAME_STREAM_MAGIC: &[u8; 8] = b"ARUSFRM1";
 const VELOCITY_DRY_CUTOFF_M: f64 = 1e-4;
-const MAX_BROWSER_CELLS: usize = 16_384;
+pub const MAX_WEBGPU_CELLS: usize = 65_536;
+pub const MAX_WASM_CPU_CELLS: usize = 16_384;
 const MAX_BROWSER_STEPS: usize = 20_000;
 const MAX_BROWSER_FRAMES: usize = 48;
+const MAX_SCHEDULE_STOPS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -139,6 +141,21 @@ pub struct StormStop {
     pub rain_mm_hr: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DrainageStop {
+    pub time_s: f64,
+    pub drain_mm_hr: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindShift {
+    pub time_s: f64,
+    pub speed_m_s: f64,
+    pub direction_deg: f64,
+    #[serde(default)]
+    pub surge_m: f64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct WasmSimRequest {
     #[serde(default = "default_lon")]
@@ -209,6 +226,10 @@ struct WasmSimRequest {
     urban_drain_mm_hr: Option<f64>,
     #[serde(default)]
     land_cover_classes: Option<Vec<u8>>,
+    #[serde(default)]
+    drainage_schedule: Vec<DrainageStop>,
+    #[serde(default)]
+    wind_schedule: Vec<WindShift>,
 }
 
 fn derive_urban_hydraulics(classes: &[u8], urban_drain_mm_hr: f64) -> (Vec<f64>, Vec<f64>) {
@@ -331,15 +352,46 @@ struct ForcingInterval {
     rain: Vec<f32>,
     evap: Vec<f32>,
     withdrawal: Vec<f32>,
+    coastal: Option<SurfaceF32CoastalForcing>,
+    boundaries: Option<SurfaceF32Boundaries>,
 }
 
-fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
+fn active_drainage_mm_hr(sorted_schedule: &[DrainageStop], time_s: f64) -> f64 {
+    let mut active = 0.0;
+    for stop in sorted_schedule {
+        if stop.time_s <= time_s + 1e-9 {
+            active = stop.drain_mm_hr;
+        } else {
+            break;
+        }
+    }
+    active
+}
+
+fn active_wind_shift(sorted_schedule: &[WindShift], time_s: f64) -> Option<WindShift> {
+    let mut active = None;
+    for &shift in sorted_schedule {
+        if shift.time_s <= time_s + 1e-9 {
+            active = Some(shift);
+        } else {
+            break;
+        }
+    }
+    active
+}
+
+fn wind_shift_to_xy(shift: WindShift) -> (f64, f64) {
+    let rad = shift.direction_deg.to_radians();
+    (shift.speed_m_s * rad.sin(), shift.speed_m_s * rad.cos())
+}
+
+fn prepare_problem(req: &WasmSimRequest, max_cells: usize) -> Result<PreparedProblem, String> {
     let cols = req.cols;
     let rows = req.rows;
     let n = cols.saturating_mul(rows);
-    if cols < 4 || rows < 4 || n > MAX_BROWSER_CELLS {
+    if cols < 4 || rows < 4 || n > max_cells {
         return Err(format!(
-            "grid {cols}x{rows} must be at least 4x4 and <= {MAX_BROWSER_CELLS} cells"
+            "grid {cols}x{rows} must be at least 4x4 and <= {max_cells} cells"
         ));
     }
     if !req.dx_m.is_finite() || !(1.0..=2500.0).contains(&req.dx_m) {
@@ -347,6 +399,43 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
     }
     if !req.duration_s.is_finite() || !(10.0..=3600.0).contains(&req.duration_s) {
         return Err("duration_s must be finite in [10, 3600]".to_owned());
+    }
+    if req.drainage_schedule.len() > MAX_SCHEDULE_STOPS {
+        return Err(format!(
+            "drainage_schedule cannot exceed {MAX_SCHEDULE_STOPS} entries"
+        ));
+    }
+    for stop in &req.drainage_schedule {
+        if !stop.time_s.is_finite()
+            || stop.time_s < 0.0
+            || !stop.drain_mm_hr.is_finite()
+            || !(0.0..=500.0).contains(&stop.drain_mm_hr)
+        {
+            return Err(
+                "drainage_schedule entries must have finite time_s >= 0.0 and drain_mm_hr in [0.0, 500.0]"
+                    .to_owned(),
+            );
+        }
+    }
+    if req.wind_schedule.len() > MAX_SCHEDULE_STOPS {
+        return Err(format!(
+            "wind_schedule cannot exceed {MAX_SCHEDULE_STOPS} entries"
+        ));
+    }
+    for shift in &req.wind_schedule {
+        if !shift.time_s.is_finite()
+            || shift.time_s < 0.0
+            || !shift.speed_m_s.is_finite()
+            || !(0.0..=120.0).contains(&shift.speed_m_s)
+            || !shift.direction_deg.is_finite()
+            || !shift.surge_m.is_finite()
+            || !(-5.0..=15.0).contains(&shift.surge_m)
+        {
+            return Err(
+                "wind_schedule entries must have finite time_s >= 0.0, speed_m_s in [0.0, 120.0], direction_deg finite, and surge_m in [-5.0, 15.0]"
+                    .to_owned(),
+            );
+        }
     }
 
     let bounds = compute_wgs84_bounds(req.center_lon, req.center_lat, cols, rows, req.dx_m);
@@ -654,6 +743,8 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
                     rain: vec![0.0; n],
                     evap: vec![dry_evap; n],
                     withdrawal: withdrawal_vec.clone(),
+                    coastal: None,
+                    boundaries: None,
                 });
                 cursor_s = seg_start_s;
             }
@@ -670,6 +761,8 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
                     rain: vec![rain_rate; n],
                     evap: vec![evap_rate; n],
                     withdrawal: withdrawal_vec.clone(),
+                    coastal: None,
+                    boundaries: None,
                 });
                 cursor_s = seg_end_s;
             }
@@ -680,6 +773,8 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
                 rain: vec![0.0; n],
                 evap: vec![dry_evap; n],
                 withdrawal: withdrawal_vec,
+                coastal: None,
+                boundaries: None,
             });
         }
     } else if has_nwp {
@@ -887,6 +982,8 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
                 rain,
                 evap,
                 withdrawal,
+                coastal: None,
+                boundaries: None,
             });
         }
     } else {
@@ -914,6 +1011,8 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
                     rain: vec![rain_rate; n],
                     evap: vec![base_evap_m_s as f32; n],
                     withdrawal: withdrawal_vec,
+                    coastal: None,
+                    boundaries: None,
                 });
             }
             HyetographPreset::PeakStorm => {
@@ -924,20 +1023,110 @@ fn prepare_problem(req: &WasmSimRequest) -> Result<PreparedProblem, String> {
                     rain: vec![rain_rate * 0.65; n],
                     evap: vec![base_evap_m_s as f32; n],
                     withdrawal: withdrawal_vec.clone(),
+                    coastal: None,
+                    boundaries: None,
                 });
                 intervals.push(ForcingInterval {
                     end_s: t2,
                     rain: vec![rain_rate * 1.6; n],
                     evap: vec![(base_evap_m_s * 0.5) as f32; n],
                     withdrawal: withdrawal_vec.clone(),
+                    coastal: None,
+                    boundaries: None,
                 });
                 intervals.push(ForcingInterval {
                     end_s: req.duration_s,
                     rain: vec![0.0; n],
                     evap: vec![(base_evap_m_s * 1.8) as f32; n],
                     withdrawal: withdrawal_vec,
+                    coastal: None,
+                    boundaries: None,
                 });
             }
+        }
+    }
+
+    let mut sorted_drain_schedule = req.drainage_schedule.clone();
+    sorted_drain_schedule.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+    let mut sorted_wind_schedule = req.wind_schedule.clone();
+    sorted_wind_schedule.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+
+    if !sorted_drain_schedule.is_empty() || !sorted_wind_schedule.is_empty() {
+        let mut breakpoints: Vec<f64> = sorted_drain_schedule
+            .iter()
+            .map(|s| s.time_s)
+            .chain(sorted_wind_schedule.iter().map(|s| s.time_s))
+            .filter(|&t| t > 1e-6 && t < req.duration_s - 1e-6)
+            .collect();
+        breakpoints.sort_by(f64::total_cmp);
+        breakpoints.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
+
+        let mut split_intervals = Vec::with_capacity(intervals.len() + breakpoints.len());
+        let mut seg_start = 0.0_f64;
+        for iv in intervals {
+            let mut cursor = seg_start;
+            for &bp in &breakpoints {
+                if bp > cursor + 1e-6 && bp < iv.end_s - 1e-6 {
+                    split_intervals.push(ForcingInterval {
+                        end_s: bp,
+                        rain: iv.rain.clone(),
+                        evap: iv.evap.clone(),
+                        withdrawal: iv.withdrawal.clone(),
+                        coastal: None,
+                        boundaries: None,
+                    });
+                    cursor = bp;
+                }
+            }
+            split_intervals.push(ForcingInterval {
+                end_s: iv.end_s,
+                rain: iv.rain,
+                evap: iv.evap,
+                withdrawal: iv.withdrawal,
+                coastal: None,
+                boundaries: None,
+            });
+            seg_start = iv.end_s;
+        }
+        intervals = split_intervals;
+
+        let mut cursor_s = 0.0_f64;
+        for iv in &mut intervals {
+            let mid_s = 0.5 * (cursor_s + iv.end_s);
+            if !sorted_drain_schedule.is_empty() {
+                let sched_mm_hr = active_drainage_mm_hr(&sorted_drain_schedule, mid_s);
+                let sched_m_per_s =
+                    ((sched_mm_hr / 3_600_000.0) * effective_time_compression) as f32;
+                for (w, &is_active) in iv.withdrawal.iter_mut().zip(active.iter()) {
+                    if is_active {
+                        *w += sched_m_per_s;
+                    }
+                }
+            }
+            if !sorted_wind_schedule.is_empty() {
+                let active_shift = active_wind_shift(&sorted_wind_schedule, cursor_s);
+                let (wx, wy) = active_shift
+                    .map(wind_shift_to_xy)
+                    .unwrap_or((req.wind_x_m_per_s, req.wind_y_m_per_s));
+                iv.coastal = Some(SurfaceF32CoastalForcing {
+                    wind_x_m_per_s: wx as f32,
+                    wind_y_m_per_s: wy as f32,
+                    ..SurfaceF32CoastalForcing::default()
+                });
+                if let (BoundaryChoice::OpenStage { elevation_m }, Some(shift)) =
+                    (req.boundary, active_shift)
+                    && shift.surge_m != 0.0
+                {
+                    let side = SurfaceF32SideBoundary::Stage((elevation_m + shift.surge_m) as f32);
+                    iv.boundaries = Some(SurfaceF32Boundaries {
+                        west: side,
+                        east: side,
+                        south: side,
+                        north: side,
+                    });
+                }
+            }
+            cursor_s = iv.end_s;
         }
     }
 
@@ -1187,7 +1376,7 @@ fn solver_config() -> SurfaceSolverF32Config {
 pub async fn run_surface_webgpu(spec_json: String) -> Result<JsValue, JsValue> {
     let req: WasmSimRequest =
         serde_json::from_str(&spec_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let prob = prepare_problem(&req).map_err(|e| JsValue::from_str(&e))?;
+    let prob = prepare_problem(&req, MAX_WEBGPU_CELLS).map_err(|e| JsValue::from_str(&e))?;
 
     let client = WgpuClient::new_async(WgpuDevice::new(0))
         .await
@@ -1220,6 +1409,16 @@ pub async fn run_surface_webgpu(spec_json: String) -> Result<JsValue, JsValue> {
     let mut total_steps = 0usize;
 
     for iv in &prob.intervals {
+        if let Some(coastal) = iv.coastal {
+            solver
+                .set_coastal_forcing(coastal)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        }
+        if let Some(boundaries) = iv.boundaries {
+            solver
+                .set_boundaries(boundaries)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        }
         while solver.time_s() < iv.end_s - 1e-6 {
             let stop_s = next_frame_s.min(iv.end_s);
             let remaining = MAX_BROWSER_STEPS.saturating_sub(total_steps);
@@ -1278,7 +1477,7 @@ pub async fn run_surface_webgpu(spec_json: String) -> Result<JsValue, JsValue> {
 pub fn run_surface_wasm_cpu(spec_json: String) -> Result<JsValue, JsValue> {
     let req: WasmSimRequest =
         serde_json::from_str(&spec_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let prob = prepare_problem(&req).map_err(|e| JsValue::from_str(&e))?;
+    let prob = prepare_problem(&req, MAX_WASM_CPU_CELLS).map_err(|e| JsValue::from_str(&e))?;
 
     let client = CpuRuntime::default_client(&CpuDevice::new());
     let solver = SurfaceSolverF32::<CpuRuntime>::new(
@@ -1307,6 +1506,16 @@ pub fn run_surface_wasm_cpu(spec_json: String) -> Result<JsValue, JsValue> {
     let mut total_steps = 0usize;
 
     for iv in &prob.intervals {
+        if let Some(coastal) = iv.coastal {
+            solver
+                .set_coastal_forcing(coastal)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        }
+        if let Some(boundaries) = iv.boundaries {
+            solver
+                .set_boundaries(boundaries)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        }
         while solver.time_s() < iv.end_s - 1e-6 {
             let stop_s = next_frame_s.min(iv.end_s);
             let remaining = MAX_BROWSER_STEPS.saturating_sub(total_steps);
@@ -1354,7 +1563,7 @@ mod tests {
     use super::*;
 
     fn run_cpu_frames(req: &WasmSimRequest) -> Result<(Vec<(f64, Vec<f64>)>, SurfaceSolverF32Ledger), String> {
-        let prob = prepare_problem(req)?;
+        let prob = prepare_problem(req, MAX_WASM_CPU_CELLS)?;
         let client = CpuRuntime::default_client(&CpuDevice::new());
         let solver = SurfaceSolverF32::<CpuRuntime>::new(
             client,
@@ -1375,6 +1584,12 @@ mod tests {
         let mut total_steps = 0usize;
 
         for iv in &prob.intervals {
+            if let Some(coastal) = iv.coastal {
+                solver.set_coastal_forcing(coastal).map_err(|e| e.to_string())?;
+            }
+            if let Some(boundaries) = iv.boundaries {
+                solver.set_boundaries(boundaries).map_err(|e| e.to_string())?;
+            }
             while solver.time_s() < iv.end_s - 1e-6 {
                 let stop_s = next_frame_s.min(iv.end_s);
                 let remaining = MAX_BROWSER_STEPS.saturating_sub(total_steps);
@@ -1487,7 +1702,7 @@ mod tests {
         .map_err(|e| e.to_string())?;
         req_no_drain.terrain_elevations_m = Some(vec![Some(10.0); 36]);
 
-        let prob = prepare_problem(&req_no_drain)?;
+        let prob = prepare_problem(&req_no_drain, MAX_WASM_CPU_CELLS)?;
         if prob.intervals.len() != 3 {
             return Err(format!(
                 "PeakStorm must have 3 intervals matching server, got {}",
@@ -1527,6 +1742,113 @@ mod tests {
         if ledger_drain.withdrawal_m3 <= 0.0 {
             return Err("expected positive withdrawal_m3 with urban_drain_mm_hr".to_owned());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn split_cell_caps_webgpu_65536_and_wasm_cpu_16384() -> Result<(), String> {
+        assert_eq!(MAX_WEBGPU_CELLS, 65_536);
+        assert_eq!(MAX_WASM_CPU_CELLS, 16_384);
+
+        let req_200x200: WasmSimRequest = serde_json::from_str(
+            r#"{"cols":200,"rows":200,"dx_m":20.0,"duration_s":60.0,"start_dry":true}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(prepare_problem(&req_200x200, MAX_WASM_CPU_CELLS).is_err());
+        assert!(prepare_problem(&req_200x200, MAX_WEBGPU_CELLS).is_ok());
+
+        let req_256x256: WasmSimRequest = serde_json::from_str(
+            r#"{"cols":256,"rows":256,"dx_m":20.0,"duration_s":60.0,"start_dry":true}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(prepare_problem(&req_256x256, MAX_WEBGPU_CELLS).is_ok());
+
+        let req_257x256: WasmSimRequest = serde_json::from_str(
+            r#"{"cols":257,"rows":256,"dx_m":20.0,"duration_s":60.0,"start_dry":true}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(prepare_problem(&req_257x256, MAX_WEBGPU_CELLS).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn drainage_schedule_and_wind_schedule_parity() -> Result<(), String> {
+        let mut req: WasmSimRequest = serde_json::from_str(
+            r#"{
+                "cols": 6,
+                "rows": 6,
+                "dx_m": 20.0,
+                "rainfall_mm_per_hr": 120.0,
+                "hyetograph": "peak-storm",
+                "duration_s": 360.0,
+                "boundary": {"kind": "closed"},
+                "start_dry": true,
+                "enable_evaporation": false,
+                "enable_drainage": false,
+                "drainage_schedule": [
+                    {"time_s": 0.0, "drain_mm_hr": 0.0},
+                    {"time_s": 200.0, "drain_mm_hr": 40.0}
+                ],
+                "wind_schedule": [
+                    {"time_s": 0.0, "speed_m_s": 12.0, "direction_deg": 90.0, "surge_m": 0.0},
+                    {"time_s": 180.0, "speed_m_s": 15.0, "direction_deg": 270.0, "surge_m": 0.0}
+                ]
+            }"#,
+        )
+        .map_err(|e| e.to_string())?;
+        req.terrain_elevations_m = Some(vec![Some(10.0); 36]);
+
+        let (frames, ledger) = run_cpu_frames(&req)?;
+        if frames.len() < 10 {
+            return Err(format!("expected >= 10 frames, got {}", frames.len()));
+        }
+        for pair in frames.windows(2) {
+            if pair[1].0 <= pair[0].0 + 1e-5 {
+                return Err(format!(
+                    "duplicate or non-monotonic frame across wind/drain schedule: t0={}, t1={}",
+                    pair[0].0, pair[1].0
+                ));
+            }
+        }
+        let mean_h = |hs: &[f64]| hs.iter().sum::<f64>() / (hs.len() as f64);
+        let depth_at_200 = frames
+            .iter()
+            .min_by(|a, b| (a.0 - 200.0).abs().total_cmp(&(b.0 - 200.0).abs()))
+            .map(|(_, hs)| mean_h(hs))
+            .ok_or_else(|| "missing frames".to_owned())?;
+        let final_depth = frames
+            .last()
+            .map(|(_, hs)| mean_h(hs))
+            .ok_or_else(|| "missing final frame".to_owned())?;
+        if depth_at_200 <= 0.007 {
+            return Err(format!(
+                "expected ponding while clogged (~0.00771m analytical): {depth_at_200}m"
+            ));
+        }
+        if final_depth >= depth_at_200 * 0.85 {
+            return Err(format!(
+                "expected recession after drain cleared: at_200={depth_at_200}m, final={final_depth}m"
+            ));
+        }
+        if ledger.withdrawal_m3 <= 0.0 {
+            return Err("expected positive withdrawal_m3 from drainage_schedule".to_owned());
+        }
+
+        let mut bad_drain = req.clone();
+        bad_drain.drainage_schedule = vec![DrainageStop {
+            time_s: 0.0,
+            drain_mm_hr: 501.0,
+        }];
+        assert!(prepare_problem(&bad_drain, MAX_WASM_CPU_CELLS).is_err());
+
+        let mut bad_wind = req;
+        bad_wind.wind_schedule = vec![WindShift {
+            time_s: 0.0,
+            speed_m_s: 121.0,
+            direction_deg: 0.0,
+            surge_m: 0.0,
+        }];
+        assert!(prepare_problem(&bad_wind, MAX_WASM_CPU_CELLS).is_err());
         Ok(())
     }
 }

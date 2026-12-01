@@ -85,8 +85,11 @@ pub use spec::{
     GroundwaterSpec, LandSpec, ProbeSpec, RainIntervalSpec, RootZoneSpec, SurfacePhysicsOverrides,
     SurfaceRunSpec, spin_up_groundwater,
 };
+pub use hydr::solver::CoastalForcing;
 pub use subgrid::{SubgridFieldProjection, SubgridTerrainAdapter};
-pub use surface::{LocationProbe, ProbeSample, SurfaceEngine, domain_from_terrain};
+pub use surface::{
+    LocationProbe, ProbeSample, SurfaceEngine, check_volume_conservation, domain_from_terrain,
+};
 pub use surface_f32::{SpatialOrderSpec, SurfaceEngineF32, SurfaceF32RunReport, SurfaceF32RunSpec};
 pub use watershed_catalog::{
     BatchNetworkJob, BatchNetworkResult, CatchmentSpec, WatershedCatalog, build_catchment_mask,

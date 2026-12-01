@@ -5,8 +5,9 @@
 //! peak depths across subsampled output intervals.
 
 use arus_jobs::{CancellationToken, StepBudget};
-use arus_model_api::{AdvanceSummary, ModelError, Result};
+use arus_model_api::{AdvanceOutcome, AdvanceSummary, ModelError, Result};
 use hydr::model::CellState;
+use hydr::solver::CoastalForcing;
 use serde::{Deserialize, Serialize};
 
 use crate::surface::SurfaceEngine;
@@ -231,6 +232,157 @@ impl SurfaceEngine {
             frames.push(build_frame(end_s, &cells, &active_mask));
         }
 
+        let envelope = EnvelopeSummary {
+            threshold_m: config.threshold_m,
+            max_depth_m,
+            max_speed_m_s,
+            max_hazard_m2_s,
+            onset_time_s,
+        };
+        Ok((
+            summary,
+            FrameSeries {
+                metadata,
+                envelope,
+                frames,
+            },
+        ))
+    }
+
+    /// Advances through piecewise-constant coastal forcing segments `(segment_end_s, CoastalForcing)`
+    /// via `set_coastal_forcing` between segments without duplicating boundary frames.
+    pub fn advance_segments_with_frames_and_progress<F>(
+        &mut self,
+        segments: &[(f64, CoastalForcing)],
+        budget: StepBudget,
+        token: &CancellationToken,
+        config: FrameCaptureConfig,
+        mut on_progress: F,
+    ) -> Result<(AdvanceSummary, FrameSeries)>
+    where
+        F: FnMut(usize, f64),
+    {
+        if !config.frame_interval_s.is_finite() || config.frame_interval_s <= 0.0 {
+            return Err(ModelError::InvalidInput(format!(
+                "frame_interval_s={} must be finite positive",
+                config.frame_interval_s
+            )));
+        }
+        if config.max_frames < 2 {
+            return Err(ModelError::InvalidInput(
+                "max_frames must be at least 2".to_owned(),
+            ));
+        }
+
+        let domain = self.domain().clone();
+        let (cols, rows) = domain.grid().dimensions();
+        let (dx_m, dy_m) = domain.grid().spacing();
+        let n = cols * rows;
+        let active_mask = domain.active().to_vec();
+        let bed_m: Vec<f32> = domain.bed().iter().map(|&z| z as f32).collect();
+
+        let metadata = GridMetadata {
+            cols,
+            rows,
+            dx_m,
+            dy_m,
+            projected_crs: domain.reference().projected_crs().to_owned(),
+            vertical_datum: domain.reference().vertical_datum().to_owned(),
+            origin_m: domain.reference().origin(),
+            wgs84_bounds: config.wgs84_bounds,
+            terrain_provenance: config.terrain_provenance,
+            bed_m,
+            active_mask: active_mask.clone(),
+        };
+
+        let mut max_depth_m = vec![0.0_f32; n];
+        let mut max_speed_m_s = vec![0.0_f32; n];
+        let mut max_hazard_m2_s = vec![0.0_f32; n];
+        let mut onset_time_s = vec![-1.0_f32; n];
+        let mut frames = Vec::with_capacity(config.max_frames.min(128));
+
+        let initial_cells = self.current_cells()?;
+        let initial_time = self.time_s();
+        update_envelope(
+            &initial_cells,
+            &active_mask,
+            initial_time,
+            config.threshold_m,
+            &mut max_depth_m,
+            &mut max_speed_m_s,
+            &mut max_hazard_m2_s,
+            &mut onset_time_s,
+        );
+        frames.push(build_frame(initial_time, &initial_cells, &active_mask));
+
+        let mut next_capture_s = initial_time + config.frame_interval_s;
+        let mut last_cells: Option<(f64, Vec<CellState>)> = None;
+        let mut step_count = 0_usize;
+        let mut remaining_steps = budget.max_steps;
+        let mut last_outcome = AdvanceOutcome::ReachedTarget;
+
+        for &(seg_end_s, coastal) in segments {
+            if token.is_cancelled() {
+                last_outcome = AdvanceOutcome::Cancelled;
+                break;
+            }
+            if remaining_steps == 0 {
+                last_outcome = AdvanceOutcome::StepBudgetExhausted;
+                break;
+            }
+            if seg_end_s <= self.time_s() + 1e-9 {
+                continue;
+            }
+            self.set_coastal_forcing(coastal)?;
+            let seg_summary = self.advance_raw_steps(
+                seg_end_s,
+                StepBudget::new(remaining_steps),
+                token,
+                |end_s, cells| {
+                    step_count += 1;
+                    on_progress(step_count, end_s);
+                    update_envelope(
+                        cells,
+                        &active_mask,
+                        end_s,
+                        config.threshold_m,
+                        &mut max_depth_m,
+                        &mut max_speed_m_s,
+                        &mut max_hazard_m2_s,
+                        &mut onset_time_s,
+                    );
+                    if end_s + 1e-9 >= next_capture_s && frames.len() + 1 < config.max_frames {
+                        frames.push(build_frame(end_s, cells, &active_mask));
+                        while next_capture_s <= end_s + 1e-9 {
+                            next_capture_s += config.frame_interval_s;
+                        }
+                        last_cells = None;
+                    } else {
+                        last_cells = Some((end_s, cells.to_vec()));
+                    }
+                },
+            )?;
+            remaining_steps = remaining_steps.saturating_sub(seg_summary.steps_taken);
+            last_outcome = seg_summary.outcome;
+            if last_outcome != AdvanceOutcome::ReachedTarget {
+                break;
+            }
+        }
+
+        if let Some((end_s, cells)) = last_cells
+            && frames.len() < config.max_frames
+            && frames
+                .last()
+                .is_none_or(|f| (f64::from(f.time_s) - end_s).abs() > 1e-5)
+        {
+            frames.push(build_frame(end_s, &cells, &active_mask));
+        }
+
+        let summary = AdvanceSummary {
+            outcome: last_outcome,
+            accepted_time_s: self.time_s(),
+            steps_taken: step_count,
+        };
         let envelope = EnvelopeSummary {
             threshold_m: config.threshold_m,
             max_depth_m,

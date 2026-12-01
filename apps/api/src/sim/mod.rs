@@ -10,13 +10,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use arus_api_types::{
+    ApproximationPolicy, DrainageStop, FidelityLevel, InitialStateSource, TerrainProvenance,
+    WindShift,
+};
 use arus_domain::{GridSpec, RunClassification, SpatialReference};
 use arus_evaluation::{BudgetAssessment, assess_water_budget};
 use arus_geo::{EarthworkSummary, TerrainEdit, TerrainGrid, parse_esri_ascii_bounded};
 use arus_hydraulics::{
-    BaseflowSpec, BoundaryAxisSpec, BoundaryFaceSpec, BoundaryForcingSpec, CoastalForcingSpec,
-    EnvelopeSummary, FrameCaptureConfig, FrameSeries, GridMetadata, GroundwaterSpec, LandSpec,
-    ProbeSpec, RainIntervalSpec, SurfacePhysicsOverrides, SurfaceRunSpec, derive_urban_hydraulics,
+    BaseflowSpec, BoundaryAxisSpec, BoundaryFaceSpec, BoundaryForcingSpec, CoastalForcing,
+    CoastalForcingSpec, EnvelopeSummary, FrameCaptureConfig, FrameSeries, GridMetadata,
+    GroundwaterSpec, LandSpec, ProbeSpec, RainIntervalSpec, SurfacePhysicsOverrides,
+    SurfaceRunSpec, derive_urban_hydraulics,
 };
 use arus_jobs::{CancellationToken, StepBudget};
 use arus_model_api::WaterBudget;
@@ -511,6 +516,25 @@ pub struct StormStop {
     pub rain_mm_hr: f64,
 }
 
+fn deserialize_opt_terrain_provenance<'de, D>(
+    deserializer: D,
+) -> Result<Option<TerrainProvenance>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ProvenanceOrString {
+        Structured(TerrainProvenance),
+        Label(String),
+    }
+    let opt = Option::<ProvenanceOrString>::deserialize(deserializer)?;
+    Ok(opt.map(|value| match value {
+        ProvenanceOrString::Structured(prov) => prov,
+        ProvenanceOrString::Label(label) => TerrainProvenance::from_source(label),
+    }))
+}
+
 /// Request body for `POST /api/v1/simulations` and `POST /api/v1/compare`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateSimulationRequest {
@@ -550,9 +574,18 @@ pub struct CreateSimulationRequest {
     /// Optional row-major bare-earth elevations (`m`) sampled from the 3D map DEM (e.g. Terrarium).
     #[serde(default)]
     pub terrain_elevations_m: Option<Vec<Option<f64>>>,
-    /// Optional provenance label for `terrain_elevations_m` (e.g. `BrowserTerrariumScreening`).
+    /// Optional provenance metadata or legacy label for `terrain_elevations_m` (e.g. `BrowserTerrariumScreening`).
+    #[serde(default, deserialize_with = "deserialize_opt_terrain_provenance")]
+    pub terrain_provenance: Option<TerrainProvenance>,
+    /// Origin of the initial hydraulic state at `t = 0`.
     #[serde(default)]
-    pub terrain_provenance: Option<String>,
+    pub initial_state_source: InitialStateSource,
+    /// Optional piecewise-constant storm-drainage schedule (`time_s`, `drain_mm_hr`).
+    #[serde(default)]
+    pub drainage_schedule: Vec<DrainageStop>,
+    /// Optional piecewise-constant coastal wind and storm-surge shift schedule.
+    #[serde(default)]
+    pub wind_schedule: Vec<WindShift>,
     /// Optional uniform 10 m coastal wind forcing x-component (`m/s`, `hydr 0.2.0`).
     /// Optional antecedent rainfall total (mm) used to seed valley/channel pre-state before `t = 0`.
     #[serde(default)]
@@ -688,6 +721,14 @@ pub struct SimulationSummaryResponse {
     pub run_id: String,
     pub classification: RunClassification,
     pub terrain_provenance: String,
+    #[serde(default)]
+    pub terrain_provenance_detail: TerrainProvenance,
+    #[serde(default)]
+    pub initial_state_source: InitialStateSource,
+    #[serde(default)]
+    pub approximation_policy: ApproximationPolicy,
+    #[serde(default)]
+    pub fidelity_level: FidelityLevel,
     pub accepted_time_s: f64,
     pub steps_taken: usize,
     pub frame_count: usize,
@@ -702,6 +743,14 @@ pub struct SimulationSummaryResponse {
 pub struct RunGridResponse {
     pub run_id: String,
     pub classification: RunClassification,
+    #[serde(default)]
+    pub initial_state_source: InitialStateSource,
+    #[serde(default)]
+    pub approximation_policy: ApproximationPolicy,
+    #[serde(default)]
+    pub fidelity_level: FidelityLevel,
+    #[serde(default)]
+    pub terrain_provenance: TerrainProvenance,
     pub accepted_time_s: f64,
     pub steps_taken: usize,
     pub frame_count: usize,
@@ -1065,6 +1114,47 @@ fn validate_request(
     if !req.wind_x_m_per_s.is_finite() || !req.wind_y_m_per_s.is_finite() {
         return Err((422, "wind components must be finite".to_owned()));
     }
+    if req.drainage_schedule.len() > MAX_STORM_STOPS {
+        return Err((
+            422,
+            format!("drainage_schedule cannot exceed {MAX_STORM_STOPS} entries"),
+        ));
+    }
+    for stop in &req.drainage_schedule {
+        if !stop.time_s.is_finite()
+            || stop.time_s < 0.0
+            || !stop.drain_mm_hr.is_finite()
+            || !(0.0..=500.0).contains(&stop.drain_mm_hr)
+        {
+            return Err((
+                422,
+                "drainage_schedule entries must have finite time_s >= 0.0 and drain_mm_hr in [0.0, 500.0]"
+                    .to_owned(),
+            ));
+        }
+    }
+    if req.wind_schedule.len() > MAX_STORM_STOPS {
+        return Err((
+            422,
+            format!("wind_schedule cannot exceed {MAX_STORM_STOPS} entries"),
+        ));
+    }
+    for shift in &req.wind_schedule {
+        if !shift.time_s.is_finite()
+            || shift.time_s < 0.0
+            || !shift.speed_m_s.is_finite()
+            || !(0.0..=120.0).contains(&shift.speed_m_s)
+            || !shift.direction_deg.is_finite()
+            || !shift.surge_m.is_finite()
+            || !(-5.0..=15.0).contains(&shift.surge_m)
+        {
+            return Err((
+                422,
+                "wind_schedule entries must have finite time_s >= 0.0, speed_m_s in [0.0, 120.0], direction_deg finite, and surge_m in [-5.0, 15.0]"
+                    .to_owned(),
+            ));
+        }
+    }
     if let LandChoice::ModifiedGreenAmpt {
         suction_m,
         conductivity_m_per_s,
@@ -1330,8 +1420,40 @@ fn compute_request_hash(req: &CreateSimulationRequest) -> [u8; 32] {
         None => h.update([0u8]),
         Some(p) => {
             h.update([1u8]);
-            hash_str(&mut h, p);
+            hash_str(&mut h, &p.source);
+            match p.native_resolution_m {
+                None => h.update([0u8]),
+                Some(res) => {
+                    h.update([1u8]);
+                    hash_f64(&mut h, res);
+                }
+            }
+            hash_str(&mut h, &p.vertical_datum);
+            hash_str(&mut h, &p.resampling_method);
+            hash_usize(&mut h, p.known_limitations.len());
+            for lim in &p.known_limitations {
+                hash_str(&mut h, lim);
+            }
         }
+    }
+    h.update([match req.initial_state_source {
+        InitialStateSource::Dry => 0u8,
+        InitialStateSource::UserSpecified => 1u8,
+        InitialStateSource::OperationalCheckpoint => 2u8,
+        InitialStateSource::HistoricalCheckpoint => 3u8,
+        InitialStateSource::Reconstructed => 4u8,
+    }]);
+    hash_usize(&mut h, req.drainage_schedule.len());
+    for stop in &req.drainage_schedule {
+        hash_f64(&mut h, stop.time_s);
+        hash_f64(&mut h, stop.drain_mm_hr);
+    }
+    hash_usize(&mut h, req.wind_schedule.len());
+    for shift in &req.wind_schedule {
+        hash_f64(&mut h, shift.time_s);
+        hash_f64(&mut h, shift.speed_m_s);
+        hash_f64(&mut h, shift.direction_deg);
+        hash_f64(&mut h, shift.surge_m);
     }
     hash_f64(&mut h, req.antecedent_rain_mm);
     hash_usize(&mut h, req.hourly_rain_mm.len());
@@ -1528,6 +1650,102 @@ fn resolve_resume_checkpoint(
     Ok(None)
 }
 
+fn active_drainage_mm_hr(sorted_schedule: &[DrainageStop], time_s: f64) -> f64 {
+    let mut active = 0.0;
+    for stop in sorted_schedule {
+        if stop.time_s <= time_s + 1e-9 {
+            active = stop.drain_mm_hr;
+        } else {
+            break;
+        }
+    }
+    active
+}
+
+fn active_wind_shift(sorted_schedule: &[WindShift], time_s: f64) -> Option<WindShift> {
+    let mut active = None;
+    for &shift in sorted_schedule {
+        if shift.time_s <= time_s + 1e-9 {
+            active = Some(shift);
+        } else {
+            break;
+        }
+    }
+    active
+}
+
+fn wind_shift_to_xy(shift: WindShift) -> (f64, f64) {
+    let rad = shift.direction_deg.to_radians();
+    (shift.speed_m_s * rad.sin(), shift.speed_m_s * rad.cos())
+}
+
+fn split_forcing_intervals(
+    breakpoints: &[f64],
+    forcing: &mut Vec<RainIntervalSpec>,
+    interval_losses: &mut Vec<(f64, f64)>,
+    interval_rain_grids: &mut Vec<Vec<f64>>,
+    interval_loss_grids: &mut Vec<Vec<f64>>,
+    use_spatial_grids: bool,
+) {
+    if breakpoints.is_empty() {
+        return;
+    }
+    let mut new_forcing = Vec::with_capacity(forcing.len() + breakpoints.len());
+    let mut new_losses = Vec::with_capacity(interval_losses.len() + breakpoints.len());
+    let mut new_rain_grids = if use_spatial_grids {
+        Vec::with_capacity(interval_rain_grids.len() + breakpoints.len())
+    } else {
+        Vec::new()
+    };
+    let mut new_loss_grids = if use_spatial_grids {
+        Vec::with_capacity(interval_loss_grids.len() + breakpoints.len())
+    } else {
+        Vec::new()
+    };
+
+    for (idx, iv) in forcing.iter().enumerate() {
+        let loss = interval_losses.get(idx).copied().unwrap_or((0.0, 0.0));
+        let mut cursor = iv.start_s;
+        for &bp in breakpoints {
+            if bp > cursor + 1e-6 && bp < iv.end_s - 1e-6 {
+                let mut sub = iv.clone();
+                sub.start_s = cursor;
+                sub.end_s = bp;
+                new_forcing.push(sub);
+                new_losses.push(loss);
+                if use_spatial_grids {
+                    if let Some(rg) = interval_rain_grids.get(idx) {
+                        new_rain_grids.push(rg.clone());
+                    }
+                    if let Some(lg) = interval_loss_grids.get(idx) {
+                        new_loss_grids.push(lg.clone());
+                    }
+                }
+                cursor = bp;
+            }
+        }
+        let mut tail = iv.clone();
+        tail.start_s = cursor;
+        new_forcing.push(tail);
+        new_losses.push(loss);
+        if use_spatial_grids {
+            if let Some(rg) = interval_rain_grids.get(idx) {
+                new_rain_grids.push(rg.clone());
+            }
+            if let Some(lg) = interval_loss_grids.get(idx) {
+                new_loss_grids.push(lg.clone());
+            }
+        }
+    }
+
+    *forcing = new_forcing;
+    *interval_losses = new_losses;
+    if use_spatial_grids {
+        *interval_rain_grids = new_rain_grids;
+        *interval_loss_grids = new_loss_grids;
+    }
+}
+
 fn execute_blocking<F>(
     run_id: String,
     req: &CreateSimulationRequest,
@@ -1539,7 +1757,9 @@ fn execute_blocking<F>(
 where
     F: FnMut(usize, f64),
 {
-    let (base_terrain, wgs84_bounds, terrain_provenance) = match &req.ascii_dem {
+    let (base_terrain, wgs84_bounds, terrain_provenance, terrain_provenance_detail) = match &req
+        .ascii_dem
+    {
         Some(upload) => {
             if upload.projected_crs.to_ascii_uppercase().contains("4326") {
                 return Err((
@@ -1564,7 +1784,14 @@ where
                     ),
                 ));
             }
-            (grid, upload.wgs84_bounds, "UploadedAsciiDem".to_owned())
+            let detail = req.terrain_provenance.clone().unwrap_or_else(|| TerrainProvenance {
+                source: "UploadedAsciiDem".to_owned(),
+                native_resolution_m: Some(grid.grid().dx_m),
+                vertical_datum: upload.vertical_datum.clone(),
+                resampling_method: "native".to_owned(),
+                known_limitations: Vec::new(),
+            });
+            (grid, upload.wgs84_bounds, "UploadedAsciiDem".to_owned(), detail)
         }
         None => {
             if let Some(sampled) = &req.terrain_elevations_m {
@@ -1582,9 +1809,17 @@ where
                 }
                 let prov = req
                     .terrain_provenance
-                    .clone()
+                    .as_ref()
+                    .map(|p| p.source.clone())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "BrowserTerrariumScreening".to_owned());
+                let detail = req.terrain_provenance.clone().unwrap_or_else(|| TerrainProvenance {
+                    source: prov.clone(),
+                    native_resolution_m: Some(req.dx_m),
+                    vertical_datum: "egm96-terrarium-screening".to_owned(),
+                    resampling_method: "bilinear".to_owned(),
+                    known_limitations: vec!["global_web_dem_screening_only".to_owned()],
+                });
                 let bounds = compute_wgs84_bounds(
                     req.center_lon,
                     req.center_lat,
@@ -1616,7 +1851,7 @@ where
                     conditioned,
                 )
                 .map_err(|e| (422, e.to_string()))?;
-                (grid, bounds, prov)
+                (grid, bounds, prov, detail)
             } else {
                 let (grid, bounds) = build_synthetic_valley_terrain(
                     req.center_lon,
@@ -1626,7 +1861,14 @@ where
                     req.dx_m,
                 )
                 .map_err(|e| (422, e))?;
-                (grid, bounds, "SyntheticDemoBasin".to_owned())
+                let detail = req.terrain_provenance.clone().unwrap_or_else(|| TerrainProvenance {
+                    source: "SyntheticDemoBasin".to_owned(),
+                    native_resolution_m: Some(req.dx_m),
+                    vertical_datum: "local-synthetic-datum".to_owned(),
+                    resampling_method: "analytic".to_owned(),
+                    known_limitations: vec!["synthetic_demonstration_terrain".to_owned()],
+                });
+                (grid, bounds, "SyntheticDemoBasin".to_owned(), detail)
             }
         }
     };
@@ -2307,6 +2549,66 @@ where
         }
     }
 
+    let mut sorted_drain_schedule = req.drainage_schedule.clone();
+    sorted_drain_schedule.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+    let mut sorted_wind_schedule = req.wind_schedule.clone();
+    sorted_wind_schedule.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+
+    if !sorted_drain_schedule.is_empty() || !sorted_wind_schedule.is_empty() {
+        let mut breakpoints: Vec<f64> = sorted_drain_schedule
+            .iter()
+            .map(|s| warmup_s + s.time_s)
+            .chain(sorted_wind_schedule.iter().map(|s| warmup_s + s.time_s))
+            .filter(|&t| t > warmup_s + 1e-6 && t < warmup_s + req.duration_s - 1e-6)
+            .collect();
+        breakpoints.sort_by(f64::total_cmp);
+        breakpoints.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
+        split_forcing_intervals(
+            &breakpoints,
+            &mut forcing,
+            &mut interval_losses,
+            &mut interval_rain_grids,
+            &mut interval_loss_grids,
+            use_spatial_grids,
+        );
+    }
+
+    if !sorted_drain_schedule.is_empty() {
+        for (idx, iv) in forcing.iter().enumerate() {
+            let mid_s = 0.5 * (iv.start_s + iv.end_s) - warmup_s;
+            let sched_mm_hr = active_drainage_mm_hr(&sorted_drain_schedule, mid_s);
+            let sched_m_per_s = (sched_mm_hr / 3_600_000.0) * effective_time_compression;
+            if let Some(loss_slot) = interval_losses.get_mut(idx) {
+                loss_slot.1 += sched_m_per_s;
+            }
+            if use_spatial_grids
+                && let Some(grid) = interval_loss_grids.get_mut(idx)
+            {
+                for (cell_loss, cell_z) in grid.iter_mut().zip(terrain.cells().iter()) {
+                    if cell_z.is_some() {
+                        *cell_loss += sched_m_per_s;
+                    }
+                }
+            }
+        }
+    }
+
+    if !sorted_wind_schedule.is_empty() && matches!(req.boundary, BoundaryChoice::OpenStage { .. })
+    {
+        for iv in &mut forcing {
+            let mid_s = 0.5 * (iv.start_s + iv.end_s) - warmup_s;
+            if let Some(shift) = active_wind_shift(&sorted_wind_schedule, mid_s)
+                && shift.surge_m != 0.0
+            {
+                for b in &mut iv.boundaries {
+                    if let BoundaryForcingSpec::Stage { elevation_m, .. } = b {
+                        *elevation_m += shift.surge_m;
+                    }
+                }
+            }
+        }
+    }
+
     let land = match req.land {
         LandChoice::Impervious => LandSpec::UniformImpervious,
         LandChoice::ModifiedGreenAmpt {
@@ -2454,23 +2756,63 @@ where
     }
     let target_frames = 48_usize.min(MAX_INTERACTIVE_FRAMES);
     let frame_interval_s = (req.duration_s / (target_frames.saturating_sub(1) as f64)).max(1.0);
-    let (advance, mut series) = engine
-        .advance_with_frames_and_progress(
-            warmup_s + req.duration_s,
-            StepBudget::new(limits.max_steps),
-            token,
-            FrameCaptureConfig {
-                frame_interval_s,
-                max_frames: MAX_INTERACTIVE_FRAMES,
-                threshold_m: req.threshold_m,
-                wgs84_bounds,
-                terrain_provenance: terrain_provenance.clone(),
-            },
-            |steps, end_s| {
-                on_progress(steps, (end_s - warmup_s).max(0.0));
-            },
-        )
-        .map_err(|e| (422, e.to_string()))?;
+    let frame_cfg = FrameCaptureConfig {
+        frame_interval_s,
+        max_frames: MAX_INTERACTIVE_FRAMES,
+        threshold_m: req.threshold_m,
+        wgs84_bounds,
+        terrain_provenance: terrain_provenance.clone(),
+    };
+    let (advance, mut series) = if !sorted_wind_schedule.is_empty() {
+        let mut seg_ends: Vec<f64> = sorted_wind_schedule
+            .iter()
+            .map(|s| s.time_s)
+            .filter(|&t| t > 1e-6 && t < req.duration_s - 1e-6)
+            .collect();
+        seg_ends.push(req.duration_s);
+        seg_ends.sort_by(f64::total_cmp);
+        seg_ends.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
+
+        let mut wind_segments = Vec::with_capacity(seg_ends.len());
+        let mut cursor_s = 0.0_f64;
+        for seg_end in seg_ends {
+            let (wx, wy) = active_wind_shift(&sorted_wind_schedule, cursor_s)
+                .map(wind_shift_to_xy)
+                .unwrap_or((req.wind_x_m_per_s, req.wind_y_m_per_s));
+            wind_segments.push((
+                warmup_s + seg_end,
+                CoastalForcing {
+                    wind_x_m_per_s: wx,
+                    wind_y_m_per_s: wy,
+                    ..CoastalForcing::default()
+                },
+            ));
+            cursor_s = seg_end;
+        }
+        engine
+            .advance_segments_with_frames_and_progress(
+                &wind_segments,
+                StepBudget::new(limits.max_steps),
+                token,
+                frame_cfg,
+                |steps, end_s| {
+                    on_progress(steps, (end_s - warmup_s).max(0.0));
+                },
+            )
+            .map_err(|e| (422, e.to_string()))?
+    } else {
+        engine
+            .advance_with_frames_and_progress(
+                warmup_s + req.duration_s,
+                StepBudget::new(limits.max_steps),
+                token,
+                frame_cfg,
+                |steps, end_s| {
+                    on_progress(steps, (end_s - warmup_s).max(0.0));
+                },
+            )
+            .map_err(|e| (422, e.to_string()))?
+    };
     if warmup_s > 0.0 {
         let warmup_f32 = warmup_s as f32;
         for frame in &mut series.frames {
@@ -2488,10 +2830,43 @@ where
     let water_budget = engine.water_budget();
     let budget_assessment = assess_water_budget(water_budget);
 
+    let resolved_initial_state_source = if req.initial_state_source != InitialStateSource::Dry {
+        req.initial_state_source
+    } else if req.resume_checkpoint_run_id.is_some() || req.resume_checkpoint_b64.is_some() {
+        InitialStateSource::OperationalCheckpoint
+    } else if !req.start_dry && req.initial_depth_m.is_some() {
+        InitialStateSource::UserSpecified
+    } else if has_prestate {
+        InitialStateSource::Reconstructed
+    } else {
+        InitialStateSource::Dry
+    };
+    let mut approx_notes = Vec::new();
+    if effective_time_compression > 1.0 {
+        approx_notes.push(format!(
+            "forcing time-compressed by {effective_time_compression:.2}x over {:.0}s solver horizon",
+            req.duration_s
+        ));
+    }
+    let approximation_policy =
+        ApproximationPolicy::from_time_compression(effective_time_compression, approx_notes);
+    let fidelity_level = if req.subgrid_fine_dem.is_some()
+        || req.groundwater.is_some()
+        || req.baseflow.is_some()
+    {
+        FidelityLevel::L3EngineeringCoupled
+    } else {
+        FidelityLevel::L2LocalHydraulic2d
+    };
+
     let summary = SimulationSummaryResponse {
         run_id,
         classification: RunClassification::NumericalDemonstration,
         terrain_provenance,
+        terrain_provenance_detail,
+        initial_state_source: resolved_initial_state_source,
+        approximation_policy,
+        fidelity_level,
         accepted_time_s: advance.accepted_time_s,
         steps_taken: advance.steps_taken,
         frame_count: series.frames.len(),
@@ -2733,5 +3108,244 @@ mod tests {
             final_depth < peak_depth * 0.25,
             "expected urban_drain_mm_hr recession after rain stops: peak={peak_depth}m, final={final_depth}m"
         );
+    }
+
+    #[test]
+    fn drainage_and_wind_schedule_validation_and_cache_hash() -> Result<(), String> {
+        let limits = ExecutionLimits::interactive();
+        let base = base_req();
+        let h_base = compute_request_hash(&base);
+
+        let mut req_drain = base.clone();
+        req_drain.drainage_schedule = vec![
+            DrainageStop {
+                time_s: 0.0,
+                drain_mm_hr: 0.0,
+            },
+            DrainageStop {
+                time_s: 15.0,
+                drain_mm_hr: 40.0,
+            },
+        ];
+        validate_request(&req_drain, limits).map_err(|(_, m)| m)?;
+        assert_ne!(h_base, compute_request_hash(&req_drain));
+
+        let mut bad_drain = base.clone();
+        bad_drain.drainage_schedule = vec![DrainageStop {
+            time_s: 0.0,
+            drain_mm_hr: 500.1,
+        }];
+        assert_eq!(
+            validate_request(&bad_drain, limits)
+                .err()
+                .map(|(code, _)| code),
+            Some(422)
+        );
+        bad_drain.drainage_schedule = vec![DrainageStop {
+            time_s: -1.0,
+            drain_mm_hr: 10.0,
+        }];
+        assert_eq!(
+            validate_request(&bad_drain, limits)
+                .err()
+                .map(|(code, _)| code),
+            Some(422)
+        );
+
+        let mut req_wind = base.clone();
+        req_wind.wind_schedule = vec![
+            WindShift {
+                time_s: 0.0,
+                speed_m_s: 15.0,
+                direction_deg: 90.0,
+                surge_m: 0.5,
+            },
+            WindShift {
+                time_s: 15.0,
+                speed_m_s: 25.0,
+                direction_deg: 270.0,
+                surge_m: 1.0,
+            },
+        ];
+        validate_request(&req_wind, limits).map_err(|(_, m)| m)?;
+        assert_ne!(h_base, compute_request_hash(&req_wind));
+
+        for bad_shift in [
+            WindShift {
+                time_s: 0.0,
+                speed_m_s: 120.5,
+                direction_deg: 0.0,
+                surge_m: 0.0,
+            },
+            WindShift {
+                time_s: 0.0,
+                speed_m_s: 10.0,
+                direction_deg: 0.0,
+                surge_m: 15.5,
+            },
+            WindShift {
+                time_s: 0.0,
+                speed_m_s: 10.0,
+                direction_deg: 0.0,
+                surge_m: -5.5,
+            },
+        ] {
+            let mut bad_wind = base.clone();
+            bad_wind.wind_schedule = vec![bad_shift];
+            assert_eq!(
+                validate_request(&bad_wind, limits)
+                    .err()
+                    .map(|(code, _)| code),
+                Some(422)
+            );
+        }
+
+        let mut req_src = base.clone();
+        req_src.initial_state_source = InitialStateSource::HistoricalCheckpoint;
+        assert_ne!(h_base, compute_request_hash(&req_src));
+
+        // Backward-compatible string and structured TerrainProvenance deserialization
+        let legacy: CreateSimulationRequest = serde_json::from_str(
+            r#"{"cols":4,"rows":4,"dx_m":50.0,"terrain_provenance":"BrowserTerrariumScreening"}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            legacy.terrain_provenance.as_ref().map(|p| p.source.as_str()),
+            Some("BrowserTerrariumScreening")
+        );
+        let structured: CreateSimulationRequest = serde_json::from_str(
+            r#"{"cols":4,"rows":4,"dx_m":50.0,"terrain_provenance":{"source":"lidar_1m","native_resolution_m":1.0}}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            structured
+                .terrain_provenance
+                .as_ref()
+                .and_then(|p| p.native_resolution_m),
+            Some(1.0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drainage_schedule_clogged_then_cleared_drives_recession() -> Result<(), String> {
+        let mut req: CreateSimulationRequest = serde_json::from_str(
+            r#"{
+                "cols": 6,
+                "rows": 6,
+                "dx_m": 20.0,
+                "rainfall_mm_per_hr": 120.0,
+                "hyetograph": "peak-storm",
+                "duration_s": 360.0,
+                "boundary": {"kind": "closed"},
+                "start_dry": true,
+                "enable_evaporation": false,
+                "enable_drainage": false,
+                "drainage_schedule": [
+                    {"time_s": 0.0, "drain_mm_hr": 0.0},
+                    {"time_s": 200.0, "drain_mm_hr": 40.0}
+                ]
+            }"#,
+        )
+        .map_err(|e| e.to_string())?;
+        req.terrain_elevations_m = Some(vec![Some(10.0); 36]);
+
+        let limits = ExecutionLimits::interactive();
+        let token = CancellationToken::new();
+        let sim = execute_blocking(
+            "test-drainage-schedule".to_owned(),
+            &req,
+            None,
+            &token,
+            limits,
+            |_, _| {},
+        )
+        .map_err(|(_, m)| m)?;
+
+        let mean_depth = |depth: &[f32]| -> f64 {
+            depth.iter().map(|&d| f64::from(d)).sum::<f64>() / (depth.len() as f64)
+        };
+        let depth_at_200 = sim
+            .series
+            .frames
+            .iter()
+            .min_by(|a, b| {
+                (f64::from(a.time_s) - 200.0)
+                    .abs()
+                    .total_cmp(&(f64::from(b.time_s) - 200.0).abs())
+            })
+            .map(|f| mean_depth(&f.depth_m))
+            .ok_or_else(|| "missing frames".to_owned())?;
+        let final_depth = sim
+            .series
+            .frames
+            .last()
+            .map(|f| mean_depth(&f.depth_m))
+            .ok_or_else(|| "missing final frame".to_owned())?;
+
+        assert!(
+            depth_at_200 > 0.007,
+            "expected ponding while clogged (~0.00771m analytical): {depth_at_200}m"
+        );
+        assert!(
+            final_depth < depth_at_200 * 0.85,
+            "expected cleared drainage recession after t=200s: at_200={depth_at_200}m, final={final_depth}m"
+        );
+        assert_eq!(sim.summary.initial_state_source, InitialStateSource::Dry);
+        assert!(!sim.summary.approximation_policy.is_approximated);
+        assert_eq!(sim.summary.fidelity_level, FidelityLevel::L2LocalHydraulic2d);
+        Ok(())
+    }
+
+    #[test]
+    fn wind_schedule_steps_without_duplicate_frames() -> Result<(), String> {
+        let mut req: CreateSimulationRequest = serde_json::from_str(
+            r#"{
+                "cols": 6,
+                "rows": 4,
+                "dx_m": 20.0,
+                "rainfall_mm_per_hr": 0.0,
+                "hyetograph": "uniform",
+                "duration_s": 120.0,
+                "boundary": {"kind": "closed"},
+                "start_dry": false,
+                "enable_evaporation": false,
+                "enable_drainage": false,
+                "wind_schedule": [
+                    {"time_s": 0.0, "speed_m_s": 18.0, "direction_deg": 90.0, "surge_m": 0.0},
+                    {"time_s": 60.0, "speed_m_s": 18.0, "direction_deg": 270.0, "surge_m": 0.0}
+                ]
+            }"#,
+        )
+        .map_err(|e| e.to_string())?;
+        req.terrain_elevations_m = Some(vec![Some(5.0); 24]);
+        req.initial_depth_m = Some(vec![0.4; 24]);
+
+        let limits = ExecutionLimits::interactive();
+        let token = CancellationToken::new();
+        let sim = execute_blocking(
+            "test-wind-schedule".to_owned(),
+            &req,
+            None,
+            &token,
+            limits,
+            |_, _| {},
+        )
+        .map_err(|(_, m)| m)?;
+
+        assert!(sim.series.frames.len() >= 10);
+        for pair in sim.series.frames.windows(2) {
+            assert!(
+                pair[1].time_s > pair[0].time_s + 1e-5,
+                "duplicate or non-monotonic frame across wind shift: t0={}, t1={}",
+                pair[0].time_s,
+                pair[1].time_s
+            );
+        }
+        assert_eq!(
+            sim.summary.initial_state_source,
+            InitialStateSource::UserSpecified
+        );
+        Ok(())
     }
 }
