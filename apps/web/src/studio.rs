@@ -484,7 +484,10 @@ fn StudioShell() -> Element {
         // Bottom-Center Compact Playback Capsule
         footer { id: "timeline", class: "hud timeline",
             button { id: "btn-play", class: "btn btn-icon active", title: "Play / Pause", "❚❚" }
-            button { id: "btn-speed", class: "btn btn-xs", "1x" }
+            div { class: "speed-ctl", title: "Playback speed (0.25x to 5x)",
+                input { id: "speed-slider", class: "speed-slider", r#type: "range", min: "0.25", max: "5", step: "0.25", value: "1", "aria-label": "Playback speed" }
+                span { id: "btn-speed", class: "speed-val", "1x" }
+            }
             span { id: "time-readout", class: "time-readout", "00:00 / 06:00" }
             input { id: "scrubber", class: "scrubber", r#type: "range", min: "0", max: "47", value: "0" }
         }
@@ -493,7 +496,10 @@ fn StudioShell() -> Element {
         footer { id: "forecast-bar", class: "forecast-bar hidden",
             div { class: "hud fb-playback",
                 button { id: "fb-play", class: "btn btn-icon active", title: "Play / Pause", "aria-label": "Play or pause forecast", "▶" }
-                button { id: "fb-speed", class: "btn btn-xs", title: "Playback speed (0.5x, 1x, 2x, 5x)", "1x" }
+                div { class: "speed-ctl", title: "Playback speed (0.25x to 5x)",
+                    input { id: "fb-speed-slider", class: "speed-slider", r#type: "range", min: "0.25", max: "5", step: "0.25", value: "1", "aria-label": "Forecast playback speed" }
+                    span { id: "fb-speed", class: "speed-val", "1x" }
+                }
             }
             div { class: "hud fb-card",
                 div { class: "fb-callout-rail",
@@ -755,6 +761,13 @@ fn StudioShell() -> Element {
                             div { class: "field",
                                 span { class: "field-label", "Urban Storm Drain (mm/hr)" }
                                 input { id: "sim-urban-drain", class: "ctl-select", r#type: "number", min: "0", max: "200", step: "5", value: "0", placeholder: "0 = off" }
+                            }
+                            div { class: "field",
+                                div { class: "row-2",
+                                    span { class: "field-label", "Initial Playback Speed" }
+                                    span { id: "sim-play-speed-val", class: "field-label", style: "text-align:right;font-weight:600;", "1x" }
+                                }
+                                input { id: "sim-play-speed", class: "ctl-range", r#type: "range", min: "0.25", max: "5", step: "0.25", value: "1" }
                             }
                             div { class: "field",
                                 span { class: "field-label", "Coastal Tide-Lock" }

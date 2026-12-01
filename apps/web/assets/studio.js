@@ -4871,12 +4871,24 @@ function wireUi() {
     if ($('fb-play')) $('fb-play').textContent = icon;
   };
   if ($('fb-play')) $('fb-play').addEventListener('click', togglePlay);
-  const cycleSpeed = () => {
-    state.speed = state.speed === 0.5 ? 1 : state.speed === 1 ? 2 : state.speed === 2 ? 5 : 0.5;
-    if ($('btn-speed')) $('btn-speed').textContent = `${state.speed}x`;
-    if ($('fb-speed')) $('fb-speed').textContent = `${state.speed}x`;
+  const setPlaybackSpeed = (val) => {
+    const clamped = Math.round(Math.min(5, Math.max(0.25, Number(val) || 1)) * 4) / 4;
+    state.speed = clamped;
+    const lbl = `${clamped}x`;
+    if ($('btn-speed')) $('btn-speed').textContent = lbl;
+    if ($('fb-speed')) $('fb-speed').textContent = lbl;
+    if ($('speed-slider')) $('speed-slider').value = String(clamped);
+    if ($('fb-speed-slider')) $('fb-speed-slider').value = String(clamped);
+    if ($('sim-play-speed')) $('sim-play-speed').value = String(clamped);
+    if ($('sim-play-speed-val')) $('sim-play-speed-val').textContent = lbl;
   };
-  if ($('fb-speed')) $('fb-speed').addEventListener('click', cycleSpeed);
+  window.setArusPlaybackSpeed = setPlaybackSpeed;
+  if ($('speed-slider')) $('speed-slider').addEventListener('input', (e) => setPlaybackSpeed(e.target.value));
+  if ($('fb-speed-slider')) $('fb-speed-slider').addEventListener('input', (e) => setPlaybackSpeed(e.target.value));
+  if ($('sim-play-speed')) $('sim-play-speed').addEventListener('input', (e) => {
+    const v = Math.round(Math.min(5, Math.max(0.25, parseFloat(e.target.value) || 1)) * 4) / 4;
+    if ($('sim-play-speed-val')) $('sim-play-speed-val').textContent = `${v}x`;
+  });
   if ($('fb-track')) {
     const scrubForecast = (ev) => {
       if (!state.frames.length) return;
@@ -5143,12 +5155,6 @@ function wireUi() {
   $('btn-play').addEventListener('click', () => {
     state.playing = !state.playing;
     $('btn-play').textContent = state.playing ? '❚❚' : '▶';
-  });
-
-  $('btn-speed').addEventListener('click', () => {
-    state.speed = state.speed === 0.5 ? 1 : state.speed === 1 ? 2 : state.speed === 2 ? 5 : 0.5;
-    $('btn-speed').textContent = `${state.speed}x`;
-    if ($('fb-speed')) $('fb-speed').textContent = `${state.speed}x`;
   });
 
   $('scrubber').addEventListener('input', (e) => {
@@ -7548,6 +7554,7 @@ function buildShareUrl() {
     if (!sc.enableEvap) qs.set('evap', '0');
     if (!sc.enableDrain) qs.set('drain', '0');
     if (sc.urbanDrainMmHr > 0) qs.set('drain_mm_hr', String(sc.urbanDrainMmHr));
+    if (Number.isFinite(state.speed) && state.speed !== 1) qs.set('speed', String(state.speed));
     if (sc.tideMode !== 'live') qs.set('tide', sc.tideMode);
     if (sc.soil !== 'impervious') qs.set('soil', sc.soil);
   }
@@ -7734,6 +7741,11 @@ function populateSimModal() {
   if ($('sim-urban-drain')) {
     $('sim-urban-drain').value = String(Number.isFinite(sc.urbanDrainMmHr) ? sc.urbanDrainMmHr : 0);
   }
+  if ($('sim-play-speed')) {
+    const sp = Math.round(Math.min(5, Math.max(0.25, Number(sc.playSpeed || state.speed || 1))) * 4) / 4;
+    $('sim-play-speed').value = String(sp);
+    if ($('sim-play-speed-val')) $('sim-play-speed-val').textContent = `${sp}x`;
+  }
   $('sim-tide-mode').value = sc.tideMode;
   $('sim-compute').value = sc.compute;
   $('sim-rain').value = String(sc.rainfallMmHr);
@@ -7768,6 +7780,11 @@ function applySimModalDraft(shouldRun = false) {
   if ($('sim-urban-drain')) {
     const ud = parseFloat($('sim-urban-drain').value);
     sc.urbanDrainMmHr = Number.isFinite(ud) ? Math.min(200, Math.max(0, ud)) : 0;
+  }
+  if ($('sim-play-speed')) {
+    const sp = Math.round(Math.min(5, Math.max(0.25, parseFloat($('sim-play-speed').value) || 1)) * 4) / 4;
+    sc.playSpeed = sp;
+    if (typeof window.setArusPlaybackSpeed === 'function') window.setArusPlaybackSpeed(sp);
   }
   sc.tideMode = $('sim-tide-mode').value;
   sc.compute = $('sim-compute').value;
@@ -8105,6 +8122,12 @@ function applyStartupParams() {
   const drainMmHr = parseFloat(qs.get('drain_mm_hr'));
   if (Number.isFinite(drainMmHr) && drainMmHr >= 0 && drainMmHr <= 200) {
     state.simConfig.urbanDrainMmHr = drainMmHr;
+  }
+  const urlSpeed = parseFloat(qs.get('speed'));
+  if (Number.isFinite(urlSpeed) && urlSpeed >= 0.25 && urlSpeed <= 5) {
+    const sp = Math.round(urlSpeed * 4) / 4;
+    state.simConfig.playSpeed = sp;
+    if (typeof window.setArusPlaybackSpeed === 'function') window.setArusPlaybackSpeed(sp);
   }
   if (qs.get('tide') && ['live', 'spring-high', 'off'].includes(qs.get('tide'))) {
     state.simConfig.tideMode = qs.get('tide');
