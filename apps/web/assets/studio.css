@@ -2591,12 +2591,21 @@ body.pin-drop-mode .maplibregl-canvas-container {
   border-radius: 7px;
   background: var(--hud-well);
   border: 1px solid var(--hud-border);
+  flex: 0 0 auto;
 }
+.timeline .speed-slider,
 .speed-slider {
-  width: 62px;
+  flex: 0 0 56px !important;
+  width: 56px !important;
+  min-width: 56px;
+  max-width: 56px;
   height: 4px;
   accent-color: var(--accent);
   cursor: pointer;
+}
+.timeline .scrubber {
+  flex: 1 1 220px;
+  min-width: 180px;
 }
 .speed-val {
   font-size: 11px;
