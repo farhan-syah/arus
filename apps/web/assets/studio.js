@@ -11,12 +11,14 @@ import {
   FIDELITY_PRESETS,
   resolveFidelityPreset,
 } from './studio/state/slots.js';
+import { createWebGLFloodRenderer } from './studio/render/webgl-flood.js';
 
 const studioBus = createEventBus();
 const studioCapabilities = createCapabilitiesStore();
 const studioSelection = createSelectionStore(studioBus);
 const studioHistory = createHistoryStack({ maxDepth: 50 });
 const studioSlots = createSlotManager(studioBus, studioCapabilities);
+const webglFlood = createWebGLFloodRenderer({ id: 'arus-webgl-flood' });
 
 // Resolve API and asset URLs relative to the mounted Studio directory (works at / and /arus/).
 const APP_BASE = new URL('.', window.location.href).href.replace(/\/$/, '');
@@ -127,6 +129,9 @@ const state = {
     stormDrainScore: 0.5,
     urbanDrainMmHr: 0,
     stormStops: [],
+    initialStateSource: 'dry', // dry | user-specified | operational-checkpoint | historical-checkpoint | reconstructed
+    drainageSchedule: [],
+    windSchedule: [],
     tideMode: 'live', // live | spring-high | off
     compute: 'auto', // auto | server
     fidelityPreset: 'balanced', // rapid | balanced | detailed
@@ -137,6 +142,7 @@ const state = {
     selection: studioSelection,
     history: studioHistory,
     slots: studioSlots,
+    webglFlood,
   },
   stormDrainGrid: null,
   liveInterventions: [],
@@ -522,6 +528,12 @@ class PinDropControl {
     layersReady = false;
     lastRasterKey = '';
     ensureMapLayers();
+    if (state.profile === 'researcher' && webglFlood.isSupported()) {
+      const anchor = map.getLayer('arus-river-halo')
+        ? 'arus-river-halo'
+        : (findFloodInsertBeforeId() || (map.getLayer('arus-particles-line') ? 'arus-particles-line' : undefined));
+      webglFlood.ensureAttached(map, anchor);
+    }
     if (state.grid) {
       updateDomainOutline(state.grid.metadata.wgs84_bounds);
       renderFloodCanvas(true);
@@ -1780,11 +1792,112 @@ function renderSecondaryLiveOverlays(forceRaster) {
   }
 }
 
+let webglFieldScratch = null;
+let webglMaskScratch = null;
+
+function clearWebGLFloodSimulate() {
+  webglFlood.clearSlots();
+  webglFlood.setVisible(false);
+  if (map && map.getLayer('arus-water-smooth')) {
+    const showLegacy = state.profile === 'public' && state.displayPrefs.showFlood;
+    map.setLayoutProperty('arus-water-smooth', 'visibility', showLegacy ? 'visible' : 'none');
+  }
+}
+
+function syncWebGLFloodSimulateFrame(meta, env, frame) {
+  if (!map || state.profile !== 'researcher' || !webglFlood.isSupported()) {
+    return false;
+  }
+  const anchor = map.getLayer('arus-river-halo')
+    ? 'arus-river-halo'
+    : (findFloodInsertBeforeId() || (map.getLayer('arus-particles-line') ? 'arus-particles-line' : undefined));
+  if (!webglFlood.ensureAttached(map, anchor)) {
+    return false;
+  }
+
+  const cols = meta.cols;
+  const rows = meta.rows;
+  const n = cols * rows;
+  if (!(n > 0)) return false;
+
+  let field = null;
+  if (state.layer === 'depth') {
+    field = state.envelopeMode ? env.max_depth_m : frame.depth;
+  } else if (state.layer === 'velocity') {
+    if (state.envelopeMode) {
+      field = env.max_speed_m_s;
+    } else {
+      if (!webglFieldScratch || webglFieldScratch.length !== n) {
+        webglFieldScratch = new Float32Array(n);
+      }
+      for (let i = 0; i < n; i++) {
+        webglFieldScratch[i] = Math.hypot(frame.vx[i], frame.vy[i]);
+      }
+      field = webglFieldScratch;
+    }
+  } else if (state.layer === 'hazard') {
+    if (state.envelopeMode) {
+      field = env.max_hazard_m2_s;
+    } else {
+      if (!webglFieldScratch || webglFieldScratch.length !== n) {
+        webglFieldScratch = new Float32Array(n);
+      }
+      for (let i = 0; i < n; i++) {
+        webglFieldScratch[i] = frame.depth[i] * (Math.hypot(frame.vx[i], frame.vy[i]) + 0.5);
+      }
+      field = webglFieldScratch;
+    }
+  } else if (state.layer === 'arrival') {
+    field = env.onset_time_s;
+  } else if (state.layer === 'diff' && state.diffData) {
+    field = state.diffData.delta_max_depth_m;
+  }
+  if (!field || field.length !== n) {
+    return false;
+  }
+
+  if (!webglMaskScratch || webglMaskScratch.length !== n) {
+    webglMaskScratch = new Uint8Array(n);
+  }
+  const useBoundaryMask = Boolean(
+    state.boundaryGeoJson && state.boundaryCellMask && state.boundaryCellMask.length === n,
+  );
+  for (let i = 0; i < n; i++) {
+    const valid = Boolean(meta.active_mask[i]) && (!useBoundaryMask || Boolean(state.boundaryCellMask[i]));
+    webglMaskScratch[i] = valid ? 255 : 0;
+  }
+
+  const maxT = state.frames.length ? (state.frames[state.frames.length - 1].time_s || 360) : 360;
+  webglFlood.setMode(state.layer);
+  webglFlood.setMinDepth(state.displayPrefs.depthCutoffM || 0.08);
+  webglFlood.setDuration(maxT);
+  webglFlood.setOpacity(state.displayPrefs.floodOpacity);
+  webglFlood.setVisible(state.displayPrefs.showFlood);
+  const ok = webglFlood.setSlot('sim-active', {
+    cols,
+    rows,
+    bounds: meta.wgs84_bounds,
+    field: field instanceof Float32Array ? field : Float32Array.from(field),
+    mask: webglMaskScratch,
+    dxM: meta.dx_m,
+    rowOrientation: 'south-up',
+    visible: true,
+  });
+  if (!ok) return false;
+  if (map.getLayer('arus-water-smooth')) {
+    map.setLayoutProperty('arus-water-smooth', 'visibility', 'none');
+  }
+  return true;
+}
+
 function renderFloodCanvas(forceRaster) {
   if (typeof renderWeatherOverlay === 'function') renderWeatherOverlay();
   if (!state.grid || !state.frames.length || !layersReady) return;
   renderSecondaryLiveOverlays(forceRaster);
-  if (state.profile === 'public') refreshAlertsAndBeacons();
+  if (state.profile === 'public') {
+    clearWebGLFloodSimulate();
+    refreshAlertsAndBeacons();
+  }
   const meta = state.grid.metadata;
   const env = state.grid.envelope;
   const cols = meta.cols;
@@ -1794,15 +1907,22 @@ function renderFloodCanvas(forceRaster) {
   const dLat = (maxLat - minLat) / rows;
   const frame = state.frames[Math.min(state.frameIdx, state.frames.length - 1)];
 
-  const rasterKey = `${state.runId}:${state.boundaryVersion || 0}:${state.frameIdx}:${state.layer}:${state.envelopeMode}:${state.displayPrefs.depthCutoffM}`;
+  const rasterKey = `${state.profile}:${state.runId}:${state.boundaryVersion || 0}:${state.frameIdx}:${state.layer}:${state.envelopeMode}:${state.displayPrefs.depthCutoffM}`;
   if (forceRaster || rasterKey !== lastRasterKey) {
     lastRasterKey = rasterKey;
-    const cachedUrl = state.frameRasterCache.get(rasterKey);
-    if (cachedUrl && map.getSource('arus-water-img')) {
-      const coords = [[minLon, maxLat], [maxLon, maxLat], [maxLon, minLat], [minLon, minLat]];
-      map.getSource('arus-water-img').updateImage({ url: cachedUrl, coordinates: coords });
+    if (state.profile === 'researcher' && syncWebGLFloodSimulateFrame(meta, env, frame)) {
+      // Rendered directly via MapLibre v5 WebGL2 custom layer (no rasterCanvas.toDataURL).
     } else {
-      updateSmoothWaterImage(meta, env, frame);
+      const cachedUrl = state.frameRasterCache.get(rasterKey);
+      if (cachedUrl && map.getSource('arus-water-img')) {
+        const coords = [[minLon, maxLat], [maxLon, maxLat], [maxLon, minLat], [minLon, minLat]];
+        map.getSource('arus-water-img').updateImage({ url: cachedUrl, coordinates: coords });
+      } else {
+        updateSmoothWaterImage(meta, env, frame);
+      }
+      if (map.getLayer('arus-water-smooth')) {
+        map.setLayoutProperty('arus-water-smooth', 'visibility', state.displayPrefs.showFlood ? 'visible' : 'none');
+      }
     }
   }
 
@@ -2782,6 +2902,54 @@ function updateFidelityPresetNote(resolvedOverride = null) {
   noteEl.classList.toggle('clamped', Boolean(res.clamped));
 }
 
+const VALID_INITIAL_STATE_SOURCES = new Set([
+  'dry',
+  'user-specified',
+  'operational-checkpoint',
+  'historical-checkpoint',
+  'reconstructed',
+]);
+
+function normalizeDrainageSchedule(list) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const out = [];
+  for (const item of list) {
+    const timeS = Number(item?.time_s);
+    const drainMmHr = Number(item?.drain_mm_hr);
+    if (Number.isFinite(timeS) && timeS >= 0 && Number.isFinite(drainMmHr) && drainMmHr >= 0 && drainMmHr <= 500) {
+      out.push({ time_s: timeS, drain_mm_hr: drainMmHr });
+    }
+  }
+  return out;
+}
+
+function normalizeWindSchedule(list) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const out = [];
+  for (const item of list) {
+    const timeS = Number(item?.time_s);
+    const speedMS = Number(item?.speed_m_s);
+    const dirDeg = Number(item?.direction_deg);
+    const surgeM = item?.surge_m === undefined ? 0 : Number(item.surge_m);
+    if (
+      Number.isFinite(timeS) && timeS >= 0
+      && Number.isFinite(speedMS) && speedMS >= 0 && speedMS <= 120
+      && Number.isFinite(dirDeg)
+      && Number.isFinite(surgeM) && surgeM >= -5 && surgeM <= 15
+    ) {
+      out.push({ time_s: timeS, speed_m_s: speedMS, direction_deg: dirDeg, surge_m: surgeM });
+    }
+  }
+  return out;
+}
+
+function resolveInitialStateSource(sc) {
+  if (typeof sc?.initialStateSource === 'string' && VALID_INITIAL_STATE_SOURCES.has(sc.initialStateSource)) {
+    return sc.initialStateSource;
+  }
+  return 'dry';
+}
+
 async function buildRequestPayload(opts = {}) {
   const sc = state.simConfig;
   const landChoice = sc.soil === 'green-ampt'
@@ -2880,6 +3048,9 @@ async function buildRequestPayload(opts = {}) {
     ascii_dem: state.uploadedDem,
     terrain_elevations_m: sampled,
     terrain_provenance: sampled ? 'BrowserTerrariumScreening' : null,
+    initial_state_source: resolveInitialStateSource(sc),
+    drainage_schedule: normalizeDrainageSchedule(sc.drainageSchedule),
+    wind_schedule: normalizeWindSchedule(sc.windSchedule),
     antecedent_rain_mm: sc.startDry ? 0 : (state.antecedentMm || 0),
     hourly_rain_mm: hourlyRain,
     storm_stops: validStormStops.length > 0 && sc.mode !== 'stress' ? validStormStops : null,
@@ -4752,6 +4923,7 @@ function setLayer(layer) {
     ticks.innerHTML = `<span>−${fmtDepth(0.3, 1)} Lower</span><span>0</span><span>+${fmtDepth(0.3, 1)} Higher</span>`;
     note.textContent = 'Max depth change: Breached/Edited minus Baseline.';
   }
+  webglFlood.setMode(layer);
   renderFloodCanvas(true);
 }
 
@@ -5276,6 +5448,7 @@ function wireUi() {
       rainfallMmHr: 280, durationS: 360, hyetograph: 'peak-storm', soil: 'impervious',
       boundary: 'transmissive', manningN: 0.035, windX: 0, startDry: false,
       enableEvap: true, enableDrain: true, tideMode: 'live', compute: 'auto', stormDrainScore: 0.5, urbanDrainMmHr: 0, stormStops: [],
+      initialStateSource: 'dry', drainageSchedule: [], windSchedule: [],
     };
     populateSimModal();
   });
@@ -6473,6 +6646,7 @@ function setUiProfile(profile, persist = false) {
     el.classList.toggle('active', el.dataset.profile === state.profile);
   });
   if (state.profile === 'public') {
+    clearWebGLFloodSimulate();
     if (state.tool) setTool(null);
     if (state.layer === 'diff') setLayer('depth');
     if ($('inspector')) $('inspector').classList.add('hidden');
@@ -6484,6 +6658,7 @@ function setUiProfile(profile, persist = false) {
       if (map.getZoom() > 15.5) map.setZoom(15.5);
     }
     renderSecondaryLiveOverlays(true);
+    if (state.grid && state.frames.length) renderFloodCanvas(true);
     refreshAlertsAndBeacons();
   } else {
     if (map) map.setMaxZoom(17.5);
@@ -7436,11 +7611,12 @@ function startCleanSimDraft() {
   state.xsecPts = [];
   state.selectedCell = null;
   state.staticVectorsDirty = true;
+  clearWebGLFloodSimulate();
   if (map) map.setMaxBounds(null);
   syncDiffLayerVisibility();
   updateInterventionBar();
   updateFloodPinBar();
-  renderFloodCanvas(false);
+  renderFloodCanvas(true);
   setSimPhase('draft');
   showToast('Started a clean simulation draft.');
 }
@@ -8171,7 +8347,11 @@ function applyDisplayPrefsToMap() {
   }
   if (map && layersReady) {
     const setVis = (id, on) => { if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none'); };
-    setVis('arus-water-smooth', p.showFlood);
+    const useWebglSim = state.profile === 'researcher' && webglFlood.isSupported() && webglFlood.isAttached();
+    setVis('arus-water-smooth', p.showFlood && !useWebglSim);
+    webglFlood.setOpacity(p.floodOpacity);
+    webglFlood.setMinDepth(p.depthCutoffM || 0.08);
+    webglFlood.setVisible(state.profile === 'researcher' && p.showFlood);
     setVis('arus-particles-line', p.showFlood && p.showParticles);
     setVis('arus-river-line', p.showRivers);
     setVis('arus-river-halo', p.showRivers);

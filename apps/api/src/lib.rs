@@ -2604,6 +2604,32 @@ mod job_queue_tests {
         let text = std::str::from_utf8(&body).map_err(|e| e.to_string())?;
         assert!(text.contains("createEventBus"));
 
+        let webgl_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/studio/render/webgl-flood.js")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(webgl_resp.status(), StatusCode::OK);
+        let webgl_ct = webgl_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            webgl_ct.starts_with("application/javascript"),
+            "unexpected content-type: {webgl_ct}"
+        );
+        let webgl_body = axum::body::to_bytes(webgl_resp.into_body(), 1024 * 128)
+            .await
+            .map_err(|e| e.to_string())?;
+        let webgl_text = std::str::from_utf8(&webgl_body).map_err(|e| e.to_string())?;
+        assert!(webgl_text.contains("createWebGLFloodRenderer"));
+
         let not_found_resp = app
             .oneshot(
                 Request::builder()

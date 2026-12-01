@@ -39,6 +39,10 @@ pub fn studio_module_asset(path: &str) -> Option<(&'static str, &'static str)> {
             "application/javascript; charset=utf-8",
             include_str!("../assets/studio/state/slots.js"),
         )),
+        "render/webgl-flood.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_str!("../assets/studio/render/webgl-flood.js"),
+        )),
         _ => None,
     }
 }
