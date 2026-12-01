@@ -1092,6 +1092,7 @@ async fn list_live_basins(State(state): State<ApiState>) -> Response {
                             "regional".to_owned()
                         }
                     });
+                    let has_context = dir.join(format!("{name}.json")).is_file();
                     out.push(name.to_owned());
                     meta_out.push(serde_json::json!({
                         "id": name,
@@ -1100,6 +1101,7 @@ async fn list_live_basins(State(state): State<ApiState>) -> Response {
                         "cols": cols,
                         "rows": rows,
                         "tier": tier,
+                        "has_context": has_context,
                     }));
                 }
             }
@@ -1414,14 +1416,21 @@ async fn get_context(
     Query(query): Query<ContextQuery>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     let Some(dir) = state.context_dir.clone() else {
-        return Err(not_found(
-            "no regional context directory is configured".to_owned(),
-        ));
+        let body = serde_json::to_vec(&serde_json::json!({ "context": null }))
+            .map_err(internal_error)?;
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "public, max-age=60")
+            .body(Body::from(body))
+            .map_err(internal_error);
     };
-    let resp = load_context_async(dir, query.basin)
-        .await
-        .map_err(map_sim_error)?;
-    let body = serde_json::to_vec(&resp).map_err(internal_error)?;
+    let body = match load_context_async(dir, query.basin).await {
+        Ok(resp) => serde_json::to_vec(&resp).map_err(internal_error)?,
+        Err((404, _)) => serde_json::to_vec(&serde_json::json!({ "context": null }))
+            .map_err(internal_error)?,
+        Err(err) => return Err(map_sim_error(err)),
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")

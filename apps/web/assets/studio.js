@@ -31,8 +31,10 @@ const state = {
   frames: [],
   diffData: null,
   interventions: [],
+  interventionStrokes: [],
   baselineInterventions: [],
   lastBundCell: null,
+  activeStormStops: null,
   xsecPts: [],
   selectedCell: null,
   uploadedDem: null,
@@ -107,6 +109,7 @@ const state = {
     enableDrain: true,
     stormDrainScore: 0.5,
     urbanDrainMmHr: 0,
+    stormStops: [],
     tideMode: 'live', // live | spring-high | off
     compute: 'auto', // auto | server
   },
@@ -758,6 +761,37 @@ function ensureMapLayers() {
       'line-color': isDark ? '#f8fafc' : '#0f172a',
       'line-width': 2.5,
       'line-dasharray': [3, 2],
+    },
+  });
+
+  map.addSource('arus-flood-pins', { type: 'geojson', data: empty });
+  map.addLayer({
+    id: 'arus-flood-pins-circle',
+    type: 'circle',
+    source: 'arus-flood-pins',
+    paint: {
+      'circle-radius': 8,
+      'circle-color': '#0284c7',
+      'circle-stroke-width': 2.2,
+      'circle-stroke-color': '#ffffff',
+    },
+  });
+  map.addLayer({
+    id: 'arus-flood-pins-label',
+    type: 'symbol',
+    source: 'arus-flood-pins',
+    layout: {
+      'text-field': ['get', 'label'],
+      'text-size': 11,
+      'text-font': ['Noto Sans Bold'],
+      'text-offset': [0, -1.35],
+      'text-anchor': 'bottom',
+      'text-allow-overlap': true,
+    },
+    paint: {
+      'text-color': isDark ? '#f8fafc' : '#0f172a',
+      'text-halo-color': isDark ? '#0f172a' : '#ffffff',
+      'text-halo-width': 1.5,
     },
   });
 
@@ -1836,7 +1870,25 @@ function renderFloodCanvas(forceRaster) {
     const xSrc = map.getSource('arus-xsec');
     if (ivSrc) ivSrc.setData({ type: 'FeatureCollection', features: ivFeatures });
     if (xSrc) xSrc.setData({ type: 'FeatureCollection', features: xsecFeatures });
+    updateFloodPinsLayer();
   }
+}
+
+function updateFloodPinsLayer() {
+  if (!map || !map.getSource('arus-flood-pins')) return;
+  const pins = Array.isArray(state.observedGauges) ? state.observedGauges : [];
+  const features = pins
+    .filter((p) => Number.isFinite(p.lon) && Number.isFinite(p.lat))
+    .map((p, idx) => ({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [p.lon, p.lat] },
+      properties: {
+        idx,
+        depth_m: Number(p.depth_m) || 0.5,
+        label: `Pin ${fmtDepth(Number(p.depth_m) || 0.5, 1)}`,
+      },
+    }));
+  map.getSource('arus-flood-pins').setData({ type: 'FeatureCollection', features });
 }
 
 function lngLatToCell(lon, lat) {
@@ -1970,7 +2022,10 @@ function handleMapClick(lon, lat) {
   if (state.tool === 'floodpin') {
     const depthM = parseFloat($('fp-depth')?.value || '0.5') || 0.5;
     state.observedGauges.push({ lat, lon, depth_m: depthM, radius_cells: 3 });
+    state.staticVectorsDirty = true;
     updateFloodPinBar();
+    updateFloodPinsLayer();
+    renderScenarioObjects();
     showToast(`Added observed ${fmtDepth(depthM, 1)} flood pin (${state.observedGauges.length} total). Click Run Simulation when ready.`);
     return;
   }
@@ -1985,14 +2040,25 @@ function handleMapClick(lon, lat) {
   if (state.tool === 'bund') {
     const heightM = parseFloat($('bund-height')?.value || '2.0') || 2.0;
     const reason = `raised flood bund (+${heightM.toFixed(1)} m)`;
+    const prevLen = state.interventions.length;
     if (state.lastBundCell) {
       rasterizeBundSegment(state.lastBundCell.col, state.lastBundCell.row, hit.col, hit.row, heightM, reason);
     } else {
       addInterventionCell(hit.col, hit.row, heightM, reason);
     }
+    const addedCells = state.interventions.slice(prevLen).map((c) => ({ ...c }));
+    if (addedCells.length > 0) {
+      state.interventionStrokes.push({
+        id: `bund-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'bund',
+        label: `Bund +${heightM.toFixed(1)}m (${addedCells.length}c)`,
+        cells: addedCells,
+      });
+    }
     state.lastBundCell = { col: hit.col, row: hit.row };
     state.staticVectorsDirty = true;
     updateInterventionBar();
+    renderScenarioObjects();
     renderFloodCanvas(false);
     return;
   }
@@ -2000,13 +2066,24 @@ function handleMapClick(lon, lat) {
   if (state.tool === 'pond') {
     const delta = -0.8;
     const reason = 'detention pond';
+    const prevLen = state.interventions.length;
     for (let dr = 0; dr <= 1; dr++) {
       for (let dc = 0; dc <= 1; dc++) {
         addInterventionCell(hit.col + dc, hit.row + dr, delta, reason);
       }
     }
+    const addedCells = state.interventions.slice(prevLen).map((c) => ({ ...c }));
+    if (addedCells.length > 0) {
+      state.interventionStrokes.push({
+        id: `pond-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'pond',
+        label: `Pond −0.8m (${addedCells.length}c)`,
+        cells: addedCells,
+      });
+    }
     state.staticVectorsDirty = true;
     updateInterventionBar();
+    renderScenarioObjects();
     renderFloodCanvas(false);
     return;
   }
@@ -2160,6 +2237,7 @@ function renderSiteVerdict(isFrameTick = false) {
   if (!card || !state.verdictTarget) return;
   const { lat, lon } = state.verdictTarget;
   const hit = lookupPointAcrossBasins(lon, lat);
+  if ($('inspector')) $('inspector').classList.add('hidden');
   card.classList.remove('hidden');
 
   const placePinMarker = (color) => {
@@ -2299,6 +2377,7 @@ function renderHydrographInspector() {
   const env = state.grid.envelope;
   const { col, row } = state.selectedCell;
   const idx = row * meta.cols + col;
+  $('site-verdict')?.classList.add('hidden');
   $('inspector').classList.remove('hidden');
   $('inspector-svg').classList.remove('hidden');
 
@@ -2392,6 +2471,7 @@ function renderCrossSectionInspector() {
   const lenM = Math.hypot((b.col - a.col) * meta.dx_m, (b.row - a.row) * meta.dy_m);
   const maxH = Math.max(...wses.map((w, i) => w - beds[i]));
 
+  $('site-verdict')?.classList.add('hidden');
   $('inspector').classList.remove('hidden');
   $('inspector-svg').classList.remove('hidden');
   $('inspector-title').textContent = `Cross-Section A → B (${lenM.toFixed(0)} m)`;
@@ -2613,6 +2693,45 @@ async function fetchTerrariumElevations(centerLon, centerLat, cols, rows, dxM) {
   return elevations;
 }
 
+function normalizeStormStops(stops) {
+  if (!Array.isArray(stops) || stops.length === 0) return [];
+  const clean = [];
+  for (const s of stops) {
+    if (!s) continue;
+    const start = Number(s.start_min);
+    const end = Number(s.end_min);
+    const rain = Number(s.rain_mm_hr);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(rain)) continue;
+    if (start < 0 || end <= start) continue;
+    clean.push({
+      start_min: Number(start.toFixed(2)),
+      end_min: Number(end.toFixed(2)),
+      rain_mm_hr: Math.min(1000, Math.max(0, Number(rain.toFixed(2)))),
+    });
+  }
+  clean.sort((a, b) => a.start_min - b.start_min);
+  const nonOverlapping = [];
+  let cursor = 0;
+  for (const s of clean) {
+    const st = Math.max(s.start_min, cursor);
+    if (s.end_min <= st) continue;
+    nonOverlapping.push({ start_min: st, end_min: s.end_min, rain_mm_hr: s.rain_mm_hr });
+    cursor = s.end_min;
+  }
+  return nonOverlapping.slice(0, 64);
+}
+
+function evaluateStormStopsAt(stops, minute) {
+  if (!Array.isArray(stops) || stops.length === 0) return 0;
+  const t = Math.max(0, Number(minute) || 0);
+  for (const s of stops) {
+    if (t >= s.start_min && t < s.end_min) return Math.max(0, Number(s.rain_mm_hr) || 0);
+  }
+  const last = stops[stops.length - 1];
+  if (last && Math.abs(t - last.end_min) <= 1e-6) return Math.max(0, Number(last.rain_mm_hr) || 0);
+  return 0;
+}
+
 async function buildRequestPayload() {
   const sc = state.simConfig;
   const landChoice = sc.soil === 'green-ampt'
@@ -2663,7 +2782,19 @@ async function buildRequestPayload() {
     durationS = Math.min(360, Math.max(120, Math.ceil((nHours * 3600) / 180)));
   }
 
-  state.activeSimHourlyRainMm = Array.isArray(hourlyRain) ? hourlyRain.slice() : [];
+  const validStormStops = normalizeStormStops(sc.stormStops);
+  if (validStormStops.length > 0 && sc.mode !== 'stress') {
+    const totalMin = Math.max(1, ...validStormStops.map((s) => s.end_min));
+    hourlyRain = [];
+    spatialGrid = null;
+    state.spanHours = totalMin / 60.0;
+    durationS = Math.min(3600, Math.max(120, Math.ceil((totalMin * 60) / 220)));
+    state.activeStormStops = validStormStops.map((s) => ({ ...s }));
+    state.activeSimHourlyRainMm = [];
+  } else {
+    state.activeStormStops = null;
+    state.activeSimHourlyRainMm = Array.isArray(hourlyRain) ? hourlyRain.slice() : [];
+  }
 
   const nRainHours = Math.max(
     hourlyRain.length,
@@ -2699,6 +2830,7 @@ async function buildRequestPayload() {
     terrain_provenance: sampled ? 'BrowserTerrariumScreening' : null,
     antecedent_rain_mm: sc.startDry ? 0 : (state.antecedentMm || 0),
     hourly_rain_mm: hourlyRain,
+    storm_stops: validStormStops.length > 0 && sc.mode !== 'stress' ? validStormStops : null,
     spatial_rain_grid: spatialGrid,
     hourly_tide_m: sc.tideMode === 'off' ? [] : (state.hourlyTideM || []),
     drainage_mm_per_hr: drainHr,
@@ -2762,9 +2894,15 @@ function applyLoadedSimulation(grid, frames, runId, engineLabel, framesBuf = nul
   const scrubber = $('scrubber');
   scrubber.max = String(Math.max(0, state.frames.length - 1));
   scrubber.value = String(state.frameIdx);
+  if (state.profile === 'researcher') {
+    state.forecastHour = null;
+  }
+  renderForecastSegments();
   updateHonestyPill();
   updateTimeReadout();
   syncDiffLayerVisibility();
+  updateFloodPinsLayer();
+  renderScenarioObjects();
   setLayer(state.layer);
 }
 
@@ -2774,10 +2912,16 @@ async function fetchOnePrecomputedLiveBasin(id) {
   if (!id || state.liveOverlays.has(id) || liveBasinLoading.has(id)) return false;
   liveBasinLoading.add(id);
   try {
+    const metaItem = Array.isArray(state.liveBasinMeta)
+      ? state.liveBasinMeta.find((m) => m && m.id === id)
+      : null;
+    const shouldFetchCtx = !metaItem || metaItem.has_context !== false;
     const [gResp, bResp, cResp] = await Promise.all([
       fetch(apiUrl(`api/v1/live/${encodeURIComponent(id)}/grid`)),
       fetch(apiUrl(`api/v1/live/${encodeURIComponent(id)}/frames.bin`)),
-      fetch(apiUrl(`api/v1/context?basin=${encodeURIComponent(id)}`)).catch(() => null),
+      shouldFetchCtx
+        ? fetch(apiUrl(`api/v1/context?basin=${encodeURIComponent(id)}`)).catch(() => null)
+        : Promise.resolve(null),
     ]);
     if (!gResp.ok || !bResp.ok) return false;
     const grid = await gResp.json();
@@ -3022,15 +3166,20 @@ function updateSimDraftSummary() {
   const el = $('sim-draft-summary');
   if (!el) return;
   const sc = state.simConfig;
-  const modeStr = sc.mode === 'stress'
-    ? `${sc.stressMmDay}mm/d × ${sc.stressDays}d Stress`
-    : (sc.mode === 'physics'
-      ? `${sc.rainfallMmHr}mm/hr · ${sc.durationS}s`
-      : `${sc.horizon || '2d'} Forecast`);
+  const validStops = normalizeStormStops(sc.stormStops);
+  const modeStr = validStops.length > 0 && sc.mode !== 'stress'
+    ? `Schedule (${validStops.length} stops)`
+    : (sc.mode === 'stress'
+      ? `${sc.stressMmDay}mm/d × ${sc.stressDays}d Stress`
+      : (sc.mode === 'physics'
+        ? `${sc.rainfallMmHr}mm/hr · ${sc.durationS}s`
+        : `${sc.horizon || '2d'} Forecast`));
   const initStr = sc.startDry ? 'Dry t=0' : 'Live t=0';
-  const drainPct = Math.round((Number.isFinite(sc.stormDrainScore) ? sc.stormDrainScore : 0.5) * 100);
+  const drainStr = Number(sc.urbanDrainMmHr) > 0
+    ? `Drain ${Math.round(sc.urbanDrainMmHr)} mm/hr`
+    : `Drain ${Math.round((Number.isFinite(sc.stormDrainScore) ? sc.stormDrainScore : 0.5) * 100)}%`;
   const demTag = state.uploadedDem ? ' · Custom .ASC' : '';
-  el.textContent = `${modeStr} · ${initStr} · Drain ${drainPct}%${demTag}`;
+  el.textContent = `${modeStr} · ${initStr} · ${drainStr}${demTag}`;
 }
 
 function updateSimResultMeta() {
@@ -3423,6 +3572,18 @@ function sampleRainGridInBounds(rainGrid, bBounds, vBounds, frameIdx, frameCount
 }
 
 function computeViewportAvgRainMmHr() {
+  if (state.profile === 'researcher' && Array.isArray(state.activeStormStops) && state.activeStormStops.length > 0) {
+    const stops = state.activeStormStops;
+    if (state.envelopeMode) {
+      return Math.max(0, ...stops.map((s) => Number(s.rain_mm_hr) || 0));
+    }
+    const totalStormMin = Math.max(1, ...stops.map((s) => Number(s.end_min) || 0));
+    const idx = Math.min(state.frameIdx, Math.max(0, state.frames.length - 1));
+    const curS = state.frames[idx]?.time_s || 0;
+    const totS = Math.max(1, state.frames[state.frames.length - 1]?.time_s || 1);
+    const tMin = (curS / totS) * totalStormMin;
+    return evaluateStormStopsAt(stops, tMin);
+  }
   if (state.profile === 'researcher' && Array.isArray(state.activeSimHourlyRainMm) && state.activeSimHourlyRainMm.length > 0) {
     const arr = state.activeSimHourlyRainMm;
     if (state.envelopeMode) {
@@ -3596,14 +3757,55 @@ function fmtCalloutTime(epochMs, tzLabel) {
   return `${p.weekday} ${p.dayNum} · ${h12}${minPart} ${ampm} ${label}`;
 }
 
+function renderTimelineRainSparkline() {
+  const svg = $('timeline-rain-svg');
+  if (!svg) return;
+  const W = 200;
+  const H = 18;
+  const stops = Array.isArray(state.activeStormStops) && state.activeStormStops.length > 0
+    ? state.activeStormStops
+    : (Array.isArray(state.simConfig.stormStops) && state.simConfig.stormStops.length > 0 ? normalizeStormStops(state.simConfig.stormStops) : null);
+  const hourly = !stops && Array.isArray(state.activeSimHourlyRainMm) && state.activeSimHourlyRainMm.length > 0
+    ? state.activeSimHourlyRainMm
+    : null;
+  let rects = '';
+  if (stops && stops.length > 0) {
+    const totalMin = Math.max(1, ...stops.map((s) => s.end_min));
+    const maxRain = Math.max(10, ...stops.map((s) => s.rain_mm_hr));
+    for (const s of stops) {
+      if (s.rain_mm_hr <= 0) continue;
+      const x = (s.start_min / totalMin) * W;
+      const w = Math.max(1.5, ((s.end_min - s.start_min) / totalMin) * W);
+      const h = Math.max(2, (s.rain_mm_hr / maxRain) * (H - 2));
+      const y = H - h;
+      rects += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="1" fill="rgba(2,132,199,0.55)" />`;
+    }
+  } else if (hourly && hourly.length > 0) {
+    const maxRain = Math.max(10, ...hourly.map((v) => Number(v) || 0));
+    const bw = W / hourly.length;
+    for (let i = 0; i < hourly.length; i++) {
+      const v = Math.max(0, Number(hourly[i]) || 0);
+      if (v <= 0) continue;
+      const h = Math.max(2, (v / maxRain) * (H - 2));
+      rects += `<rect x="${(i * bw).toFixed(1)}" y="${(H - h).toFixed(1)}" width="${Math.max(1, bw - 0.5).toFixed(1)}" height="${h.toFixed(1)}" fill="rgba(2,132,199,0.5)" />`;
+    }
+  }
+  const nFrames = Math.max(1, state.frames.length);
+  const frac = nFrames > 1 ? Math.min(1, Math.max(0, state.frameIdx / (nFrames - 1))) : 0;
+  const px = (frac * W).toFixed(1);
+  svg.innerHTML = `<rect x="0" y="${H - 1}" width="${W}" height="1" fill="rgba(148,163,184,0.35)" />${rects}<line x1="${px}" y1="0" x2="${px}" y2="${H}" stroke="var(--accent, #0284c7)" stroke-width="1.5" />`;
+}
+
 function renderForecastSegments() {
   const bar = $('forecast-bar');
   const tl = $('timeline');
   if (!bar || !tl) return;
-  document.body.classList.toggle('has-forecast-bar', state.spanHours > 0);
-  if (!(state.spanHours > 0)) {
+  const useForecastBar = state.profile !== 'researcher' && state.spanHours > 0;
+  document.body.classList.toggle('has-forecast-bar', useForecastBar);
+  if (!useForecastBar) {
     bar.classList.add('hidden');
     tl.classList.remove('hidden');
+    renderTimelineRainSparkline();
     return;
   }
   tl.classList.add('hidden');
@@ -4084,6 +4286,13 @@ function fmtMytSlug(epochMs) {
   return `${get('year')}${get('month')}${get('day')}-${get('hour')}${get('minute')}myt`;
 }
 
+function fmtDurationHM(totalMinutes) {
+  const mins = Math.max(0, Math.round(Number(totalMinutes) || 0));
+  const hh = Math.floor(mins / 60);
+  const mm = mins % 60;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
 function getCurrentFrameEpochMs() {
   const idx = Math.min(state.frameIdx, Math.max(0, state.frames.length - 1));
   const cur = state.frames[idx]?.time_s || 0;
@@ -4091,11 +4300,11 @@ function getCurrentFrameEpochMs() {
   const rawBaseMs = state.startEpochMs
     || (state.serverContext?.context?.cycle_iso ? Date.parse(state.serverContext.context.cycle_iso) : Date.now());
   if (state.spanHours > 0) {
-    if (Number.isFinite(state.forecastHour)) {
+    if (state.profile !== 'researcher' && Number.isFinite(state.forecastHour)) {
       const baseSnap15Ms = Math.floor(rawBaseMs / 900_000) * 900_000;
       return baseSnap15Ms + state.forecastHour * 3600_000;
     }
-    return rawBaseMs + (cur / tot) * state.spanHours * 3600 * 1000;
+    return rawBaseMs + (cur / tot) * state.spanHours * 3600_000;
   }
   return rawBaseMs + cur * 1000;
 }
@@ -4135,11 +4344,27 @@ function updateTimeReadout() {
   const frameMs = getCurrentFrameEpochMs();
   if (state.envelopeMode) {
     $('time-readout').textContent = fmtEnvelopeRangeDisplay(false);
+  } else if (state.profile === 'researcher') {
+    const totalMin = Array.isArray(state.activeStormStops) && state.activeStormStops.length > 0
+      ? Math.max(1, ...state.activeStormStops.map((s) => s.end_min))
+      : (state.spanHours > 0 ? state.spanHours * 60 : Math.max(1, tot / 60));
+    const elapsedMin = tot > 0 ? (cur / tot) * totalMin : 0;
+    const elapsedStr = `+${fmtDurationHM(elapsedMin)} / ${fmtDurationHM(totalMin)}`;
+    if (window.innerWidth <= 520) {
+      $('time-readout').textContent = elapsedStr;
+    } else {
+      const p = getTimePartsInTz(frameMs);
+      const clockStr = state.displayPrefs.clock === '24h'
+        ? `${String(p.h24).padStart(2, '0')}:${String(p.mi).padStart(2, '0')}`
+        : `${p.h24 % 12 || 12}:${String(p.mi).padStart(2, '0')} ${p.h24 >= 12 ? 'PM' : 'AM'}`;
+      $('time-readout').textContent = `${clockStr} · ${elapsedStr}`;
+    }
   } else if (state.spanHours > 0) {
     $('time-readout').textContent = fmtMytDisplay(frameMs, false);
   } else {
     $('time-readout').textContent = `${fmtMytDisplay(frameMs, false)} · ${fmtMMSS(cur)} / ${fmtMMSS(tot)}`;
   }
+  renderTimelineRainSparkline();
 
   if (state.spanHours > 0) {
     const frac = Number.isFinite(state.forecastHour)
@@ -4191,6 +4416,70 @@ function updateInterventionBar() {
   $('intervention-bar').classList.toggle('hidden', count === 0);
   $('btn-compare').classList.toggle('hidden', count === 0);
   $('btn-compare').disabled = count === 0;
+  renderScenarioObjects();
+}
+
+function rebuildInterventionsFromStrokes() {
+  const flat = [];
+  for (const s of (state.interventionStrokes || [])) {
+    if (Array.isArray(s.cells)) {
+      for (const c of s.cells) flat.push({ ...c });
+    }
+  }
+  state.interventions = flat;
+}
+
+function renderScenarioObjects() {
+  const wrap = $('scenario-objects-wrap');
+  const list = $('scenario-objects-list');
+  const cntEl = $('scenario-objects-count');
+  if (!wrap || !list) return;
+  const strokes = Array.isArray(state.interventionStrokes) ? state.interventionStrokes : [];
+  const pins = Array.isArray(state.observedGauges) ? state.observedGauges : [];
+  const total = strokes.length + pins.length;
+  if (cntEl) cntEl.textContent = String(total);
+  wrap.classList.toggle('hidden', total === 0);
+  if (total === 0) {
+    list.innerHTML = '';
+    return;
+  }
+  const rows = [];
+  strokes.forEach((s, idx) => {
+    const cls = s.kind === 'pond' ? 'pond' : 'bund';
+    rows.push(
+      `<div class="scenario-obj-row"><span class="scenario-obj-label"><span class="scenario-obj-badge ${cls}"></span>${s.label}</span><button type="button" class="btn btn-xs" data-rm-stroke="${idx}" aria-label="Remove object">×</button></div>`
+    );
+  });
+  pins.forEach((p, idx) => {
+    const lbl = `Pin ${fmtDepth(Number(p.depth_m) || 0.5, 1)} (${Number(p.lat).toFixed(3)}, ${Number(p.lon).toFixed(3)})`;
+    rows.push(
+      `<div class="scenario-obj-row"><span class="scenario-obj-label"><span class="scenario-obj-badge pin"></span>${lbl}</span><button type="button" class="btn btn-xs" data-rm-pin="${idx}" aria-label="Remove flood pin">×</button></div>`
+    );
+  });
+  list.innerHTML = rows.join('');
+  list.querySelectorAll('[data-rm-stroke]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = parseInt(btn.dataset.rmStroke, 10);
+      if (!Number.isFinite(idx) || idx < 0 || idx >= state.interventionStrokes.length) return;
+      state.interventionStrokes.splice(idx, 1);
+      rebuildInterventionsFromStrokes();
+      state.lastBundCell = null;
+      state.staticVectorsDirty = true;
+      updateInterventionBar();
+      renderFloodCanvas(true);
+    });
+  });
+  list.querySelectorAll('[data-rm-pin]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = parseInt(btn.dataset.rmPin, 10);
+      if (!Number.isFinite(idx) || idx < 0 || idx >= state.observedGauges.length) return;
+      state.observedGauges.splice(idx, 1);
+      state.staticVectorsDirty = true;
+      updateFloodPinBar();
+      updateFloodPinsLayer();
+      renderScenarioObjects();
+    });
+  });
 }
 
 function getActiveToolHudSpec(tool) {
@@ -4312,7 +4601,7 @@ function setLayer(layer) {
 
 function animationLoop(now) {
   if (state.playing && state.frames.length > 1 && now - state.lastTickMs > (220 / state.speed)) {
-    if (state.spanHours > 0) {
+    if (state.profile !== 'researcher' && state.spanHours > 0) {
       const curHr = Number.isFinite(state.forecastHour) ? state.forecastHour : 0;
       state.forecastHour = (curHr + 1) % (state.spanHours + 1);
       state.frameIdx = Math.round((state.forecastHour / state.spanHours) * (state.frames.length - 1));
@@ -4830,9 +5119,47 @@ function wireUi() {
       mode: 'forecast', horizon: '5d', rainMult: 1.0, stressMmDay: 150, stressDays: 3, stressPadM: 0,
       rainfallMmHr: 280, durationS: 360, hyetograph: 'peak-storm', soil: 'impervious',
       boundary: 'transmissive', manningN: 0.035, windX: 0, startDry: false,
-      enableEvap: true, enableDrain: true, tideMode: 'live', compute: 'auto', stormDrainScore: 0.5, urbanDrainMmHr: 0,
+      enableEvap: true, enableDrain: true, tideMode: 'live', compute: 'auto', stormDrainScore: 0.5, urbanDrainMmHr: 0, stormStops: [],
     };
     populateSimModal();
+  });
+  $('btn-storm-stop-add')?.addEventListener('click', () => {
+    const stops = Array.isArray(state.draftStormStops) ? state.draftStormStops : [];
+    const lastEnd = stops.length > 0 ? (Number(stops[stops.length - 1].end_min) || 0) : 0;
+    stops.push({ start_min: lastEnd, end_min: lastEnd + 60, rain_mm_hr: 0 });
+    state.draftStormStops = stops;
+    renderSimStormStopsEditor();
+  });
+  document.querySelectorAll('[data-storm-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const kind = btn.dataset.stormPreset;
+      if (kind === 'burst') {
+        state.draftStormStops = [
+          { start_min: 0, end_min: 60, rain_mm_hr: 0 },
+          { start_min: 60, end_min: 120, rain_mm_hr: 55 },
+          { start_min: 120, end_min: 360, rain_mm_hr: 0 },
+        ];
+        if ($('sim-urban-drain')) $('sim-urban-drain').value = '30';
+      } else if (kind === 'forecast-6h') {
+        const src = Array.isArray(state.hourlyRainMm) && state.hourlyRainMm.length >= 6
+          ? state.hourlyRainMm.slice(0, 6)
+          : [0, 12, 28, 18, 6, 0];
+        state.draftStormStops = src.map((r, i) => ({
+          start_min: i * 60,
+          end_min: (i + 1) * 60,
+          rain_mm_hr: Number((Math.max(0, Number(r) || 0)).toFixed(1)),
+        }));
+      } else if (kind === 'storm-100yr') {
+        state.draftStormStops = [
+          { start_min: 0, end_min: 30, rain_mm_hr: 0 },
+          { start_min: 30, end_min: 90, rain_mm_hr: 220 },
+          { start_min: 90, end_min: 360, rain_mm_hr: 0 },
+        ];
+      } else {
+        state.draftStormStops = [];
+      }
+      renderSimStormStopsEditor();
+    });
   });
   document.querySelectorAll('[data-sim-tab]').forEach((el) => {
     el.addEventListener('click', () => switchSimTab(el.dataset.simTab));
@@ -4985,7 +5312,7 @@ function wireUi() {
     });
   }
 
-  ['sources-modal', 'layers-modal', 'sim-modal', 'saved-sims-modal', 'rec-preview-modal', 'app-settings-modal', 'about-modal'].forEach((id) => {
+  ['sources-modal', 'layers-modal', 'sim-modal', 'rec-preview-modal', 'app-settings-modal', 'about-modal'].forEach((id) => {
     const el = $(id);
     if (el) el.addEventListener('click', (e) => {
       if (e.target === el) {
@@ -5098,10 +5425,6 @@ function wireUi() {
   $('btn-rec-close')?.addEventListener('click', closeRecPreviewModal);
   $('btn-rec-dismiss')?.addEventListener('click', closeRecPreviewModal);
   $('btn-saved-sims')?.addEventListener('click', openSavedSimsModal);
-  $('btn-saved-close')?.addEventListener('click', () => $('saved-sims-modal')?.classList.add('hidden'));
-  $('btn-saved-done')?.addEventListener('click', () => $('saved-sims-modal')?.classList.add('hidden'));
-  $('btn-save-config')?.addEventListener('click', () => saveCurrentToIdb('config'));
-  $('btn-save-sim')?.addEventListener('click', () => saveCurrentToIdb('simulation'));
   refreshSavedCountBadge();
 
   window.addEventListener('keydown', (e) => {
@@ -5115,7 +5438,7 @@ function wireUi() {
     const tag = (e.target && e.target.tagName || '').toLowerCase();
     const typing = tag === 'input' || tag === 'select' || tag === 'textarea';
     if (e.key === 'Escape') {
-      ['sources-modal', 'layers-modal', 'sim-modal', 'saved-sims-modal', 'app-settings-modal', 'about-modal'].forEach((id) => { const el = $(id); if (el) el.classList.add('hidden'); });
+      ['sources-modal', 'layers-modal', 'sim-modal', 'app-settings-modal', 'about-modal'].forEach((id) => { const el = $(id); if (el) el.classList.add('hidden'); });
       $('sim-dir-drawer')?.classList.add('hidden');
       $('alerts-dropdown')?.classList.add('hidden');
       closeRecPreviewModal();
@@ -5129,7 +5452,7 @@ function wireUi() {
       }
       return;
     }
-    if (typing) return;
+    if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === ' ') {
       e.preventDefault();
       togglePlay();
@@ -5138,6 +5461,7 @@ function wireUi() {
       state.playing = false;
       if ($('btn-play')) $('btn-play').textContent = '▶';
       if ($('fb-play')) $('fb-play').textContent = '▶';
+      if (state.profile === 'researcher') state.forecastHour = null;
       state.frameIdx = (state.frameIdx + 1) % state.frames.length;
       $('scrubber').value = String(state.frameIdx);
       updateTimeReadout();
@@ -5147,10 +5471,20 @@ function wireUi() {
       state.playing = false;
       if ($('btn-play')) $('btn-play').textContent = '▶';
       if ($('fb-play')) $('fb-play').textContent = '▶';
+      if (state.profile === 'researcher') state.forecastHour = null;
       state.frameIdx = (state.frameIdx - 1 + state.frames.length) % state.frames.length;
       $('scrubber').value = String(state.frameIdx);
       updateTimeReadout();
       renderFloodCanvas(true);
+    } else if (state.profile === 'researcher') {
+      const k = e.key.toLowerCase();
+      if (k === 'v') { setTool(null); }
+      else if (k === 'b') { setTool('pick'); }
+      else if (k === 'l') { setTool('bund'); }
+      else if (k === 'p') { setTool('pond'); }
+      else if (k === 'm') { setTool('floodpin'); }
+      else if (k === 'i') { setTool('inspect'); }
+      else if (k === 'x') { setTool('xsection'); }
     }
   });
 
@@ -5182,6 +5516,7 @@ function wireUi() {
   $('scrubber').addEventListener('input', (e) => {
     state.playing = false;
     $('btn-play').textContent = '▶';
+    if (state.profile === 'researcher') state.forecastHour = null;
     state.frameIdx = parseInt(e.target.value, 10) || 0;
     updateTimeReadout();
     if (state.xsecPts.length === 2) renderCrossSectionInspector();
@@ -5189,13 +5524,26 @@ function wireUi() {
     renderFloodCanvas(true);
   });
 
-  $('btn-iv-undo').addEventListener('click', () => { state.interventions.splice(-4, 4); updateInterventionBar(); renderFloodCanvas(false); });
+  $('btn-iv-undo').addEventListener('click', () => {
+    if (Array.isArray(state.interventionStrokes) && state.interventionStrokes.length > 0) {
+      state.interventionStrokes.pop();
+      rebuildInterventionsFromStrokes();
+    } else if (state.interventions.length > 0) {
+      state.interventions.pop();
+    }
+    state.lastBundCell = null;
+    state.staticVectorsDirty = true;
+    updateInterventionBar();
+    renderFloodCanvas(true);
+  });
   $('btn-iv-clear').addEventListener('click', () => {
+    state.interventionStrokes = [];
     state.interventions = [];
     state.baselineInterventions = [];
     state.lastBundCell = null;
+    state.staticVectorsDirty = true;
     updateInterventionBar();
-    renderFloodCanvas(false);
+    renderFloodCanvas(true);
   });
   if ($('btn-iv-breach')) {
     $('btn-iv-breach').addEventListener('click', () => {
@@ -5211,7 +5559,10 @@ function wireUi() {
   if ($('btn-fp-clear')) {
     $('btn-fp-clear').addEventListener('click', () => {
       state.observedGauges = [];
+      state.staticVectorsDirty = true;
       updateFloodPinBar();
+      updateFloodPinsLayer();
+      renderScenarioObjects();
       showToast('Cleared observed flood pins.');
     });
   }
@@ -7449,7 +7800,6 @@ async function openSavedItem(id) {
     if (map && cfg.center) {
       map.flyTo({ center: [cfg.center.lon, cfg.center.lat], zoom: cfg.zoom || 11.4, duration: 700 });
     }
-    $('saved-sims-modal')?.classList.add('hidden');
     if (item.kind === 'simulation' && item.result?.grid && item.result?.framesBuf) {
       const frames = decodeFramesBin(item.result.framesBuf);
       if (frames.length) {
@@ -7739,6 +8089,82 @@ function updateStormDrainGridStatus() {
   }
 }
 
+function renderSimHyetoPreview() {
+  const svg = $('sim-hyeto-preview');
+  if (!svg) return;
+  const W = 360;
+  const H = 64;
+  const padL = 28;
+  const padR = 8;
+  const padT = 8;
+  const padB = 16;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const stops = normalizeStormStops(state.draftStormStops);
+  if (stops.length === 0) {
+    svg.innerHTML = `<text x="${W / 2}" y="${H / 2 + 4}" text-anchor="middle" font-size="11" fill="var(--ink-3, #64748b)">No custom keyframes — using Live Forecast rain</text>`;
+    return;
+  }
+  const totalMin = Math.max(1, ...stops.map((s) => s.end_min));
+  const maxRain = Math.max(20, ...stops.map((s) => s.rain_mm_hr));
+  let bars = '';
+  for (const s of stops) {
+    const x = padL + (s.start_min / totalMin) * plotW;
+    const w = Math.max(2, ((s.end_min - s.start_min) / totalMin) * plotW);
+    const h = (s.rain_mm_hr / maxRain) * plotH;
+    const y = padT + (plotH - h);
+    bars += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${Math.max(1, h).toFixed(1)}" fill="${s.rain_mm_hr > 0 ? 'rgba(2,132,199,0.68)' : 'rgba(148,163,184,0.2)'}" stroke="rgba(2,132,199,0.85)" stroke-width="0.6" />`;
+  }
+  const midMin = Math.round(totalMin / 2);
+  svg.innerHTML = `
+    <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="var(--hud-border, #cbd5e1)" stroke-width="1" />
+    <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="var(--hud-border, #cbd5e1)" stroke-width="1" />
+    ${bars}
+    <text x="${padL - 4}" y="${padT + 8}" text-anchor="end" font-size="9" fill="var(--ink-3, #64748b)">${Math.round(maxRain)}</text>
+    <text x="${padL - 4}" y="${padT + plotH}" text-anchor="end" font-size="9" fill="var(--ink-3, #64748b)">0</text>
+    <text x="${padL}" y="${H - 3}" text-anchor="start" font-size="9" fill="var(--ink-3, #64748b)">0m</text>
+    <text x="${padL + plotW / 2}" y="${H - 3}" text-anchor="middle" font-size="9" fill="var(--ink-3, #64748b)">${midMin}m</text>
+    <text x="${W - padR}" y="${H - 3}" text-anchor="end" font-size="9" fill="var(--ink-3, #64748b)">${Math.round(totalMin)}m</text>
+  `;
+}
+
+function renderSimStormStopsEditor() {
+  const list = $('sim-storm-stops-list');
+  if (!list) return;
+  const stops = Array.isArray(state.draftStormStops) ? state.draftStormStops : [];
+  if (stops.length === 0) {
+    list.innerHTML = '<div style="font-size:11px;color:var(--ink-3);padding:4px 2px;">Click a preset above or "+ Add Stop" to schedule dry lead-in, rain bursts, and dry recession.</div>';
+    renderSimHyetoPreview();
+    return;
+  }
+  list.innerHTML = stops.map((s, idx) => `
+    <div class="storm-stop-row" data-stop-idx="${idx}">
+      <input type="number" class="ctl-select stop-start" min="0" max="10080" step="5" value="${Number(s.start_min) || 0}" aria-label="Start minutes" />
+      <input type="number" class="ctl-select stop-end" min="1" max="10080" step="5" value="${Number(s.end_min) || 60}" aria-label="End minutes" />
+      <input type="number" class="ctl-select stop-rain" min="0" max="1000" step="5" value="${Number(s.rain_mm_hr) || 0}" aria-label="Rain mm per hr" />
+      <button type="button" class="btn btn-xs stop-rm" aria-label="Remove stop">×</button>
+    </div>
+  `).join('');
+  list.querySelectorAll('.storm-stop-row').forEach((row) => {
+    const idx = parseInt(row.dataset.stopIdx, 10);
+    const syncRow = () => {
+      if (!state.draftStormStops[idx]) return;
+      state.draftStormStops[idx].start_min = Math.max(0, parseFloat(row.querySelector('.stop-start').value) || 0);
+      state.draftStormStops[idx].end_min = Math.max(1, parseFloat(row.querySelector('.stop-end').value) || 1);
+      state.draftStormStops[idx].rain_mm_hr = Math.min(1000, Math.max(0, parseFloat(row.querySelector('.stop-rain').value) || 0));
+      renderSimHyetoPreview();
+    };
+    row.querySelector('.stop-start')?.addEventListener('input', syncRow);
+    row.querySelector('.stop-end')?.addEventListener('input', syncRow);
+    row.querySelector('.stop-rain')?.addEventListener('input', syncRow);
+    row.querySelector('.stop-rm')?.addEventListener('click', () => {
+      state.draftStormStops.splice(idx, 1);
+      renderSimStormStopsEditor();
+    });
+  });
+  renderSimHyetoPreview();
+}
+
 function populateSimModal() {
   const sc = state.simConfig;
   switchSimTab(sc.mode || 'forecast');
@@ -7777,6 +8203,8 @@ function populateSimModal() {
   $('sim-boundary').value = sc.boundary;
   $('sim-manning').value = String(sc.manningN);
   $('sim-wind').value = String(sc.windX);
+  state.draftStormStops = Array.isArray(sc.stormStops) ? sc.stormStops.map((s) => ({ ...s })) : [];
+  renderSimStormStopsEditor();
   renderServerContextBox();
 }
 
@@ -7817,9 +8245,11 @@ function applySimModalDraft(shouldRun = false) {
   sc.boundary = $('sim-boundary').value;
   sc.manningN = parseFloat($('sim-manning').value) || 0.035;
   sc.windX = parseFloat($('sim-wind').value) || 0;
+  sc.stormStops = normalizeStormStops(state.draftStormStops);
   saveUserPrefs({ simConfig: sc });
   $('sim-modal').classList.add('hidden');
   updateSimDraftSummary();
+  renderTimelineRainSparkline();
 
   let runCompare = false;
   if (sc.mode === 'stress' && sc.stressPadM > 0 && state.grid) {

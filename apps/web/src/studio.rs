@@ -309,6 +309,14 @@ fn StudioShell() -> Element {
                     }
                 }
 
+                div { id: "scenario-objects-wrap", class: "scenario-objects hidden",
+                    div { class: "sec-head",
+                        span { class: "sec-title", "Scenario Objects" }
+                        span { id: "scenario-objects-count", class: "field-val", "0" }
+                    }
+                    div { id: "scenario-objects-list", class: "scenario-objects-list" }
+                }
+
                 div { class: "cta-stack",
                     button { id: "btn-run", class: "btn primary", "Run Simulation" }
                     button { id: "btn-storm-test", class: "btn", title: "Run a 100-yr design thunderstorm (220 mm/hr) to stress-test drainage or levees", "Test 100-yr Storm" }
@@ -488,8 +496,11 @@ fn StudioShell() -> Element {
                 input { id: "speed-slider", class: "speed-slider", r#type: "range", min: "0.25", max: "5", step: "0.25", value: "1", "aria-label": "Playback speed" }
                 span { id: "btn-speed", class: "speed-val", "1x" }
             }
-            span { id: "time-readout", class: "time-readout", "00:00 / 06:00" }
-            input { id: "scrubber", class: "scrubber", r#type: "range", min: "0", max: "47", value: "0" }
+            span { id: "time-readout", class: "time-readout", "+00:00 / 06:00" }
+            div { class: "scrubber-wrap",
+                svg { id: "timeline-rain-svg", class: "timeline-rain-svg", view_box: "0 0 200 18", preserve_aspect_ratio: "none", "aria-hidden": "true" }
+                input { id: "scrubber", class: "scrubber", r#type: "range", min: "0", max: "47", value: "0" }
+            }
         }
 
         // Adaptive Multi-Day / Interval Forecast Timeline
@@ -681,6 +692,26 @@ fn StudioShell() -> Element {
                             div { class: "sec-title", "Server Context & MJO Regime" }
                             div { id: "sim-context-info", class: "context-box", "No regional server context loaded. Using custom/live studio parameters." }
                         }
+                    }
+                    div { class: "storm-sched-box",
+                        div { class: "sec-head",
+                            span { class: "sec-title", "Storm Schedule (Keyframes)" }
+                            button { id: "btn-storm-stop-add", class: "btn btn-xs", r#type: "button", "+ Add Stop" }
+                        }
+                        div { class: "storm-preset-pills",
+                            button { class: "btn btn-xs storm-preset-btn", r#type: "button", "data-storm-preset": "burst", "Dry → Burst → Drain" }
+                            button { class: "btn btn-xs storm-preset-btn", r#type: "button", "data-storm-preset": "forecast-6h", "Forecast QPF (Next 6h)" }
+                            button { class: "btn btn-xs storm-preset-btn", r#type: "button", "data-storm-preset": "storm-100yr", "100-yr Storm" }
+                            button { class: "btn btn-xs storm-preset-btn", r#type: "button", "data-storm-preset": "off", "Clear Schedule" }
+                        }
+                        svg { id: "sim-hyeto-preview", class: "hyeto-preview-svg", view_box: "0 0 360 64", "aria-label": "Storm hyetograph preview" }
+                        div { class: "storm-stops-head",
+                            span { "Start (min)" }
+                            span { "End (min)" }
+                            span { "Rain (mm/hr)" }
+                            span { "" }
+                        }
+                        div { id: "sim-storm-stops-list", class: "storm-stops-list" }
                     }
                 }
                 div { id: "sim-tab-stress", class: "sim-tab-pane hidden",
@@ -947,35 +978,6 @@ fn StudioShell() -> Element {
                 div { class: "modal-foot",
                     span { style: "font-size:11px;color:var(--ink-3)", "Recorded locally in your browser." }
                     a { id: "btn-rec-download", class: "btn primary", style: "text-decoration:none", download: "arus-recording.mp4", "Download Video" }
-                }
-            }
-        }
-        // Saved Configs & Completed Simulations Modal (Browser IndexedDB)
-        div { id: "saved-sims-modal", class: "modal-backdrop hidden", role: "dialog", "aria-modal": "true",
-            div { class: "hud modal-card",
-                div { class: "inspector-head",
-                    span { class: "inspector-title", "Saved Configs & Simulations" }
-                    button { id: "btn-saved-close", class: "btn btn-xs", "aria-label": "Close", "×" }
-                }
-                div { class: "modal-body", style: "display:flex;flex-direction:column;gap:12px",
-                    div { style: "display:flex;gap:8px;flex-wrap:wrap;align-items:center",
-                        input {
-                            id: "save-sim-name",
-                            class: "ctl-select",
-                            r#type: "text",
-                            placeholder: "Scenario name (optional)…",
-                            style: "flex:1;min-width:180px",
-                        }
-                        button { id: "btn-save-config", class: "btn", title: "Save setup parameters, location, and edits only (no result frames)", "Save Config" }
-                        button { id: "btn-save-sim", class: "btn primary", title: "Save setup plus full flood result so reopening needs zero re-solving", "Save Simulation" }
-                    }
-                    div { id: "saved-sims-hint", style: "font-size:11px;color:var(--ink-3)",
-                        "Stored locally in your browser (IndexedDB). Reopening a saved simulation loads its flood frames immediately without re-solving."
-                    }
-                    div { id: "saved-sims-list", class: "saved-sims-list" }
-                }
-                div { class: "modal-foot",
-                    span { id: "saved-sims-summary", style: "font-size:11px;color:var(--ink-3)", "0 saved items" }
                 }
             }
         }
