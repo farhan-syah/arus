@@ -27,11 +27,13 @@ Unknown fields produce errors instead of silently changing collection behaviour.
 | Connector | Collected content | Limitation |
 | --- | --- | --- |
 | `data_gov_weather` | Official categorical forecasts or warnings | These products do not provide quantitative rainfall forcing |
-| `open_meteo_forecast` | Point-based numerical precipitation forecasts | Retrieval time does not establish model initialization or publication time |
+| `open_meteo_forecast` | Point-based single- or multi-model hourly precipitation and soil moisture (`models`, `past_days`) | Retrieval time does not establish model initialization or publication time |
+| `open_meteo_marine` | Hourly coastal wave height, `sea_level_height_msl`, and surface currents | Coarse coastal grid (~5–8 km); nearshore surge needs local bathymetry and tide-gauge checks |
+| `open_meteo_flood` | Daily GloFAS ensemble river discharge (`m³/s`) | 5 km river routing cannot resolve small urban drains without calibration |
 | `open_meteo_single_run` | Requested initialization-specific forecast | Historical publication time and event completeness require separate evidence |
 | `open_meteo_history` | Stitched model forecast history | This product cannot establish an original full issued forecast |
 | `cdse_catalogue` | Sentinel-1 scene metadata | Discovery does not download imagery or detect flooding |
-| `catalog_only` | Source metadata only | Automatic retrieval remains unavailable |
+| `catalog_only` | Source metadata only (includes commercial-safe NWP catalog entries `ecmwf-open-data`, `noaa-gefs-aws`, `dwd-icon-open-data`) | Automatic retrieval remains unavailable |
 
 Registration, public map viewing, and provider requests remain distinct access classes.
 No credentialed, purchased, restricted, or undocumented numerical feed is assumed available.

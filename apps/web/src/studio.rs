@@ -470,6 +470,12 @@ fn StudioShell() -> Element {
                     span { id: "ov-shelters-count", class: "ov-count", "" }
                 }
                 label { class: "ov-toggle",
+                    input { id: "ov-flash-flood", r#type: "checkbox", checked: true }
+                    span { class: "ffr-swatch" }
+                    span { "Flash Flood Alerts" }
+                    span { id: "ov-flash-flood-count", class: "ov-count", "" }
+                }
+                label { class: "ov-toggle",
                     input { id: "ov-weather", r#type: "checkbox" }
                     span { class: "weather-swatch" }
                     span { "Rain & Wind" }
@@ -499,7 +505,8 @@ fn StudioShell() -> Element {
             div { id: "sv-coords", class: "sv-coords", title: "Click to copy coordinates", "" }
             div { id: "sv-summary", class: "sv-summary", "" }
             div { id: "sv-stats", class: "mini-stats" }
-            div { class: "sv-actions",
+            div { id: "sv-river-gauge", class: "sv-river-gauge hidden" }
+            div { id: "sv-actions", class: "sv-actions",
                 label { class: "sv-ffe",
                     span { "Floor height" }
                     select { id: "sv-ffe-select", class: "ctl-select",
@@ -564,7 +571,9 @@ fn StudioShell() -> Element {
                     div { id: "fb-callout", class: "fb-callout", "Thu 26 · 08:00 MYT" }
                 }
                 div { id: "fb-track", class: "fb-track", role: "slider", "aria-label": "Forecast timeline",
+                    div { id: "fb-past-shade", class: "fb-past-shade hidden" }
                     div { id: "fb-fill", class: "fb-fill" }
+                    div { id: "fb-now-line", class: "fb-now-line hidden", title: "Current time" }
                 }
                 div { id: "fb-segments", class: "fb-segments" }
             }

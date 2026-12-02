@@ -515,6 +515,8 @@ class PinDropControl {
   map.addControl(new maplibregl.ScaleControl({ maxWidth: 110, unit: 'metric' }), 'bottom-left');
   map.addControl(new PinDropControl(), 'top-right');
   map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
+  // Prefetch relief-center shelters immediately in parallel with basemap tile load.
+  loadAndRenderShelters();
 
   let fellBack = false;
   map.on('error', (e) => {
@@ -579,6 +581,18 @@ class PinDropControl {
     renderSecondaryLiveOverlays(false);
     updateFrameTelemetry();
     updateLiveMetrics();
+    try {
+      const c = map.getCenter();
+      const z = map.getZoom();
+      if (c && Number.isFinite(c.lat) && Number.isFinite(c.lng) && Number.isFinite(z)) {
+        const u = new URL(window.location.href);
+        u.searchParams.set('lat', c.lat.toFixed(4));
+        u.searchParams.set('lon', c.lng.toFixed(4));
+        u.searchParams.set('zoom', z.toFixed(2));
+        u.searchParams.delete('z');
+        window.history.replaceState(null, '', u.pathname + u.search + u.hash);
+      }
+    } catch (_) {}
   });
   map.on('zoomend', () => updateBeaconsForZoom());
 }
@@ -2021,7 +2035,7 @@ function renderFloodCanvas(forceRaster) {
 
 function updateFloodPinsLayer() {
   if (!map || !map.getSource('arus-flood-pins')) return;
-  const pins = Array.isArray(state.observedGauges) ? state.observedGauges : [];
+  const pins = (state.profile === 'researcher' && Array.isArray(state.observedGauges)) ? state.observedGauges : [];
   const features = pins
     .filter((p) => Number.isFinite(p.lon) && Number.isFinite(p.lat))
     .map((p, idx) => ({
@@ -2450,20 +2464,71 @@ function renderSiteVerdict(isFrameTick = false) {
   const recInfo = computeRecessionSummary(idx, env.threshold_m || 0.15, frames);
 
   let lvl = 'low';
+  const targetMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : Date.now();
+  const obsRain = (typeof sampleObservedRainAt === 'function') ? sampleObservedRainAt(lon, lat, targetMs) : null;
+  const globalRain = (typeof sampleGlobalRainMmHr === 'function')
+    ? sampleGlobalRainMmHr(lon, lat)
+    : null;
+  const pointRain = (obsRain !== null && Number.isFinite(obsRain))
+    ? obsRain
+    : ((globalRain !== null && Number.isFinite(globalRain))
+        ? globalRain
+        : samplePointRainMmHr(hit.rainGrid, grid.metadata.wgs84_bounds, lon, lat));
+  const activeFfr = (typeof findActiveFlashFloodAlertAt === 'function')
+    ? findActiveFlashFloodAlertAt(lon, lat)
+    : null;
+  const pointFfi = activeFfr
+    ? activeFfr.peakFfi
+    : ((typeof sampleFlashFloodIndex === 'function') ? sampleFlashFloodIndex(lon, lat) : null);
+  const ff1Hit = (typeof sampleFf1DepthAt === 'function') ? sampleFf1DepthAt(lon, lat, targetMs) : null;
+  const ff1DepthM = ff1Hit ? ff1Hit.depthM : 0;
+  const locCtx = (typeof classifyPinLocationContext === 'function') ? classifyPinLocationContext(lon, lat) : { kind: 'land', featureName: '' };
+
+  // Unified CF1 = combined physical water (F1 river + FF1 30m pluvial)
+  const cf1DepthM = Math.max(rawNowM, ff1DepthM);
+  const cf1PeakM = Math.max(rawPeakM, ff1DepthM);
+  const cf1NetM = Math.max(0, cf1PeakM - ffeM);
+  const contributors = [];
+  if (rawPeakM >= cut) contributors.push(`F1 River (${fmtDepth(rawPeakM, 2)})`);
+  if (ff1DepthM >= cut) contributors.push(`FF1 30m Pluvial (${fmtDepth(ff1DepthM, 2)})`);
+  if (obsRain !== null && obsRain >= 5.0) contributors.push(`R1 Obs (${fmtRain(obsRain, 1)})`);
+  else if (pointRain >= 5.0) contributors.push(`QPF Rain (${fmtRain(pointRain, 1)})`);
+  if (ff1Hit && Number.isFinite(ff1Hit.s1Sat)) contributors.push(`S1 Soil ${Math.round(ff1Hit.s1Sat * 100)}%`);
+  if (activeFfr && ff1DepthM < cut) contributors.push(`FFA1 ${activeFfr.tier === 'warning' ? 'Warning' : 'Watch'}`);
+  const contribText = contributors.length ? contributors.join(' · ') : 'None (Clear)';
+
   let label = 'NO FLOODING';
   let msg = `Below ${Math.round(cut * 100)} cm flood cutoff for your ${fmtDepth(ffeM, 1)} floor. No flooding modelled within the forecast period — check official local warnings and ground conditions.`;
-  if (netM >= 0.30) {
+  if (locCtx.kind === 'waterway' || locCtx.kind === 'river') {
+    const wwTitle = locCtx.featureName || (locCtx.kind === 'river' ? 'River Channel' : 'Waterway / Drain');
+    lvl = cf1PeakM >= 0.30 ? 'danger' : (cf1PeakM >= cut || activeFfr ? 'moderate' : 'low');
+    label = locCtx.kind === 'river' ? 'RIVER CHANNEL' : 'WATERWAY';
+    msg = `${wwTitle}: modelled overbank depth ${cf1PeakM >= cut ? fmtDepth(cf1PeakM, 2) : '< 15 cm'}${pointRain >= 2.0 ? ` under ${fmtRain(pointRain, 1)} rainfall` : ''}. Monitor river level and stay clear of banks.`;
+  } else if (cf1NetM >= 0.30) {
     lvl = 'danger';
-    label = 'FLOOD EXPECTED';
-    msg = `Reaches ${fmtDepth(netM, 2)} above floor (${fmtDepth(rawPeakM, 2)} ground). Move cars to high ground, do not drive through floodwater, and prepare to evacuate. ${recInfo.receded ? recInfo.label : 'Water persists through forecast end'}.`;
-  } else if (netM >= 0.15) {
+    label = (rawPeakM >= cut && ff1DepthM >= cut) ? 'COMPOUND FLOOD (CF1)' : (ff1DepthM >= cut ? 'FLASH FLOOD (CF1)' : 'FLOOD EXPECTED');
+    msg = `CF1 reaches ${fmtDepth(cf1NetM, 2)} above floor (${fmtDepth(cf1PeakM, 2)} ground). Move cars to high ground and do not drive through floodwater.`;
+  } else if (cf1NetM >= 0.15) {
     lvl = 'moderate';
-    label = 'WATCH · MOVE CARS';
-    msg = `Reaches ${fmtDepth(netM, 2)} above floor (${fmtDepth(rawPeakM, 2)} ground — car floor height). Move parked vehicles and monitor official alerts. ${recInfo.receded ? recInfo.label : 'Standing water persists'}.`;
-  } else if (netM >= cut) {
+    label = ff1DepthM >= cut ? 'FLASH PONDING (CF1)' : 'WATCH · MOVE CARS';
+    msg = `CF1 reaches ${fmtDepth(cf1NetM, 2)} above floor (${fmtDepth(cf1PeakM, 2)} ground — car floor height). Move parked vehicles and monitor official alerts.`;
+  } else if (cf1NetM >= cut) {
     lvl = 'moderate';
     label = 'WATCH';
-    msg = `Shallow ponding up to ${fmtDepth(netM, 2)} above floor (${fmtDepth(rawPeakM, 2)} ground). Avoid low driveways and monitor official alerts.`;
+    msg = `Shallow ponding up to ${fmtDepth(cf1NetM, 2)} above floor (${fmtDepth(cf1PeakM, 2)} ground). Avoid low driveways and monitor official alerts.`;
+  } else if (activeFfr && activeFfr.tier === 'warning') {
+    lvl = 'danger';
+    label = 'FLASH FLOOD WARNING';
+    msg = `River/catchment depth < ${Math.round(cut * 100)} cm, but convective Flash Flood Warning (${fmtRain(activeFfr.peakMmHr, 1)}) is active here. Expect rapid street and drain ponding.`;
+  } else if (activeFfr || (pointFfi !== null && pointFfi >= 0.8)) {
+    lvl = 'moderate';
+    label = 'FLASH FLOOD WATCH';
+    const rateTxt = activeFfr ? fmtRain(activeFfr.peakMmHr, 1) : fmtRain(pointRain, 1);
+    msg = `River/catchment depth < ${Math.round(cut * 100)} cm, but convective Flash Flood Watch (${rateTxt}) is active here. Avoid low-lying roads and underpasses.`;
+  } else if (pointRain >= 5.0) {
+    lvl = 'low';
+    label = 'HEAVY RAIN';
+    msg = `Heavy rainfall (${fmtRain(pointRain, 1)}) with modelled depth below ${Math.round(cut * 100)} cm. Watch for localized street runoff.`;
   }
 
   $('sv-badge').className = `lm-badge ${lvl}`;
@@ -2501,19 +2566,123 @@ function renderSiteVerdict(isFrameTick = false) {
   const peakDisp = isFlooded ? fmtDepth(rawPeakM, 2) : `< ${Math.round(cut * 100)} cm`;
   const padBtn = $('btn-sv-raise');
   if (padBtn) padBtn.style.display = state.profile === 'public' ? 'none' : '';
-  const globalRain = (typeof sampleGlobalRainMmHr === 'function')
-    ? sampleGlobalRainMmHr(lon, lat)
-    : null;
-  const pointRain = (globalRain !== null && Number.isFinite(globalRain))
-    ? globalRain
-    : samplePointRainMmHr(hit.rainGrid, grid.metadata.wgs84_bounds, lon, lat);
-  $('sv-stats').innerHTML = `
-    <div class="mini-stat"><div class="mini-k">Current Depth</div><div class="mini-v">${nowDisp}</div></div>
-    <div class="mini-stat"><div class="mini-k">Peak (5d)</div><div class="mini-v">${peakDisp}</div></div>
-    <div class="mini-stat"><div class="mini-k">Above Floor</div><div class="mini-v">${fmtDepth(netM, 2)}</div></div>
-    <div class="mini-stat"><div class="mini-k">Recession</div><div class="mini-v">${isFlooded ? recInfo.label : 'Dry'}</div></div>
-    <div class="mini-stat mini-stat-wide"><div class="mini-k">Rainfall</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
-  `;
+  const statusDisp = isFlooded
+    ? recInfo.label
+    : (activeFfr ? (activeFfr.tier === 'warning' ? 'Flash Risk' : 'Watch') : (pointRain >= 2.0 ? 'Raining' : 'Clear'));
+  const isFfrOnly = !isFlooded && ff1DepthM < cut && Boolean(activeFfr || (pointFfi !== null && pointFfi >= 0.8));
+  const svActionsEl = $('sv-actions');
+  const svRiverGaugeEl = $('sv-river-gauge');
+  if (locCtx.kind === 'waterway' || locCtx.kind === 'river') {
+    const wwType = locCtx.kind === 'river' ? 'River' : 'Waterway';
+    const wwName = locCtx.featureName || wwType;
+    if (svActionsEl) svActionsEl.classList.add('hidden');
+    if (svRiverGaugeEl) {
+      // Map modelled overbank depth (0..1.5 m) across 4 zones: Normal (0..0.15), Alert (0.15..0.50), Warning (0.50..1.00), Danger (1.00..1.50+)
+      const d = Math.max(0, cf1DepthM);
+      let pct, stLabel, stColor;
+      if (d < 0.15) {
+        pct = 4 + (d / 0.15) * 21;
+        stLabel = 'Normal';
+        stColor = '#16a34a';
+      } else if (d < 0.50) {
+        pct = 25 + ((d - 0.15) / 0.35) * 25;
+        stLabel = 'Alert';
+        stColor = '#ca8a04';
+      } else if (d < 1.00) {
+        pct = 50 + ((d - 0.50) / 0.50) * 25;
+        stLabel = 'Warning';
+        stColor = '#ea580c';
+      } else {
+        pct = Math.min(97, 75 + ((d - 1.00) / 0.60) * 22);
+        stLabel = 'Danger';
+        stColor = '#dc2626';
+      }
+      const lvlTxt = d >= 0.01 ? `${fmtDepth(d, 2)} overbank` : 'In-channel';
+      svRiverGaugeEl.innerHTML = `
+        <div class="sv-rg-head">
+          <span class="sv-rg-label">Channel Level</span>
+          <span class="sv-rg-now" style="color:${stColor}">${stLabel} · ${lvlTxt}</span>
+        </div>
+        <div class="sv-rg-track" aria-label="River level gauge: ${stLabel}">
+          <span class="sv-rg-seg"></span>
+          <span class="sv-rg-seg"></span>
+          <span class="sv-rg-seg"></span>
+          <span class="sv-rg-seg"></span>
+          <span class="sv-rg-ptr" style="left:${pct.toFixed(1)}%" title="Current: ${stLabel} (${lvlTxt})"></span>
+        </div>
+        <div class="sv-rg-ticks">
+          <span>Normal</span>
+          <span>Alert</span>
+          <span>Warning</span>
+          <span>Danger</span>
+        </div>
+      `;
+      svRiverGaugeEl.classList.remove('hidden');
+    }
+    $('sv-stats').innerHTML = `
+      <div class="mini-stat"><div class="mini-k">Feature</div><div class="mini-v">${_escShelter(wwName)}</div></div>
+      <div class="mini-stat"><div class="mini-k">CF1 Depth</div><div class="mini-v">${cf1DepthM >= cut ? fmtDepth(cf1DepthM, 2) : '< 15 cm'}</div></div>
+      <div class="mini-stat"><div class="mini-k">Peak (5d)</div><div class="mini-v">${cf1PeakM >= cut ? fmtDepth(cf1PeakM, 2) : '< 15 cm'}</div></div>
+      <div class="mini-stat"><div class="mini-k">${obsRain !== null ? 'R1 Rain (Obs)' : 'Rainfall'}</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
+      <div class="mini-stat mini-stat-wide"><div class="mini-k">Drivers</div><div class="mini-v">${_escShelter(contribText)}</div></div>
+    `;
+  } else {
+    if (svActionsEl) svActionsEl.classList.remove('hidden');
+    if (svRiverGaugeEl) svRiverGaugeEl.classList.add('hidden');
+  }
+  if (locCtx.kind === 'waterway' || locCtx.kind === 'river') {
+    // stats already rendered above
+  } else if (cf1PeakM >= cut) {
+    const cf1Disp = cf1DepthM >= 0.01 ? fmtDepth(cf1DepthM, 2) : fmtDepth(cf1PeakM, 2);
+    const s1Txt = (ff1Hit && Number.isFinite(ff1Hit.s1Sat)) ? `${Math.round(ff1Hit.s1Sat * 100)}% (API ${Math.round(ff1Hit.s1ApiMm || 0)} mm)` : statusDisp;
+    $('sv-stats').innerHTML = `
+      <div class="mini-stat"><div class="mini-k">CF1 Depth</div><div class="mini-v" style="color:${lvl === 'danger' ? '#dc2626' : '#d97706'}">${cf1Disp}</div></div>
+      <div class="mini-stat"><div class="mini-k">Above Floor</div><div class="mini-v">${fmtDepth(cf1NetM, 2)}</div></div>
+      <div class="mini-stat"><div class="mini-k">${obsRain !== null ? 'R1 Rain (Obs)' : 'Rainfall'}</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
+      <div class="mini-stat"><div class="mini-k">${ff1Hit ? 'Soil (S1)' : 'Status'}</div><div class="mini-v">${s1Txt}</div></div>
+      <div class="mini-stat mini-stat-wide"><div class="mini-k">CF1 Drivers</div><div class="mini-v">${_escShelter(contribText)}</div></div>
+    `;
+  } else if (isFfrOnly) {
+    const ffrColor = (activeFfr?.tier === 'warning' || (pointFfi || 0) >= 1.2) ? '#dc2626' : '#d97706';
+    const ffrTier = (activeFfr?.tier === 'warning' || (pointFfi || 0) >= 1.2) ? 'Warning' : 'Watch';
+    const p3hDisp = activeFfr && Number.isFinite(activeFfr.peakP3h) ? `${activeFfr.peakP3h.toFixed(0)} mm` : '—';
+    const radDisp = activeFfr && Number.isFinite(activeFfr.radiusKm) ? `~${Math.round(activeFfr.radiusKm)} km` : 'Local';
+    $('sv-stats').innerHTML = `
+      <div class="mini-stat"><div class="mini-k">FFA1 Alert</div><div class="mini-v" style="color:${ffrColor}">${ffrTier} · FFI ${(pointFfi || 0).toFixed(1)}</div></div>
+      <div class="mini-stat"><div class="mini-k">${obsRain !== null ? 'R1 Rain (Obs)' : 'Rainfall'}</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
+      <div class="mini-stat"><div class="mini-k">3h Total</div><div class="mini-v">${p3hDisp}</div></div>
+      <div class="mini-stat"><div class="mini-k">Alert Radius</div><div class="mini-v">${radDisp}</div></div>
+      <div class="mini-stat mini-stat-wide"><div class="mini-k">Drivers</div><div class="mini-v">${_escShelter(contribText)}</div></div>
+    `;
+  } else {
+    $('sv-stats').innerHTML = `
+      <div class="mini-stat"><div class="mini-k">CF1 Depth</div><div class="mini-v">${nowDisp}</div></div>
+      <div class="mini-stat"><div class="mini-k">Peak (5d)</div><div class="mini-v">${peakDisp}</div></div>
+      <div class="mini-stat"><div class="mini-k">${obsRain !== null ? 'R1 Rain (Obs)' : 'Rainfall'}</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
+      <div class="mini-stat"><div class="mini-k">Status</div><div class="mini-v">${statusDisp}</div></div>
+      <div class="mini-stat mini-stat-wide"><div class="mini-k">Drivers</div><div class="mini-v">${_escShelter(contribText)}</div></div>
+    `;
+  }
+}
+
+function classifyPinLocationContext(lon, lat) {
+  if (!map) return { kind: 'land', featureName: '' };
+  try {
+    const pt = map.project([lon, lat]);
+    const feats = map.queryRenderedFeatures([[pt.x - 6, pt.y - 6], [pt.x + 6, pt.y + 6]]);
+    for (const f of feats) {
+      const sl = String(f.sourceLayer || '').toLowerCase();
+      const cls = String(f.properties?.class || '').toLowerCase();
+      const nm = String(f.properties?.name || f.properties?.name_en || '').trim();
+      if (sl === 'waterway') {
+        return { kind: cls === 'river' ? 'river' : 'waterway', featureName: nm };
+      }
+      if (sl === 'water' && (cls === 'river' || cls === 'canal' || cls === 'stream')) {
+        return { kind: cls === 'river' ? 'river' : 'waterway', featureName: nm };
+      }
+    }
+  } catch (_) {}
+  return { kind: 'land', featureName: '' };
 }
 
 function renderHydrographInspector() {
@@ -3181,9 +3350,13 @@ function applyLoadedSimulation(grid, frames, runId, engineLabel, framesBuf = nul
   if (!state.userOverrideCutoff && grid?.metadata?.dx_m) {
     state.displayPrefs.depthCutoffM = grid.metadata.dx_m >= 300 ? 0.15 : 0.08;
   }
+  const nowFrameIdx = state.frames.findIndex((f) => (f?.time_s || 0) >= -1800);
   state.frameIdx = state.playing
     ? Math.min(Math.floor(state.frames.length * 0.72), state.frames.length - 1)
-    : 0;
+    : (nowFrameIdx >= 0 ? nowFrameIdx : 0);
+  if (state.profile !== 'researcher' && state.spanHours > 0) {
+    state.forecastHour = Math.round((state.frames[state.frameIdx]?.time_s || 0) / 3600);
+  }
   rebuildBoundaryCellMask();
   seedParticles();
   ensureMapLayers();
@@ -3337,11 +3510,19 @@ async function tryLoadPrecomputedLive(basinId) {
     state.liveOverlays.set(basinId, { grid, frames, rainGrid: primaryRain, lastKey: '', dx_m, tier });
     // Pre-computed Live caches span 5 days (120 hours) from the latest forecast cycle
     state.spanHours = 120;
+    const replayMs = (() => {
+      const iso = new URLSearchParams(window.location.search).get('as_of') || wxAnim?.meta?.replay_now_utc;
+      const p = iso ? Date.parse(iso) : NaN;
+      return Number.isFinite(p) ? p : null;
+    })();
     const cycleMs = Date.parse(state.serverContext?.context?.cycle_iso || '');
-    const nowSnap15Ms = Math.floor(Date.now() / 900_000) * 900_000;
-    state.startEpochMs = (Number.isFinite(cycleMs) && (Date.now() - cycleMs) < 3 * 3600_000)
-      ? Math.max(Math.floor(cycleMs / 900_000) * 900_000, nowSnap15Ms)
-      : (Number.isFinite(cycleMs) ? Math.floor(cycleMs / 900_000) * 900_000 : nowSnap15Ms);
+    const nowMs = getClockNowMs();
+    const nowSnap15Ms = Math.floor(nowMs / 900_000) * 900_000;
+    state.startEpochMs = replayMs !== null
+      ? replayMs
+      : ((Number.isFinite(cycleMs) && (nowMs - cycleMs) < 3 * 3600_000)
+          ? Math.max(Math.floor(cycleMs / 900_000) * 900_000, nowSnap15Ms)
+          : (Number.isFinite(cycleMs) ? Math.floor(cycleMs / 900_000) * 900_000 : nowSnap15Ms));
     renderForecastSegments();
     applyLoadedSimulation(grid, frames, grid.run_id || `live-${basinId}`, 'Live · Cached', buf);
     loadAllPrecomputedLiveBasins(basinId);
@@ -4107,11 +4288,16 @@ function updateHonestyPill() {
   const res = Math.abs(state.grid.water_budget.residual_m3);
   const prov = state.grid.metadata.terrain_provenance;
   const isPres = document.documentElement.dataset.presentation === 'true';
-  const demTag = isPres
-    ? (prov === 'BrowserTerrariumScreening' ? 'Terrarium 30m' : prov === 'UploadedAsciiDem' ? 'Uploaded .ASC' : 'Synthetic DEM')
-    : (prov === 'BrowserTerrariumScreening' ? '30m DEM' : prov === 'UploadedAsciiDem' ? '.ASC DEM' : 'Synthetic');
+  const isLivePublic = state.profile === 'public';
+  const demTag = isLivePublic
+    ? 'Live · Precalculated'
+    : isPres
+      ? (prov === 'BrowserTerrariumScreening' ? 'Terrarium 30m' : prov === 'UploadedAsciiDem' ? 'Uploaded .ASC' : String(prov || '').includes('Copernicus') ? 'Copernicus 30m' : 'Synthetic DEM')
+      : (prov === 'BrowserTerrariumScreening' ? '30m DEM' : prov === 'UploadedAsciiDem' ? '.ASC DEM' : String(prov || '').includes('Copernicus') ? 'Copernicus 30m' : 'Synthetic');
   pill.classList.toggle('fail', !ok);
-  pill.title = `Engine: ${state.activeEngine} · Mass residual: ${res.toExponential(1)} m³ (screening only)`;
+  pill.title = isLivePublic
+    ? `Live precalculated Obs / NOW / Forecast · Mass residual: ${res.toExponential(1)} m³`
+    : `Engine: ${state.activeEngine} · Mass residual: ${res.toExponential(1)} m³ (screening only)`;
   const massTag = ok ? `Mass OK` : `Mass FAIL`;
   txt.textContent = isPres
     ? `${demTag} screening · Mass ${ok ? 'OK' : 'FAIL'}`
@@ -4185,6 +4371,34 @@ function renderTimelineRainSparkline() {
   svg.innerHTML = `<rect x="0" y="${H - 1}" width="${W}" height="1" fill="rgba(148,163,184,0.35)" />${rects}<line x1="${px}" y1="0" x2="${px}" y2="${H}" stroke="var(--accent, #0284c7)" stroke-width="1.5" />`;
 }
 
+function getClockNowMs() {
+  const qsNow = new URLSearchParams(window.location.search).get('as_of');
+  if (qsNow) {
+    const parsed = Date.parse(qsNow);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const replayIso = wxAnim?.meta?.replay_now_utc;
+  if (replayIso) {
+    const parsed = Date.parse(replayIso);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now();
+}
+
+function getForecastBarCalendarWindow() {
+  if (state.spanHours < 24) return null;
+  const nowMs = getClockNowMs();
+  const baseMs = state.startEpochMs || nowMs;
+  // Anchor D1 at 00:00:00 local time of today (in active display timezone).
+  const p = getTimePartsInTz(nowMs);
+  const elapsedTodayMs = (p.h24 * 3600 + p.mi * 60) * 1000 + (nowMs % 60_000);
+  const d1MidnightMs = Math.round((nowMs - elapsedTodayMs) / 60_000) * 60_000;
+  const numDays = 6; // D1..D6 (00:00 D1 through 23:59 D6 = 144 h)
+  const barSpanMs = numDays * 86_400_000;
+  const nowFrac = Math.min(1, Math.max(0, (nowMs - d1MidnightMs) / barSpanMs));
+  return { d1MidnightMs, numDays, barSpanMs, nowMs, baseMs, nowFrac };
+}
+
 function renderForecastSegments() {
   const bar = $('forecast-bar');
   const tl = $('timeline');
@@ -4203,13 +4417,27 @@ function renderForecastSegments() {
   const startMs = state.startEpochMs;
   const spanMs = state.spanHours * 3600_000;
   const segs = [];
-  if (state.spanHours >= 24) {
-    const days = Math.max(2, Math.min(10, Math.round(state.spanHours / 24)));
-    for (let i = 0; i < days; i++) {
-      const p = getTimePartsInTz(startMs + i * 86_400_000);
+  const cal = getForecastBarCalendarWindow();
+  const nowLine = $('fb-now-line');
+  const pastShade = $('fb-past-shade');
+  if (cal) {
+    for (let i = 0; i < cal.numDays; i++) {
+      // Sample midday of day i so DST/rounding never shifts the weekday label.
+      const p = getTimePartsInTz(cal.d1MidnightMs + i * 86_400_000 + 43_200_000);
       segs.push(`<div class="fb-seg" data-seg="${i}" data-day="${p.dayKey}">${p.weekday} ${p.dayNum}</div>`);
     }
+    const nowPct = `${(cal.nowFrac * 100).toFixed(2)}%`;
+    if (nowLine) {
+      nowLine.style.left = nowPct;
+      nowLine.classList.remove('hidden');
+    }
+    if (pastShade) {
+      pastShade.style.width = nowPct;
+      pastShade.classList.remove('hidden');
+    }
   } else {
+    if (nowLine) nowLine.classList.add('hidden');
+    if (pastShade) pastShade.classList.add('hidden');
     const slots = Math.max(4, Math.min(8, Math.round(state.spanHours / 3) || 4));
     for (let i = 0; i < slots; i++) {
       const p = getTimePartsInTz(startMs + (spanMs * i) / slots);
@@ -4373,6 +4601,36 @@ function updateLiveMetrics() {
           }
           hitStates.add(formatStateName(basinId));
           break;
+        }
+      }
+    }
+    // Include active 30m FF1/compound cells in viewport so Area Flood Index reflects unified CF1 = F1 + FF1
+    if (Array.isArray(overlayState.ff1Patches) && overlayState.ff1Patches.length && typeof getActiveFf1Frame === 'function') {
+      const targetMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : getClockNowMs();
+      const ffCut = Math.max(cut, 0.15);
+      for (const p of overlayState.ff1Patches) {
+        if (targetMs < p.startMs - 1800_000 || targetMs > p.endMs + 36 * 3600_000) continue;
+        const [pMinLon, pMinLat, pMaxLon, pMaxLat] = p.bounds;
+        if (pMaxLon < vMinLon || pMinLon > vMaxLon || pMaxLat < vMinLat || pMinLat > vMaxLat) continue;
+        const fr = getActiveFf1Frame(p, targetMs);
+        const d2 = fr.depth2cm;
+        const sc = fr.scale;
+        const cellKm2 = ((p.dxM || 30) * (p.dxM || 30)) / 1_000_000;
+        const r0 = Math.max(0, Math.floor(((pMaxLat - Math.min(pMaxLat, vMaxLat)) / Math.max(1e-9, pMaxLat - pMinLat)) * p.rows));
+        const r1 = Math.min(p.rows - 1, Math.ceil(((pMaxLat - Math.max(pMinLat, vMinLat)) / Math.max(1e-9, pMaxLat - pMinLat)) * p.rows));
+        const c0 = Math.max(0, Math.floor(((Math.max(pMinLon, vMinLon) - pMinLon) / Math.max(1e-9, pMaxLon - pMinLon)) * p.cols));
+        const c1 = Math.min(p.cols - 1, Math.ceil(((Math.min(pMaxLon, vMaxLon) - pMinLon) / Math.max(1e-9, pMaxLon - pMinLon)) * p.cols));
+        for (let r = r0; r <= r1; r++) {
+          const rowOff = r * p.cols;
+          for (let c = c0; c <= c1; c++) {
+            const h = d2[rowOff + c] * 0.02 * sc;
+            if (h >= ffCut) {
+              stagnantKm2 += cellKm2;
+              if (h > peakDepth) peakDepth = h;
+              if (floodedCells === 0) floodedCells = 1;
+              if (totalCells === 0) totalCells = 100;
+            }
+          }
         }
       }
     }
@@ -4744,15 +5002,26 @@ function updateTimeReadout() {
   renderTimelineRainSparkline();
 
   if (state.spanHours > 0) {
-    const frac = Number.isFinite(state.forecastHour)
-      ? Math.min(1, Math.max(0, state.forecastHour / state.spanHours))
-      : (state.frames.length > 1 ? idx / (state.frames.length - 1) : 0);
+    const cal = getForecastBarCalendarWindow();
     const epochMs = frameMs;
+    const frac = cal
+      ? Math.min(1, Math.max(0, (epochMs - cal.d1MidnightMs) / cal.barSpanMs))
+      : (Number.isFinite(state.forecastHour)
+        ? Math.min(1, Math.max(0, state.forecastHour / state.spanHours))
+        : (state.frames.length > 1 ? idx / (state.frames.length - 1) : 0));
     const pct = frac * 100;
     $('fb-fill').style.width = `${pct.toFixed(2)}%`;
     const callout = $('fb-callout');
-    callout.textContent = state.envelopeMode ? fmtEnvelopeRangeDisplay(false) : fmtCalloutTime(epochMs);
+    const isPastObs = cal && epochMs < cal.nowMs - 1800_000;
+    callout.textContent = state.envelopeMode
+      ? fmtEnvelopeRangeDisplay(false)
+      : (isPastObs ? `Obs · ${fmtCalloutTime(epochMs)}` : fmtCalloutTime(epochMs));
     callout.style.left = state.envelopeMode ? '50%' : `${Math.max(12, Math.min(88, pct)).toFixed(2)}%`;
+    if (cal) {
+      const nowPct = `${(cal.nowFrac * 100).toFixed(2)}%`;
+      if ($('fb-now-line')) $('fb-now-line').style.left = nowPct;
+      if ($('fb-past-shade')) $('fb-past-shade').style.width = nowPct;
+    }
     const segNodes = document.querySelectorAll('#fb-segments .fb-seg');
     if (segNodes.length > 0) {
       let activeIdx;
@@ -4978,11 +5247,20 @@ function setLayer(layer) {
 }
 
 function animationLoop(now) {
-  if (state.playing && state.frames.length > 1 && now - state.lastTickMs > (220 / state.speed)) {
+  const canStep = state.frames.length > 1 || (state.profile !== 'researcher' && state.spanHours > 0);
+  if (state.playing && canStep && now - state.lastTickMs > (220 / state.speed)) {
     if (state.profile !== 'researcher' && state.spanHours > 0) {
+      const minFrameHr = state.frames.length ? Math.round((state.frames[0]?.time_s || 0) / 3600) : 0;
       const curHr = Number.isFinite(state.forecastHour) ? state.forecastHour : 0;
-      state.forecastHour = (curHr + 1) % (state.spanHours + 1);
-      state.frameIdx = Math.round((state.forecastHour / state.spanHours) * (state.frames.length - 1));
+      const nextHr = curHr >= state.spanHours ? minFrameHr : curHr + 1;
+      state.forecastHour = nextHr;
+      const hrRange = Math.max(1, state.spanHours - minFrameHr);
+      state.frameIdx = state.frames.length > 1
+        ? Math.min(
+            state.frames.length - 1,
+            Math.max(0, Math.round(((state.forecastHour - minFrameHr) / hrRange) * (state.frames.length - 1))),
+          )
+        : 0;
     } else {
       state.forecastHour = null;
       state.frameIdx = (state.frameIdx + 1) % state.frames.length;
@@ -4992,7 +5270,7 @@ function animationLoop(now) {
     if (state.xsecPts.length === 2) renderCrossSectionInspector();
     else if (state.selectedCell) renderHydrographInspector();
     state.lastTickMs = now;
-    renderFloodCanvas(false);
+    renderFloodCanvas(true);
   }
   requestAnimationFrame(animationLoop);
 }
@@ -5626,8 +5904,23 @@ function wireUi() {
       if ($('btn-play')) $('btn-play').textContent = '▶';
       if ($('fb-play')) $('fb-play').textContent = '▶';
       if (state.spanHours > 0) {
-        const nextHr = Math.round(frac * state.spanHours);
-        const nextIdx = Math.round((nextHr / state.spanHours) * (state.frames.length - 1));
+        const cal = getForecastBarCalendarWindow();
+        const minFrameHr = state.frames.length ? Math.round((state.frames[0].time_s || 0) / 3600) : 0;
+        const maxFrameHr = state.spanHours;
+        let nextHr;
+        if (cal) {
+          const targetMs = cal.d1MidnightMs + frac * cal.barSpanMs;
+          const baseSnap15Ms = Math.floor(cal.baseMs / 900_000) * 900_000;
+          const minObsHr = Math.min(minFrameHr, Math.floor((cal.d1MidnightMs - baseSnap15Ms) / 3600_000));
+          nextHr = Math.min(maxFrameHr, Math.max(minObsHr, Math.round((targetMs - baseSnap15Ms) / 3600_000)));
+        } else {
+          nextHr = Math.round(frac * state.spanHours);
+        }
+        const hrRange = Math.max(1, maxFrameHr - minFrameHr);
+        const nextIdx = Math.min(
+          state.frames.length - 1,
+          Math.max(0, Math.round(((nextHr - minFrameHr) / hrRange) * (state.frames.length - 1))),
+        );
         if (nextHr !== state.forecastHour || nextIdx !== state.frameIdx) {
           state.forecastHour = nextHr;
           state.frameIdx = nextIdx;
@@ -5679,8 +5972,22 @@ function wireUi() {
       if ($('btn-play')) $('btn-play').textContent = '▶';
       if ($('fb-play')) $('fb-play').textContent = '▶';
       if (state.spanHours > 0) {
-        state.forecastHour = Math.min(state.spanHours, Math.round((i / Math.max(1, all.length)) * state.spanHours));
-        state.frameIdx = Math.min(state.frames.length - 1, Math.round((state.forecastHour / state.spanHours) * (state.frames.length - 1)));
+        const cal = getForecastBarCalendarWindow();
+        const minFrameHr = state.frames.length ? Math.round((state.frames[0].time_s || 0) / 3600) : 0;
+        const maxFrameHr = state.spanHours;
+        if (cal) {
+          const baseSnap15Ms = Math.floor(cal.baseMs / 900_000) * 900_000;
+          // D1 click jumps to Now (0); D2..D6 clicks jump to 00:00 local of that day.
+          const targetMs = i === 0 ? cal.nowMs : (cal.d1MidnightMs + i * 86_400_000);
+          state.forecastHour = Math.min(maxFrameHr, Math.max(minFrameHr, Math.round((targetMs - baseSnap15Ms) / 3600_000)));
+        } else {
+          state.forecastHour = Math.min(state.spanHours, Math.round((i / Math.max(1, all.length)) * state.spanHours));
+        }
+        const hrRange = Math.max(1, maxFrameHr - minFrameHr);
+        state.frameIdx = Math.min(
+          state.frames.length - 1,
+          Math.max(0, Math.round(((state.forecastHour - minFrameHr) / hrRange) * (state.frames.length - 1))),
+        );
       } else {
         state.forecastHour = null;
         state.frameIdx = Math.min(state.frames.length - 1, Math.round((i / Math.max(1, all.length)) * (state.frames.length - 1)));
@@ -6954,57 +7261,113 @@ function renderAlertsButtonAndDropdown(clusters) {
   const sub = $('alerts-dd-sub');
   if (!btn || !badge || !list) return;
 
+  const ffrAlerts = (overlayState.showFlashFlood && Array.isArray(overlayState.ffrAlerts))
+    ? overlayState.ffrAlerts
+    : [];
+  const totalCount = clusters.length + ffrAlerts.length;
+
   let maxSev = 'none';
   for (const c of clusters) {
     if (severityRank(c.severity) > severityRank(maxSev)) maxSev = c.severity;
   }
+  for (const a of ffrAlerts) {
+    const aSev = a.tier === 'warning' ? 'danger' : 'warning';
+    if (severityRank(aSev) > severityRank(maxSev)) maxSev = aSev;
+  }
   btn.className = `btn btn-xs alert-btn ${maxSev}`;
-  badge.textContent = String(clusters.length);
-  btn.title = clusters.length
-    ? `${clusters.length} Warning/Danger flood zone${clusters.length === 1 ? '' : 's'} (max: ${severityLabel(maxSev)})`
+  badge.textContent = String(totalCount);
+  btn.title = totalCount
+    ? `${totalCount} active flood & flash-flood alert${totalCount === 1 ? '' : 's'} (max: ${severityLabel(maxSev)})`
     : 'No active Warning or Danger flood alerts';
   if (sub) {
-    sub.textContent = clusters.length
-      ? `${clusters.length} Warning/Danger · ${state.envelopeMode ? '5-Day Peak' : 'Current'}`
-      : 'All clear';
+    if (!totalCount) {
+      sub.textContent = 'All clear';
+    } else if (ffrAlerts.length && clusters.length) {
+      sub.textContent = `${ffrAlerts.length} Flash Flood · ${clusters.length} Catchment`;
+    } else if (ffrAlerts.length) {
+      sub.textContent = `${ffrAlerts.length} Flash Flood Alert${ffrAlerts.length === 1 ? '' : 's'}`;
+    } else {
+      sub.textContent = `${clusters.length} Warning/Danger · ${state.envelopeMode ? '5-Day Peak' : 'Current'}`;
+    }
   }
 
   list.replaceChildren();
-  if (!clusters.length) {
+  if (!totalCount) {
     const empty = document.createElement('div');
     empty.style.cssText = 'padding:12px;text-align:center;font-size:11.5px;color:var(--ink-3)';
-    empty.textContent = 'No active Warning (≥ 30 cm) or Danger (≥ 60 cm) flood zones.';
+    empty.textContent = 'No active Warning (≥ 30 cm), Danger (≥ 60 cm), or Flash Flood alerts.';
     list.appendChild(empty);
     return;
   }
 
-  for (const item of clusters.slice(0, 25)) {
-    const row = document.createElement('button');
-    row.type = 'button';
-    row.className = 'alert-row';
+  if (ffrAlerts.length) {
+    const hdr = document.createElement('div');
+    hdr.className = 'alert-section-hdr';
+    hdr.textContent = `Flash Flood Risk (${ffrAlerts.length})`;
+    list.appendChild(hdr);
+    for (const a of ffrAlerts) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'alert-row';
+      const top = document.createElement('div');
+      top.className = 'alert-row-top';
+      const loc = document.createElement('span');
+      loc.textContent = a.label || `${a.lat.toFixed(2)}°, ${a.lon.toFixed(2)}°`;
+      const pill = document.createElement('span');
+      pill.className = `alert-pill ${a.tier === 'warning' ? 'danger' : 'warning'}`;
+      pill.textContent = a.tier === 'warning' ? 'Flash Warning' : 'Flash Watch';
+      top.append(loc, pill);
 
-    const top = document.createElement('div');
-    top.className = 'alert-row-top';
-    const loc = document.createElement('span');
-    loc.textContent = formatClusterLabel(item);
-    const pill = document.createElement('span');
-    pill.className = `alert-pill ${item.severity}`;
-    pill.textContent = severityLabel(item.severity);
-    top.append(loc, pill);
+      const meta = document.createElement('div');
+      meta.className = 'alert-row-meta';
+      meta.textContent = `${a.source === 'obs' ? 'Obs · ' : ''}Peak ${fmtRain(a.peakMmHr, 1)} · ~${Math.round(a.radiusKm)} km radius`;
+      row.append(top, meta);
+      row.addEventListener('click', () => {
+        $('alerts-dropdown')?.classList.add('hidden');
+        clearBoundaryFocus();
+        if (map) {
+          map.flyTo({ center: [a.lon, a.lat], zoom: 9.2, pitch: 0, bearing: 0, duration: 900 });
+        }
+      });
+      list.appendChild(row);
+    }
+  }
 
-    const meta = document.createElement('div');
-    meta.className = 'alert-row-meta';
-    meta.textContent = `Peak ${fmtDepth(item.peakDepthM, 2)} · Affected ${item.areaKm2.toFixed(1)} km²`;
+  if (clusters.length) {
+    if (ffrAlerts.length) {
+      const hdr = document.createElement('div');
+      hdr.className = 'alert-section-hdr';
+      hdr.textContent = `Catchment Flood Zones (${clusters.length})`;
+      list.appendChild(hdr);
+    }
+    for (const item of clusters.slice(0, 25)) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'alert-row';
 
-    row.append(top, meta);
-    row.addEventListener('click', () => {
-      $('alerts-dropdown')?.classList.add('hidden');
-      clearBoundaryFocus();
-      if (map) {
-        map.flyTo({ center: [item.lon, item.lat], zoom: 11.4, pitch: 0, bearing: 0, duration: 900 });
-      }
-    });
-    list.appendChild(row);
+      const top = document.createElement('div');
+      top.className = 'alert-row-top';
+      const loc = document.createElement('span');
+      loc.textContent = formatClusterLabel(item);
+      const pill = document.createElement('span');
+      pill.className = `alert-pill ${item.severity}`;
+      pill.textContent = severityLabel(item.severity);
+      top.append(loc, pill);
+
+      const meta = document.createElement('div');
+      meta.className = 'alert-row-meta';
+      meta.textContent = `Peak ${fmtDepth(item.peakDepthM, 2)} · Affected ${item.areaKm2.toFixed(1)} km²`;
+
+      row.append(top, meta);
+      row.addEventListener('click', () => {
+        $('alerts-dropdown')?.classList.add('hidden');
+        clearBoundaryFocus();
+        if (map) {
+          map.flyTo({ center: [item.lon, item.lat], zoom: 11.4, pitch: 0, bearing: 0, duration: 900 });
+        }
+      });
+      list.appendChild(row);
+    }
   }
 }
 
@@ -8912,10 +9275,14 @@ function applyStartupParams() {
   const lon = parseFloat(qs.get('lon'));
   if (Number.isFinite(lat) && Number.isFinite(lon)) {
     state.center = { lat, lon };
+    state.fixedView = true;
     setCustomPresetLabel(`Custom · ${lat.toFixed(4)}, ${lon.toFixed(4)}`);
   }
-  const zoom = parseFloat(qs.get('zoom'));
-  if (Number.isFinite(zoom)) state.initZoom = zoom;
+  const zoom = parseFloat(qs.get('zoom') ?? qs.get('z'));
+  if (Number.isFinite(zoom)) {
+    state.initZoom = zoom;
+    state.fixedView = true;
+  }
   const pitch = parseFloat(qs.get('pitch'));
   if (Number.isFinite(pitch)) state.initPitch = pitch;
   const bearing = parseFloat(qs.get('bearing'));
@@ -9065,14 +9432,24 @@ async function bootStudio() {
 /* ===== Relief Centers (Shelters) + Rain & Wind (Arus QPF) Overlays ===== */
 const overlayState = {
   showShelters: true,
+  showFlashFlood: true,
   showWeather: false,
   shelterData: null,
   shelterMarkers: [],
+  rainObsData: null,
+  rainObsLoading: false,
+  ff1Patches: null,
+  ff1Loading: false,
+  ffrAlerts: [],
+  ffrMarkers: [],
+  ffrMarkerKey: '',
+  activeFfrPopup: null,
   weatherCanvas: null,
 };
 
 function initOverlayControls() {
   const cbSh = $('ov-shelters');
+  const cbFfr = $('ov-flash-flood');
   const cbWx = $('ov-weather');
   const wxLeg = $('weather-legend');
   if (cbSh) {
@@ -9080,6 +9457,13 @@ function initOverlayControls() {
     cbSh.addEventListener('change', () => {
       overlayState.showShelters = !!cbSh.checked;
       renderShelterMarkers();
+    });
+  }
+  if (cbFfr) {
+    cbFfr.checked = overlayState.showFlashFlood;
+    cbFfr.addEventListener('change', () => {
+      overlayState.showFlashFlood = !!cbFfr.checked;
+      renderFlashFloodOverlay(true);
     });
   }
   if (cbWx) {
@@ -9092,13 +9476,25 @@ function initOverlayControls() {
   }
 }
 
+let _shelterFetchPromise = null;
 async function loadAndRenderShelters() {
-  try {
-    const resp = await fetch('/api/v1/live/shelters');
-    if (!resp.ok) return;
-    overlayState.shelterData = await resp.json();
+  if (overlayState.shelterData) {
     renderShelterMarkers();
-  } catch (_) {}
+    return;
+  }
+  if (!_shelterFetchPromise) {
+    _shelterFetchPromise = fetch('/api/v1/live/shelters')
+      .then((resp) => (resp.ok ? resp.json() : null))
+      .then((data) => {
+        if (data) overlayState.shelterData = data;
+      })
+      .catch(() => {})
+      .finally(() => {
+        _shelterFetchPromise = null;
+      });
+  }
+  await _shelterFetchPromise;
+  renderShelterMarkers();
 }
 
 function clearShelterMarkers() {
@@ -9229,6 +9625,11 @@ function ecmwfRainHrRgba(mmHr) {
 }
 
 const wxAnim = {
+  ffrCanvas: null,
+  ffrOffCanvas: null,
+  ffrOffCtx: null,
+  ffrImgData: null,
+  ffrLastKey: '',
   rainCanvas: null,
   windCanvas: null,
   offCanvas: null,
@@ -9255,23 +9656,28 @@ const wxAnim = {
 };
 
 function resetWeatherTransform() {
+  if (wxAnim.ffrCanvas) wxAnim.ffrCanvas.style.transform = '';
   if (wxAnim.rainCanvas) wxAnim.rainCanvas.style.transform = '';
   if (wxAnim.windCanvas) wxAnim.windCanvas.style.transform = '';
 }
 
 function applyWeatherMoveTransform() {
-  if (!map || !wxAnim.moveRef || !overlayState.showWeather) return;
+  if (!map || !wxAnim.moveRef || (!overlayState.showWeather && !overlayState.showFlashFlood)) return;
   const { lng, lat, zoom, originX, originY } = wxAnim.moveRef;
   const cur = map.project([lng, lat]);
   const scale = Math.pow(2, map.getZoom() - zoom);
   const dx = cur.x - originX;
   const dy = cur.y - originY;
   const tf = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px) scale(${scale.toFixed(4)})`;
-  if (wxAnim.rainCanvas) {
+  if (wxAnim.ffrCanvas && overlayState.showFlashFlood) {
+    wxAnim.ffrCanvas.style.transformOrigin = `${originX.toFixed(1)}px ${originY.toFixed(1)}px`;
+    wxAnim.ffrCanvas.style.transform = tf;
+  }
+  if (wxAnim.rainCanvas && overlayState.showWeather) {
     wxAnim.rainCanvas.style.transformOrigin = `${originX.toFixed(1)}px ${originY.toFixed(1)}px`;
     wxAnim.rainCanvas.style.transform = tf;
   }
-  if (wxAnim.windCanvas) {
+  if (wxAnim.windCanvas && overlayState.showWeather) {
     wxAnim.windCanvas.style.transformOrigin = `${originX.toFixed(1)}px ${originY.toFixed(1)}px`;
     wxAnim.windCanvas.style.transform = tf;
   }
@@ -9282,6 +9688,11 @@ function ensureWeatherCanvases() {
   const container = map.getContainer();
   if (!container) return null;
   if (!wxAnim.rainCanvas || !wxAnim.rainCanvas.isConnected) {
+    const fcv = document.createElement('canvas');
+    fcv.id = 'arus-ffr-canvas';
+    fcv.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:3;';
+    container.appendChild(fcv);
+    wxAnim.ffrCanvas = fcv;
     const rcv = document.createElement('canvas');
     rcv.id = 'arus-weather-canvas';
     rcv.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:2;';
@@ -9293,7 +9704,7 @@ function ensureWeatherCanvases() {
     container.appendChild(wcv);
     wxAnim.windCanvas = wcv;
     map.on('movestart', () => {
-      if (!overlayState.showWeather) return;
+      if (!overlayState.showWeather && !overlayState.showFlashFlood) return;
       wxAnim.moving = true;
       const c = map.getCenter();
       const pt = map.project([c.lng, c.lat]);
@@ -9306,11 +9717,15 @@ function ensureWeatherCanvases() {
       wxAnim.moving = false;
       wxAnim.moveRef = null;
       resetWeatherTransform();
+      if (overlayState.showFlashFlood) renderFlashFloodOverlay(true);
       if (overlayState.showWeather) renderWeatherOverlay(true);
     });
     map.on('resize', () => {
       resetWeatherTransform();
       renderWeatherOverlay(true);
+    });
+    map.on('idle', () => {
+      if (overlayState.showFlashFlood) renderFlashFloodOverlay(true);
     });
   }
   return wxAnim;
@@ -9395,9 +9810,25 @@ async function ensureGlobalWeatherMeta() {
   } catch (_) {}
   wxAnim.metaLoading = false;
   if (wxAnim.meta) {
+    if (wxAnim.meta.replay_now_utc) {
+      const rMs = Date.parse(wxAnim.meta.replay_now_utc);
+      if (Number.isFinite(rMs)) {
+        state.startEpochMs = rMs;
+        if (Array.isArray(state.frames) && state.frames.length) {
+          let zIdx = 0;
+          for (let i = 0; i < state.frames.length; i++) {
+            if (Math.abs((state.frames[i]?.time_s || 0)) < Math.abs((state.frames[zIdx]?.time_s || 0))) zIdx = i;
+          }
+          state.frameIdx = zIdx;
+        }
+        if (typeof renderForecastSegments === 'function') renderForecastSegments();
+        if (typeof updateTimeReadout === 'function') updateTimeReadout();
+      }
+    }
     const { s0, s1 } = pickGlobalStepBracket(wxAnim.meta);
     if (!wxAnim.stepCache.has(s0)) ensureGlobalWeatherStep(s0);
     if (s1 !== s0 && !wxAnim.stepCache.has(s1)) ensureGlobalWeatherStep(s1);
+    if (overlayState.showFlashFlood) renderFlashFloodOverlay(true);
     if (overlayState.showWeather) renderWeatherOverlay(true);
   }
   return wxAnim.meta;
@@ -9412,7 +9843,8 @@ async function ensureGlobalWeatherStep(stepH) {
     await new Promise((resolve, reject) => {
       img.onload = resolve;
       img.onerror = reject;
-      img.src = apiUrl(`api/v1/weather/global/${stepH}.png`);
+      const runTag = wxAnim.meta?.run_utc ? `?r=${encodeURIComponent(wxAnim.meta.run_utc)}` : '';
+      img.src = apiUrl(`api/v1/weather/global/${stepH}.png${runTag}`);
     });
     const off = document.createElement('canvas');
     off.width = img.width;
@@ -9423,6 +9855,7 @@ async function ensureGlobalWeatherStep(stepH) {
     wxAnim.stepCache.set(stepH, { width: img.width, height: img.height, data: idata.data });
   } catch (_) {}
   wxAnim.stepLoading.delete(stepH);
+  if (overlayState.showFlashFlood) renderFlashFloodOverlay(true);
   if (overlayState.showWeather) renderWeatherOverlay(true);
   const rainEl = $('lm-rain');
   if (rainEl && typeof computeViewportAvgRainMmHr === 'function') {
@@ -9489,7 +9922,1003 @@ function sampleGlobalRainMmHr(lon, lat) {
   return sampleOne(texA);
 }
 
+function getFfiNeighborSteps(meta, s0) {
+  const steps = Array.isArray(meta?.steps_h) && meta.steps_h.length ? meta.steps_h : [s0];
+  const idx = steps.indexOf(s0);
+  if (idx > 0 && idx < steps.length - 1) {
+    const dtPrev = steps[idx] - steps[idx - 1];
+    const dtNext = steps[idx + 1] - steps[idx];
+    if (dtPrev > 0 && dtPrev <= 1.5 && dtNext > 0 && dtNext <= 1.5) {
+      return { sPrev: steps[idx - 1], sNext: steps[idx + 1], isHourly3h: true };
+    }
+  }
+  return { sPrev: null, sNext: null, isHourly3h: false };
+}
+
+function sampleFlashFloodIndex(lon, lat) {
+  if (!wxAnim.meta) return null;
+  const { s0, s1, alpha } = pickGlobalStepBracket(wxAnim.meta);
+  const tex0 = wxAnim.stepCache.get(s0);
+  const tex1 = s1 !== s0 ? wxAnim.stepCache.get(s1) : tex0;
+  const texA = tex0 || tex1;
+  if (!texA) return null;
+  const tpMax = Number(wxAnim.meta.tp3h_max_mm || 60);
+  const sampleOne = (tex) => {
+    const tw = tex.width;
+    const th = tex.height;
+    const td = tex.data;
+    const lonNorm = ((((lon + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
+    const latNorm = ((90.0 - Math.max(-90.0, Math.min(90.0, lat))) / 180.0) * (th - 1);
+    const c0 = Math.floor(lonNorm) % tw;
+    const c1 = (c0 + 1) % tw;
+    const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
+    const r1 = Math.min(th - 1, r0 + 1);
+    const tx = lonNorm - Math.floor(lonNorm);
+    const ty = latNorm - r0;
+    const i00 = (r0 * tw + c0) * 4;
+    const i10 = (r0 * tw + c1) * 4;
+    const i01 = (r1 * tw + c0) * 4;
+    const i11 = (r1 * tw + c1) * 4;
+    const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+    const bB = td[i00 + 2] * w00 + td[i10 + 2] * w10 + td[i01 + 2] * w01 + td[i11 + 2] * w11;
+    const f = bB / 255.0;
+    return (f * f * tpMax) / 3.0;
+  };
+  const p0 = sampleOne(texA);
+  const p1h = (tex0 && tex1 && tex0 !== tex1 && alpha > 0.001)
+    ? p0 * (1 - alpha) + sampleOne(tex1) * alpha
+    : p0;
+  const { sPrev, sNext, isHourly3h } = getFfiNeighborSteps(wxAnim.meta, s0);
+  const texPrev = isHourly3h ? wxAnim.stepCache.get(sPrev) : null;
+  const texNext = isHourly3h ? wxAnim.stepCache.get(sNext) : null;
+  const p3h = (texPrev && texNext)
+    ? sampleOne(texPrev) + p0 + sampleOne(texNext)
+    : p1h * 3.0;
+  return Math.max(p1h, 0.55 * p3h) / 8.5;
+}
+
+function clearFlashFloodMarkers() {
+  if (overlayState.activeFfrPopup) {
+    try { overlayState.activeFfrPopup.remove(); } catch (_) {}
+    overlayState.activeFfrPopup = null;
+  }
+  for (const mk of overlayState.ffrMarkers) {
+    try { mk.remove(); } catch (_) {}
+  }
+  overlayState.ffrMarkers = [];
+  overlayState.ffrMarkerKey = '';
+}
+
+function classifyFlashFloodLand(lon, lat) {
+  // 100% globally generic land/ocean + urban/terrain conditioning using MapLibre vector tiles + loaded DEMs
+  if (!map) return { allowed: true, ffg: 8.5 };
+  const pt = map.project([lon, lat]);
+  const rect = map.getContainer().getBoundingClientRect();
+  if (pt.x < -20 || pt.y < -20 || pt.x > rect.width + 20 || pt.y > rect.height + 20) {
+    return { allowed: false, ffg: 99 };
+  }
+
+  // 1. Check loaded catchment DEMs first (exact 30m elevation + active land mask)
+  let inBasin = false;
+  let demElev = null;
+  if (state.liveOverlays && state.liveOverlays.size > 0) {
+    for (const ov of state.liveOverlays.values()) {
+      const m = ov?.grid?.metadata;
+      if (!m || !Array.isArray(m.wgs84_bounds)) continue;
+      const [minLon, minLat, maxLon, maxLat] = m.wgs84_bounds;
+      if (lon < minLon || lon > maxLon || lat < minLat || lat > maxLat) continue;
+      const col = Math.floor(((lon - minLon) / Math.max(1e-9, maxLon - minLon)) * m.cols);
+      const row = Math.floor(((maxLat - lat) / Math.max(1e-9, maxLat - minLat)) * m.rows);
+      if (col >= 0 && col < m.cols && row >= 0 && row < m.rows) {
+        const idx = row * m.cols + col;
+        if (m.active_mask && m.active_mask[idx]) {
+          inBasin = true;
+          if (m.elevation_m && Number.isFinite(m.elevation_m[idx])) {
+            demElev = m.elevation_m[idx];
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  // 2. Query MapLibre vector basemap at point + tight neighborhood to reject open sea & unpopulated ridges
+  let isWaterAtPt = false;
+  let hasUrbanOrRoad = false;
+  try {
+    const ptFeats = map.queryRenderedFeatures([pt.x, pt.y]);
+    for (const f of ptFeats) {
+      const sl = String(f.sourceLayer || '').toLowerCase();
+      const lid = String(f.layer?.id || '').toLowerCase();
+      if (sl === 'water' || lid === 'water' || lid.startsWith('water_') || lid.startsWith('water-')) {
+        isWaterAtPt = true;
+      }
+      if (sl === 'transportation' || sl === 'building' || sl === 'place') {
+        hasUrbanOrRoad = true;
+      } else if (sl === 'landuse') {
+        const cls = String(f.properties?.class || '').toLowerCase();
+        if (cls === 'residential' || cls === 'commercial' || cls === 'industrial' || cls === 'retail' || cls === 'suburb') {
+          hasUrbanOrRoad = true;
+        }
+      }
+    }
+    if (!isWaterAtPt && !hasUrbanOrRoad) {
+      const boxFeats = map.queryRenderedFeatures([[pt.x - 14, pt.y - 14], [pt.x + 14, pt.y + 14]]);
+      for (const f of boxFeats) {
+        const sl = String(f.sourceLayer || '').toLowerCase();
+        if (sl === 'transportation' || sl === 'building' || sl === 'place') {
+          hasUrbanOrRoad = true;
+          break;
+        }
+        if (sl === 'landuse') {
+          const cls = String(f.properties?.class || '').toLowerCase();
+          if (cls === 'residential' || cls === 'commercial' || cls === 'industrial' || cls === 'retail' || cls === 'suburb') {
+            hasUrbanOrRoad = true;
+            break;
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  // Never issue Flash Flood alerts in open ocean/sea/water bodies
+  if (isWaterAtPt && !inBasin) {
+    return { allowed: false, ffg: 99 };
+  }
+  // Terrain-conditioned Flash Flood Guidance threshold (mm/hr):
+  // Urban / lowland valley: 8.0 | Rural populated / foothills: 10.0 | High uninhabited mountain ridge: 14.5
+  if (demElev !== null) {
+    if (demElev > 350 && !hasUrbanOrRoad) return { allowed: false, ffg: 14.5 };
+    if (demElev <= 150 && (hasUrbanOrRoad || inBasin)) return { allowed: true, ffg: 8.0 };
+    return { allowed: true, ffg: 10.0 };
+  }
+  if (hasUrbanOrRoad) return { allowed: true, ffg: 8.5 };
+  // Unpopulated remote forest/mountain outside road/town network: suppress low-end Watch noise
+  return { allowed: false, ffg: 14.0 };
+}
+
+function detectFlashFloodAlerts(tex, tex1, texPrev, texNext, alpha, tpMax) {
+  if (!map || !tex) return [];
+  const tw = tex.width;
+  const th = tex.height;
+  const td = tex.data;
+  const td1 = tex1 && tex1 !== tex && alpha > 0.001 && tex1.width === tw && tex1.height === th ? tex1.data : null;
+  const tdPrev = texPrev && texPrev.width === tw && texPrev.height === th ? texPrev.data : null;
+  const tdNext = texNext && texNext.width === tw && texNext.height === th ? texNext.data : null;
+  const oneMinusAlpha = 1 - alpha;
+
+  const b = map.getBounds();
+  const minLat = Math.max(-80, b.getSouth() - 0.5);
+  const maxLat = Math.min(80, b.getNorth() + 0.5);
+  const minLon = b.getWest() - 0.5;
+  const maxLon = b.getEast() + 0.5;
+  if (maxLon - minLon > 170) return [];
+
+  const rStart = Math.max(0, Math.min(th - 1, Math.floor(((90.0 - maxLat) / 180.0) * (th - 1))));
+  const rEnd = Math.max(0, Math.min(th - 1, Math.ceil(((90.0 - minLat) / 180.0) * (th - 1))));
+  const cStart = Math.floor((((minLon + 180.0) % 360.0) + 360.0) % 360.0 / 360.0 * tw);
+  const nCols = Math.min(tw, Math.ceil(((maxLon - minLon) / 360.0) * tw) + 1);
+  const nRows = rEnd - rStart + 1;
+  if (nRows <= 0 || nCols <= 0 || nRows * nCols > 40000) return [];
+
+  const ffiGrid = new Float32Array(nRows * nCols);
+  const p1Grid = new Float32Array(nRows * nCols);
+  const p3Grid = new Float32Array(nRows * nCols);
+  const active = new Uint8Array(nRows * nCols);
+
+  for (let dr = 0; dr < nRows; dr++) {
+    const r = rStart + dr;
+    const rowOff = r * tw;
+    const gRow = dr * nCols;
+    for (let dc = 0; dc < nCols; dc++) {
+      const c = (cStart + dc) % tw;
+      const bi = (rowOff + c) * 4 + 2;
+      const f0 = td[bi] / 255.0;
+      const p0 = (f0 * f0 * tpMax) / 3.0;
+      let p1h = p0;
+      if (td1) {
+        const f1 = td1[bi] / 255.0;
+        p1h = p0 * oneMinusAlpha + ((f1 * f1 * tpMax) / 3.0) * alpha;
+      }
+      let p3h = p1h * 3.0;
+      if (tdPrev && tdNext) {
+        const fp = tdPrev[bi] / 255.0;
+        const fn = tdNext[bi] / 255.0;
+        p3h = ((fp * fp + fn * fn) * tpMax) / 3.0 + p0;
+      }
+      const rawFfi = Math.max(p1h, 0.55 * p3h) / 8.0;
+      if (rawFfi >= 0.8) {
+        const lat = 90.0 - (r / (th - 1)) * 180.0;
+        let lon = (c / tw) * 360.0 - 180.0;
+        while (lon < minLon - 180) lon += 360;
+        while (lon > maxLon + 180) lon -= 360;
+        const land = classifyFlashFloodLand(lon, lat);
+        if (!land.allowed) continue;
+        const ffi = Math.max(p1h, 0.55 * p3h) / land.ffg;
+        if (ffi >= 0.8) {
+          const gi = gRow + dc;
+          ffiGrid[gi] = ffi;
+          p1Grid[gi] = p1h;
+          p3Grid[gi] = p3h;
+          active[gi] = 1;
+        }
+      }
+    }
+  }
+
+  const visited = new Uint8Array(nRows * nCols);
+  const alerts = [];
+  const queue = [];
+  for (let dr = 0; dr < nRows; dr++) {
+    for (let dc = 0; dc < nCols; dc++) {
+      const start = dr * nCols + dc;
+      if (!active[start] || visited[start]) continue;
+      visited[start] = 1;
+      queue.length = 0;
+      queue.push(start);
+      let head = 0;
+      let wSum = 0, latSum = 0, lonSum = 0;
+      let peakFfi = 0, peakMmHr = 0, peakP3h = 0;
+      const cells = [];
+
+      while (head < queue.length) {
+        const cur = queue[head++];
+        const cr = Math.floor(cur / nCols);
+        const cc = cur - cr * nCols;
+        const ffi = ffiGrid[cur];
+        const rAbs = rStart + cr;
+        const cAbs = (cStart + cc) % tw;
+        const lat = 90.0 - (rAbs / (th - 1)) * 180.0;
+        let lon = (cAbs / tw) * 360.0 - 180.0;
+        while (lon < minLon - 180) lon += 360;
+        while (lon > maxLon + 180) lon -= 360;
+        const wt = ffi * ffi;
+        wSum += wt;
+        latSum += lat * wt;
+        lonSum += lon * wt;
+        if (ffi > peakFfi) peakFfi = ffi;
+        if (p1Grid[cur] > peakMmHr) peakMmHr = p1Grid[cur];
+        if (p3Grid[cur] > peakP3h) peakP3h = p3Grid[cur];
+        cells.push([lat, lon]);
+
+        for (let nr = cr - 1; nr <= cr + 1; nr++) {
+          if (nr < 0 || nr >= nRows) continue;
+          for (let nc = cc - 1; nc <= cc + 1; nc++) {
+            if (nc < 0 || nc >= nCols) continue;
+            const ni = nr * nCols + nc;
+            if (active[ni] && !visited[ni]) {
+              visited[ni] = 1;
+              queue.push(ni);
+            }
+          }
+        }
+      }
+
+      const cLat = latSum / Math.max(1e-6, wSum);
+      const cLon = lonSum / Math.max(1e-6, wSum);
+      const cosLat = Math.max(0.2, Math.cos(cLat * Math.PI / 180));
+      let maxDistKm = 0;
+      for (const [lat, lon] of cells) {
+        const dKm = Math.hypot((lat - cLat) * 111.32, (lon - cLon) * 111.32 * cosLat);
+        if (dKm > maxDistKm) maxDistKm = dKm;
+      }
+      const radiusKm = Math.max(22, Math.min(85, maxDistKm + 16));
+      alerts.push({
+        lat: cLat,
+        lon: cLon,
+        peakFfi,
+        peakMmHr,
+        peakP3h,
+        radiusKm,
+        cells: cells.length,
+        tier: peakFfi >= 1.2 ? 'warning' : 'watch',
+      });
+    }
+  }
+
+  alerts.sort((a, b) => b.peakFfi - a.peakFfi);
+  return alerts.slice(0, 12);
+}
+
+function renderFlashFloodMarkers(alerts) {
+  const sig = alerts.map((a) => `${a.tier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}:${a.peakFfi.toFixed(1)}`).join('|');
+  if (sig === overlayState.ffrMarkerKey) return;
+  clearFlashFloodMarkers();
+  overlayState.ffrMarkerKey = sig;
+  if (!overlayState.showFlashFlood || !map || !alerts.length) return;
+
+  const boltSvg = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 10-12h-7l1-8z"/></svg>';
+
+  for (const a of alerts) {
+    const el = document.createElement('div');
+    el.className = `ffr-pin ${a.tier === 'warning' ? 'ffr-warning' : 'ffr-watch'}`;
+    el.title = `Flash Flood ${a.tier === 'warning' ? 'Warning' : 'Watch'} · ${fmtRain(a.peakMmHr, 1)}`;
+    el.innerHTML = `${boltSvg}<span>${a.tier === 'warning' ? 'Warning' : 'Watch'}</span>`;
+
+    el.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (overlayState.activeFfrPopup) {
+        try { overlayState.activeFfrPopup.remove(); } catch (_) {}
+      }
+      const validText = $('fb-callout')?.textContent?.trim() || $('time-readout')?.textContent?.trim() || 'Current';
+      const color = a.tier === 'warning' ? '#dc2626' : '#d97706';
+      const title = a.tier === 'warning' ? 'Flash Flood Warning' : 'Flash Flood Watch';
+      const srcTag = a.source === 'obs' ? 'Observed Gauge' : 'Forecast QPF';
+      const locLine = a.label
+        ? `${_escShelter(a.label)} · ~${Math.round(a.radiusKm)} km radius`
+        : `${a.lat.toFixed(3)}°, ${a.lon.toFixed(3)}° · ~${Math.round(a.radiusKm)} km radius`;
+      const html = `
+        <div style="font-family:Inter,sans-serif;font-size:12px;line-height:1.45;min-width:215px;max-width:270px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:3px;">
+            <span style="font-weight:700;color:${color};">⚡ ${title}</span>
+            <span style="font-size:10px;font-weight:600;color:#475569;background:#f1f5f9;padding:1px 6px;border-radius:999px;">${srcTag}</span>
+          </div>
+          <div style="font-size:11px;color:#475569;margin-bottom:6px;">${locLine}</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;font-size:11.5px;">
+            <div><span style="color:#64748b;">Peak Rate:</span> <strong>${fmtRain(a.peakMmHr, 1)}</strong></div>
+            <div><span style="color:#64748b;">3h Total:</span> <strong>${a.peakP3h.toFixed(0)} mm</strong></div>
+            <div><span style="color:#64748b;">FFI:</span> <strong>${a.peakFfi.toFixed(2)}</strong></div>
+            <div><span style="color:#64748b;">Valid:</span> <strong>${_escShelter(validText)}</strong></div>
+          </div>
+          <div style="margin-top:6px;padding-top:5px;border-top:1px solid #e2e8f0;font-size:10.5px;color:#64748b;">
+            Convective flash-flood risk. Avoid underpasses, low-lying roads, and drainage channels.
+          </div>
+        </div>`;
+      overlayState.activeFfrPopup = new maplibregl.Popup({ offset: 14, closeButton: true, maxWidth: '280px' })
+        .setLngLat([a.lon, a.lat])
+        .setHTML(html)
+        .addTo(map);
+    });
+
+    const mk = new maplibregl.Marker({ element: el, anchor: 'center' })
+      .setLngLat([a.lon, a.lat])
+      .addTo(map);
+    overlayState.ffrMarkers.push(mk);
+  }
+}
+
+function ensureGlobalProjCache(gw, gh, w, h, tw, th) {
+  const cellCount = gw * gh;
+  const ctr = map.getCenter();
+  const zoom = map.getZoom();
+  const projKey = `${ctr.lng.toFixed(4)}:${ctr.lat.toFixed(4)}:${zoom.toFixed(3)}:${w}x${h}:${tw}x${th}`;
+  let pc = wxAnim.projCache;
+  if (!pc || pc.key !== projKey || pc.valid.length !== cellCount) {
+    if (!pc || pc.valid.length !== cellCount) {
+      pc = {
+        key: projKey,
+        i00: new Uint32Array(cellCount),
+        i10: new Uint32Array(cellCount),
+        i01: new Uint32Array(cellCount),
+        i11: new Uint32Array(cellCount),
+        w00: new Float32Array(cellCount),
+        w10: new Float32Array(cellCount),
+        w01: new Float32Array(cellCount),
+        w11: new Float32Array(cellCount),
+        valid: new Uint8Array(cellCount),
+      };
+      wxAnim.projCache = pc;
+    } else {
+      pc.key = projKey;
+    }
+    const { i00, i10, i01, i11, w00, w10, w01, w11, valid } = pc;
+    const flatNorth = Math.abs(map.getPitch()) < 0.01 && Math.abs(map.getBearing()) < 0.01;
+    if (flatNorth) {
+      const tl = map.unproject([0, 0]);
+      const br = map.unproject([w, h]);
+      const lonW = tl.lng;
+      const lonSpan = br.lng - tl.lng;
+      const toMercY = (latDeg) => {
+        const rad = Math.max(-85.0511, Math.min(85.0511, latDeg)) * Math.PI / 180;
+        return Math.log(Math.tan(Math.PI / 4 + rad / 2));
+      };
+      const mercTop = toMercY(tl.lat);
+      const mercSpan = toMercY(br.lat) - mercTop;
+      const c0Arr = new Uint32Array(gw);
+      const c1Arr = new Uint32Array(gw);
+      const txArr = new Float32Array(gw);
+      for (let gx = 0; gx < gw; gx++) {
+        const lng = lonW + ((gx + 0.5) / gw) * lonSpan;
+        const lonNorm = ((((lng + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
+        const c0 = Math.floor(lonNorm) % tw;
+        c0Arr[gx] = c0;
+        c1Arr[gx] = (c0 + 1) % tw;
+        txArr[gx] = lonNorm - Math.floor(lonNorm);
+      }
+      for (let gy = 0; gy < gh; gy++) {
+        const my = mercTop + ((gy + 0.5) / gh) * mercSpan;
+        const lat = (2 * Math.atan(Math.exp(my)) - Math.PI / 2) * 180 / Math.PI;
+        const rowBase = gy * gw;
+        if (lat > 85.0 || lat < -85.0) {
+          valid.fill(0, rowBase, rowBase + gw);
+          continue;
+        }
+        const latNorm = ((90.0 - lat) / 180.0) * (th - 1);
+        const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
+        const r1 = Math.min(th - 1, r0 + 1);
+        const ty = latNorm - r0;
+        const omy = 1 - ty;
+        const r0Off = r0 * tw;
+        const r1Off = r1 * tw;
+        for (let gx = 0; gx < gw; gx++) {
+          const gi = rowBase + gx;
+          valid[gi] = 1;
+          const c0 = c0Arr[gx];
+          const c1 = c1Arr[gx];
+          const tx = txArr[gx];
+          const omx = 1 - tx;
+          i00[gi] = (r0Off + c0) * 4;
+          i10[gi] = (r0Off + c1) * 4;
+          i01[gi] = (r1Off + c0) * 4;
+          i11[gi] = (r1Off + c1) * 4;
+          w00[gi] = omx * omy;
+          w10[gi] = tx * omy;
+          w01[gi] = omx * ty;
+          w11[gi] = tx * ty;
+        }
+      }
+    } else {
+      for (let gy = 0; gy < gh; gy++) {
+        const sy = ((gy + 0.5) / gh) * h;
+        const rowBase = gy * gw;
+        for (let gx = 0; gx < gw; gx++) {
+          const gi = rowBase + gx;
+          const sx = ((gx + 0.5) / gw) * w;
+          const ll = map.unproject([sx, sy]);
+          if (ll.lat > 85.0 || ll.lat < -85.0) {
+            valid[gi] = 0;
+            continue;
+          }
+          valid[gi] = 1;
+          const lonNorm = ((((ll.lng + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
+          const latNorm = ((90.0 - Math.max(-90.0, Math.min(90.0, ll.lat))) / 180.0) * (th - 1);
+          const c0 = Math.floor(lonNorm) % tw;
+          const c1 = (c0 + 1) % tw;
+          const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
+          const r1 = Math.min(th - 1, r0 + 1);
+          const tx = lonNorm - Math.floor(lonNorm);
+          const ty = latNorm - r0;
+          i00[gi] = (r0 * tw + c0) * 4;
+          i10[gi] = (r0 * tw + c1) * 4;
+          i01[gi] = (r1 * tw + c0) * 4;
+          i11[gi] = (r1 * tw + c1) * 4;
+          w00[gi] = (1 - tx) * (1 - ty);
+          w10[gi] = tx * (1 - ty);
+          w01[gi] = (1 - tx) * ty;
+          w11[gi] = tx * ty;
+        }
+      }
+    }
+  }
+  return pc;
+}
+
+async function inflateZlibB64(b64) {
+  const bin = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
+  const ds = new DecompressionStream('deflate');
+  const writer = ds.writable.getWriter();
+  writer.write(bin);
+  writer.close();
+  const buf = await new Response(ds.readable).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+function paintFf1Canvas(cv, depth2cm, cols, rows, scale = 1.0) {
+  const ctx = cv.getContext('2d');
+  const img = ctx.createImageData(cols, rows);
+  const out = img.data;
+  const clean = new Float32Array(cols * rows);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const i = r * cols + c;
+      const dM = depth2cm[i] * 0.02 * scale;
+      if (dM < 0.15) continue;
+      let nb = 0;
+      for (let dr = -1; dr <= 1; dr++) {
+        const nr = r + dr;
+        if (nr < 0 || nr >= rows) continue;
+        for (let dc = -1; dc <= 1; dc++) {
+          if (dr === 0 && dc === 0) continue;
+          const nc = c + dc;
+          if (nc < 0 || nc >= cols) continue;
+          if (depth2cm[nr * cols + nc] * 0.02 * scale >= 0.14) nb++;
+        }
+      }
+      if (nb >= 2 || dM >= 0.45) clean[i] = dM;
+    }
+  }
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const i = r * cols + c;
+      let v = clean[i];
+      if (v < 0.15) {
+        let s = 0, cnt = 0;
+        for (let dr = -1; dr <= 1; dr++) {
+          const nr = r + dr;
+          if (nr < 0 || nr >= rows) continue;
+          for (let dc = -1; dc <= 1; dc++) {
+            const nc = c + dc;
+            if (nc < 0 || nc >= cols) continue;
+            const nv = clean[nr * cols + nc];
+            if (nv >= 0.15) { s += nv; cnt++; }
+          }
+        }
+        if (cnt >= 4) v = (s / cnt) * 0.72;
+      }
+      if (v < 0.14) continue;
+      const pi = i * 4;
+      if (v < 0.35) {
+        const t = Math.max(0, (v - 0.14) / 0.21);
+        out[pi] = Math.round(56 - t * 42);
+        out[pi + 1] = Math.round(189 - t * 24);
+        out[pi + 2] = Math.round(248 - t * 15);
+        out[pi + 3] = Math.round(125 + t * 65);
+      } else if (v < 0.80) {
+        const t = (v - 0.35) / 0.45;
+        out[pi] = Math.round(14 + t * 23);
+        out[pi + 1] = Math.round(165 - t * 66);
+        out[pi + 2] = Math.round(233 + t * 2);
+        out[pi + 3] = Math.round(190 + t * 35);
+      } else {
+        const t = Math.min(1.0, (v - 0.80) / 0.80);
+        out[pi] = Math.round(37 + t * 42);
+        out[pi + 1] = Math.round(99 - t * 29);
+        out[pi + 2] = Math.round(235 - t * 6);
+        out[pi + 3] = 228;
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+function getActiveFf1Frame(p, targetMs) {
+  // Smooth physical recession tail after simulated endMs (tau = 12 h) so floodwater never drops off a cliff
+  const extraHr = targetMs > p.endMs ? (targetMs - p.endMs) / 3600_000 : 0;
+  const scale = extraHr > 0 ? Math.exp(-extraHr / 12.0) : 1.0;
+  const scaleKey = Math.round(scale * 20);
+  if (Array.isArray(p.frames) && p.frames.length) {
+    let bestIdx = 0;
+    let bestDt = Math.abs(p.frames[0].timeMs - targetMs);
+    for (let i = 1; i < p.frames.length; i++) {
+      const dt = Math.abs(p.frames[i].timeMs - targetMs);
+      if (dt < bestDt) {
+        bestDt = dt;
+        bestIdx = i;
+      }
+    }
+    return { key: `${bestIdx}:${scaleKey}`, depth2cm: p.frames[bestIdx].depth2cm, scale };
+  }
+  return { key: `-1:${scaleKey}`, depth2cm: p.depth2cm, scale };
+}
+
+async function ensureFf1Data() {
+  if (overlayState.ff1Patches !== null || overlayState.ff1Loading) return overlayState.ff1Patches;
+  overlayState.ff1Loading = true;
+  try {
+    const resp = await fetch(apiUrl('api/v1/live/ff1'));
+    if (resp.ok) {
+      const data = await resp.json();
+      const rawPatches = Array.isArray(data?.patches) ? data.patches : [];
+      const decoded = [];
+      for (const p of rawPatches) {
+        if (!p.depth_2cm_zlib_b64 || !Array.isArray(p.bounds) || p.bounds.length !== 4) continue;
+        try {
+          const depth2cm = await inflateZlibB64(p.depth_2cm_zlib_b64);
+          const cols = Number(p.cols) || 0;
+          const rows = Number(p.rows) || 0;
+          if (cols <= 0 || rows <= 0 || depth2cm.length !== cols * rows) continue;
+          const frames = [];
+          if (Array.isArray(p.frames) && p.frames.length) {
+            for (const fr of p.frames) {
+              if (!fr.depth_2cm_zlib_b64 || !fr.time_utc) continue;
+              const fMs = Date.parse(fr.time_utc);
+              if (!Number.isFinite(fMs)) continue;
+              const fd = await inflateZlibB64(fr.depth_2cm_zlib_b64);
+              if (fd.length === cols * rows) frames.push({ timeMs: fMs, depth2cm: fd });
+            }
+            frames.sort((a, b) => a.timeMs - b.timeMs);
+          }
+          const cv = document.createElement('canvas');
+          cv.width = cols;
+          cv.height = rows;
+          paintFf1Canvas(cv, depth2cm, cols, rows);
+          decoded.push({
+            id: `ff1-p-${decoded.length}`,
+            name: String(p.name || ''),
+            bounds: p.bounds,
+            cols,
+            rows,
+            startMs: Date.parse(p.storm_start_utc || '') || 0,
+            peakMs: Date.parse(p.storm_peak_utc || '') || 0,
+            endMs: Date.parse(p.storm_end_utc || '') || 0,
+            peakDepthM: Number(p.peak_depth_m || 0),
+            areaKm2: Number(p.flooded_area_km2 || 0),
+            peakRain5m: Number(p.peak_rain_5m_mm_hr || 0),
+            totalRainMm: Number(p.total_rain_mm || 0),
+            s1Sat: Number.isFinite(Number(p.s1_saturation)) ? Number(p.s1_saturation) : null,
+            s1ApiMm: Number.isFinite(Number(p.s1_api_mm)) ? Number(p.s1_api_mm) : null,
+            depth2cm,
+            frames,
+            paintedFrameIdx: -1,
+            canvas: cv,
+          });
+        } catch (_) {}
+      }
+      overlayState.ff1Patches = decoded;
+    }
+  } catch (_) {}
+  overlayState.ff1Loading = false;
+  if (overlayState.ff1Patches && overlayState.ff1Patches.length) {
+    if (overlayState.showFlashFlood) renderFlashFloodOverlay(true);
+    if (typeof updateLiveMetrics === 'function') updateLiveMetrics();
+  }
+  return overlayState.ff1Patches;
+}
+
+function sampleFf1DepthAt(lon, lat, targetMs) {
+  const patches = overlayState.ff1Patches;
+  if (state.profile === 'researcher' || !Array.isArray(patches) || !patches.length) return null;
+  let best = null;
+  for (const p of patches) {
+    if (targetMs < p.startMs - 1800_000 || targetMs > p.endMs + 36 * 3600_000) continue;
+    const [minLon, minLat, maxLon, maxLat] = p.bounds;
+    if (lon < minLon || lon > maxLon || lat < minLat || lat > maxLat) continue;
+    const col = Math.floor(((lon - minLon) / Math.max(1e-9, maxLon - minLon)) * p.cols);
+    const row = Math.floor(((maxLat - lat) / Math.max(1e-9, maxLat - minLat)) * p.rows);
+    if (col < 0 || col >= p.cols || row < 0 || row >= p.rows) continue;
+    const activeFr = getActiveFf1Frame(p, targetMs);
+    const dM = activeFr.depth2cm[row * p.cols + col] * 0.02 * activeFr.scale;
+    if (dM >= 0.15 && (!best || dM > best.depthM)) {
+      best = {
+        depthM: dM,
+        name: p.name,
+        areaKm2: p.areaKm2,
+        peakRain5m: p.peakRain5m,
+        totalRainMm: p.totalRainMm,
+        s1Sat: p.s1Sat,
+        s1ApiMm: p.s1ApiMm,
+      };
+    }
+  }
+  return best;
+}
+
+function syncFf1MapLayers(targetMs) {
+  if (!map || !map.isStyleLoaded()) return;
+  const patches = overlayState.ff1Patches;
+  // Physical 30m FF1 water belongs to the unified floodwater (CF1 = F1 + FF1) layer across Obs -> NOW -> Forecast
+  const show = Boolean(
+    state.profile !== 'researcher' &&
+    Array.isArray(patches) &&
+    patches.length
+  );
+  if (!Array.isArray(patches)) return;
+  const beforeId = (typeof findFloodInsertBeforeId === 'function' ? findFloodInsertBeforeId() : undefined)
+    || (typeof findFirstLabelLayerId === 'function' ? findFirstLabelLayerId() : undefined);
+
+  for (const p of patches) {
+    const active = show && targetMs >= p.startMs - 1800_000 && targetMs <= p.endMs + 36 * 3600_000;
+    const srcId = p.id;
+    const lyrId = `${p.id}-lyr`;
+    const hasLyr = Boolean(map.getLayer(lyrId));
+    if (active) {
+      const fr = getActiveFf1Frame(p, targetMs);
+      const frameChanged = fr.key !== p.paintedFrameKey;
+      if (frameChanged) {
+        paintFf1Canvas(p.canvas, fr.depth2cm, p.cols, p.rows, fr.scale);
+        p.paintedFrameKey = fr.key;
+      }
+      if (!map.getSource(srcId)) {
+        const [minLon, minLat, maxLon, maxLat] = p.bounds;
+        try {
+          map.addSource(srcId, {
+            type: 'canvas',
+            canvas: p.canvas,
+            animate: false,
+            coordinates: [
+              [minLon, maxLat],
+              [maxLon, maxLat],
+              [maxLon, minLat],
+              [minLon, minLat],
+            ],
+          });
+          map.addLayer(
+            {
+              id: lyrId,
+              type: 'raster',
+              source: srcId,
+              paint: {
+                'raster-opacity': 0.90,
+                'raster-resampling': 'linear',
+                'raster-fade-duration': 0,
+              },
+            },
+            beforeId
+          );
+        } catch (_) {}
+      } else {
+        if (frameChanged) {
+          const src = map.getSource(srcId);
+          if (src && typeof src.play === 'function' && typeof src.pause === 'function') {
+            src.play();
+            src.pause();
+          }
+          map.triggerRepaint();
+        }
+        if (hasLyr) {
+          try { map.setLayoutProperty(lyrId, 'visibility', 'visible'); } catch (_) {}
+        }
+      }
+    } else if (hasLyr) {
+      try { map.setLayoutProperty(lyrId, 'visibility', 'none'); } catch (_) {}
+    }
+  }
+}
+
+async function ensureRainObsData() {
+  if (overlayState.rainObsData || overlayState.rainObsLoading) return overlayState.rainObsData;
+  overlayState.rainObsLoading = true;
+  try {
+    const resp = await fetch(apiUrl('api/v1/live/rain-obs'));
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data && Array.isArray(data.points)) {
+        overlayState.rainObsData = data;
+      }
+    }
+  } catch (_) {}
+  overlayState.rainObsLoading = false;
+  if (overlayState.rainObsData && overlayState.showFlashFlood) {
+    renderFlashFloodOverlay(true);
+  }
+  return overlayState.rainObsData;
+}
+
+function findActiveFlashFloodAlertAt(lon, lat) {
+  const alerts = overlayState.ffrAlerts;
+  if (!overlayState.showFlashFlood || !Array.isArray(alerts) || !alerts.length) return null;
+  const cosLat = Math.max(0.2, Math.cos(lat * Math.PI / 180));
+  let best = null;
+  for (const a of alerts) {
+    const dKm = Math.hypot((a.lat - lat) * 111.32, (a.lon - lon) * 111.32 * cosLat);
+    if (dKm <= a.radiusKm) {
+      if (!best || a.peakFfi > best.peakFfi) best = a;
+    }
+  }
+  return best;
+}
+
+function sampleObservedRainAt(lon, lat, targetMs) {
+  const pts = overlayState.rainObsData?.points;
+  if (!Array.isArray(pts) || !pts.length) return null;
+  if (targetMs > getClockNowMs() + 1800_000) return null;
+  const kCur = fmtUtcHourKey(targetMs);
+  const cosLat = Math.max(0.2, Math.cos(lat * Math.PI / 180));
+  let bestDist = 15.0;
+  let bestVal = null;
+  for (const p of pts) {
+    const hu = p.hourly_utc;
+    if (!hu || !(kCur in hu)) continue;
+    const dKm = Math.hypot((Number(p.lat) - lat) * 111.32, (Number(p.lon) - lon) * 111.32 * cosLat);
+    if (dKm < bestDist) {
+      bestDist = dKm;
+      bestVal = Number(hu[kCur]);
+    }
+  }
+  return bestVal;
+}
+
+function fmtUtcHourKey(ms) {
+  const d = new Date(Math.floor(ms / 3600_000) * 3600_000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:00:00Z`;
+}
+
+function detectObservedFlashFloodAlerts(targetMs) {
+  const pts = overlayState.rainObsData?.points;
+  if (!map || !Array.isArray(pts) || !pts.length) return null;
+  const kCur = fmtUtcHourKey(targetMs);
+  const kPrev = fmtUtcHourKey(targetMs - 3600_000);
+  const kPrev2 = fmtUtcHourKey(targetMs - 7200_000);
+
+  const b = map.getBounds();
+  const minLat = b.getSouth() - 0.35;
+  const maxLat = b.getNorth() + 0.35;
+  const minLon = b.getWest() - 0.35;
+  const maxLon = b.getEast() + 0.35;
+
+  let anyHourMatch = false;
+  const hits = [];
+  for (const p of pts) {
+    const hu = p.hourly_utc;
+    if (!hu || typeof hu !== 'object') continue;
+    if (kCur in hu || kPrev in hu) anyHourMatch = true;
+    const lat = Number(p.lat);
+    const lon = Number(p.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    if (lat < minLat || lat > maxLat || lon < minLon || lon > maxLon) continue;
+    const p1h = Number(hu[kCur] || 0);
+    const p3h = Number(hu[kPrev2] || 0) + Number(hu[kPrev] || 0) + p1h;
+    if (p1h < 15.0 && p3h < 35.0) continue;
+    const ffi = Math.max(p1h / 25.0, p3h / 45.0);
+    if (ffi < 0.6) continue;
+    hits.push({
+      lat,
+      lon,
+      name: String(p.name || '').trim(),
+      p1h,
+      p3h,
+      ffi,
+      tier: (p1h >= 30.0 || p3h >= 55.0 || ffi >= 1.2) ? 'warning' : 'watch',
+    });
+  }
+  if (!anyHourMatch) return null;
+  if (!hits.length) return [];
+
+  // Cluster triggered gauges within 10 km into crisp city-scale alerts
+  hits.sort((a, b) => b.ffi - a.ffi);
+  const used = new Uint8Array(hits.length);
+  const alerts = [];
+  for (let i = 0; i < hits.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const seed = hits[i];
+    const cosLat = Math.max(0.2, Math.cos(seed.lat * Math.PI / 180));
+    let maxDistKm = 0;
+    let peakFfi = seed.ffi;
+    let peakMmHr = seed.p1h;
+    let peakP3h = seed.p3h;
+    let tier = seed.tier;
+    for (let j = i + 1; j < hits.length; j++) {
+      if (used[j]) continue;
+      const dKm = Math.hypot((hits[j].lat - seed.lat) * 111.32, (hits[j].lon - seed.lon) * 111.32 * cosLat);
+      if (dKm <= 10.0) {
+        used[j] = 1;
+        if (dKm > maxDistKm) maxDistKm = dKm;
+        if (hits[j].ffi > peakFfi) peakFfi = hits[j].ffi;
+        if (hits[j].p1h > peakMmHr) peakMmHr = hits[j].p1h;
+        if (hits[j].p3h > peakP3h) peakP3h = hits[j].p3h;
+        if (hits[j].tier === 'warning') tier = 'warning';
+      }
+    }
+    alerts.push({
+      lat: seed.lat,
+      lon: seed.lon,
+      label: seed.name,
+      source: 'obs',
+      peakFfi,
+      peakMmHr,
+      peakP3h,
+      radiusKm: Math.max(6.5, Math.min(14.0, maxDistKm + 5.5)),
+      tier,
+    });
+  }
+  return alerts.slice(0, 14);
+}
+
+function renderFlashFloodOverlay(force) {
+  const cvs = ensureWeatherCanvases();
+  if (!cvs || !map || !cvs.ffrCanvas) return;
+  const fcv = cvs.ffrCanvas;
+  const rect = map.getContainer().getBoundingClientRect();
+  const w = Math.max(1, Math.round(rect.width));
+  const h = Math.max(1, Math.round(rect.height));
+  if (fcv.width !== w || fcv.height !== h) {
+    fcv.width = w;
+    fcv.height = h;
+  }
+  const fctx = fcv.getContext('2d');
+  fcv.style.pointerEvents = 'none';
+  const cntEl = $('ov-flash-flood-count');
+  const targetMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : getClockNowMs();
+  if (overlayState.ff1Patches === null && !overlayState.ff1Loading) {
+    ensureFf1Data();
+  }
+  syncFf1MapLayers(targetMs);
+  if (!overlayState.showFlashFlood || state.profile === 'researcher') {
+    fctx.clearRect(0, 0, w, h);
+    wxAnim.ffrLastKey = '';
+    const hadAlerts = overlayState.ffrAlerts.length > 0;
+    overlayState.ffrAlerts = [];
+    clearFlashFloodMarkers();
+    if (cntEl) cntEl.textContent = '';
+    if (hadAlerts && typeof renderAlertsButtonAndDropdown === 'function') {
+      renderAlertsButtonAndDropdown(cachedFloodClusters || []);
+    }
+    return;
+  }
+  if (!overlayState.rainObsData && !overlayState.rainObsLoading) {
+    ensureRainObsData();
+  }
+
+  const isObsWindow = targetMs <= getClockNowMs() + 1800_000;
+  const ctr = map.getCenter();
+  let alerts = null;
+  let key = '';
+
+  if (isObsWindow && overlayState.rainObsData) {
+    const obsHourKey = fmtUtcHourKey(targetMs);
+    key = `ffr-obs:${obsHourKey}:${ctr.lng.toFixed(3)}:${ctr.lat.toFixed(3)}:${map.getZoom().toFixed(2)}:${w}x${h}`;
+    if (!force && wxAnim.ffrLastKey === key) return;
+    alerts = detectObservedFlashFloodAlerts(targetMs);
+  }
+
+  if (alerts === null) {
+    if (!wxAnim.meta) {
+      ensureGlobalWeatherMeta();
+      return;
+    }
+    const { s0, s1, alpha } = pickGlobalStepBracket(wxAnim.meta);
+    const { sPrev, sNext, isHourly3h } = getFfiNeighborSteps(wxAnim.meta, s0);
+    const tex0 = wxAnim.stepCache.get(s0);
+    const tex1 = s1 !== s0 ? wxAnim.stepCache.get(s1) : tex0;
+    const texPrev = isHourly3h ? wxAnim.stepCache.get(sPrev) : null;
+    const texNext = isHourly3h ? wxAnim.stepCache.get(sNext) : null;
+    if (!tex0) ensureGlobalWeatherStep(s0);
+    if (s1 !== s0 && !tex1) ensureGlobalWeatherStep(s1);
+    if (isHourly3h && !texPrev) ensureGlobalWeatherStep(sPrev);
+    if (isHourly3h && !texNext) ensureGlobalWeatherStep(sNext);
+    const tex = tex0 || tex1;
+    if (!tex) return;
+
+    const has3h = Boolean(
+      texPrev && texNext &&
+      texPrev.width === tex.width && texPrev.height === tex.height &&
+      texNext.width === tex.width && texNext.height === tex.height
+    );
+    const blendBoth = Boolean(
+      tex0 && tex1 && tex0 !== tex1 && alpha > 0.001 &&
+      tex0.width === tex1.width && tex0.height === tex1.height
+    );
+    key = `ffr:${s0}-${s1}:${blendBoth ? alpha.toFixed(2) : (tex0 ? '0' : '1')}:${has3h ? '3h' : '1h'}:${ctr.lng.toFixed(3)}:${ctr.lat.toFixed(3)}:${map.getZoom().toFixed(2)}:${w}x${h}`;
+    if (!force && wxAnim.ffrLastKey === key) return;
+    const tpMax = Number(wxAnim.meta.tp3h_max_mm || 60);
+    alerts = detectFlashFloodAlerts(tex, blendBoth ? tex1 : null, has3h ? texPrev : null, has3h ? texNext : null, alpha, tpMax);
+  }
+  wxAnim.ffrLastKey = key;
+  const prevSig = overlayState.ffrAlerts.map((a) => `${a.tier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}`).join('|');
+  const nextSig = alerts.map((a) => `${a.tier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}`).join('|');
+  overlayState.ffrAlerts = alerts;
+  if (cntEl) cntEl.textContent = alerts.length > 0 ? String(alerts.length) : '';
+
+  fctx.clearRect(0, 0, w, h);
+  for (const a of alerts) {
+    const pt = map.project([a.lon, a.lat]);
+    const cosLat = Math.max(0.2, Math.cos(a.lat * Math.PI / 180));
+    const dLon = a.radiusKm / (111.32 * cosLat);
+    const edgePt = map.project([a.lon + dLon, a.lat]);
+    const radPx = Math.max(18, Math.hypot(edgePt.x - pt.x, edgePt.y - pt.y));
+    const isWarn = a.tier === 'warning';
+
+    fctx.save();
+    fctx.beginPath();
+    fctx.arc(pt.x, pt.y, radPx, 0, Math.PI * 2);
+    fctx.fillStyle = isWarn ? 'rgba(220, 38, 38, 0.13)' : 'rgba(245, 158, 11, 0.12)';
+    fctx.fill();
+    fctx.lineWidth = isWarn ? 2.2 : 1.8;
+    fctx.strokeStyle = isWarn ? 'rgba(220, 38, 38, 0.88)' : 'rgba(217, 119, 6, 0.86)';
+    fctx.setLineDash(isWarn ? [7, 5] : [5, 5]);
+    fctx.stroke();
+
+    if (isWarn && radPx >= 28) {
+      fctx.beginPath();
+      fctx.arc(pt.x, pt.y, radPx * 0.52, 0, Math.PI * 2);
+      fctx.setLineDash([]);
+      fctx.lineWidth = 1.1;
+      fctx.strokeStyle = 'rgba(220, 38, 38, 0.34)';
+      fctx.stroke();
+    }
+    fctx.restore();
+  }
+
+  renderFlashFloodMarkers(alerts);
+  if (prevSig !== nextSig && typeof renderAlertsButtonAndDropdown === 'function') {
+    renderAlertsButtonAndDropdown(cachedFloodClusters || []);
+  }
+}
+
 function renderWeatherOverlay(force) {
+  renderFlashFloodOverlay(force);
   const cvs = ensureWeatherCanvases();
   if (!cvs || !map) return;
   const rcv = cvs.rainCanvas;
@@ -9621,116 +11050,7 @@ function renderWeatherOverlay(force) {
   const spdScale = Math.min(0.15, Math.max(0.05, 0.035 + zoom * 0.014));
   let hasStorm = false;
 
-  const projKey = `${ctr.lng.toFixed(4)}:${ctr.lat.toFixed(4)}:${zoom.toFixed(3)}:${w}x${h}:${tw}x${th}`;
-  let pc = wxAnim.projCache;
-  if (!pc || pc.key !== projKey || pc.valid.length !== cellCount) {
-    if (!pc || pc.valid.length !== cellCount) {
-      pc = {
-        key: projKey,
-        i00: new Uint32Array(cellCount),
-        i10: new Uint32Array(cellCount),
-        i01: new Uint32Array(cellCount),
-        i11: new Uint32Array(cellCount),
-        w00: new Float32Array(cellCount),
-        w10: new Float32Array(cellCount),
-        w01: new Float32Array(cellCount),
-        w11: new Float32Array(cellCount),
-        valid: new Uint8Array(cellCount),
-      };
-      wxAnim.projCache = pc;
-    } else {
-      pc.key = projKey;
-    }
-    const { i00, i10, i01, i11, w00, w10, w01, w11, valid } = pc;
-    const flatNorth = Math.abs(map.getPitch()) < 0.01 && Math.abs(map.getBearing()) < 0.01;
-    if (flatNorth) {
-      // Closed-form Web Mercator: 2 unproject() calls total instead of 9,000 (~100x faster pan/zoom)
-      const tl = map.unproject([0, 0]);
-      const br = map.unproject([w, h]);
-      const lonW = tl.lng;
-      const lonSpan = br.lng - tl.lng;
-      const toMercY = (latDeg) => {
-        const rad = Math.max(-85.0511, Math.min(85.0511, latDeg)) * Math.PI / 180;
-        return Math.log(Math.tan(Math.PI / 4 + rad / 2));
-      };
-      const mercTop = toMercY(tl.lat);
-      const mercSpan = toMercY(br.lat) - mercTop;
-      const c0Arr = new Uint32Array(gw);
-      const c1Arr = new Uint32Array(gw);
-      const txArr = new Float32Array(gw);
-      for (let gx = 0; gx < gw; gx++) {
-        const lng = lonW + ((gx + 0.5) / gw) * lonSpan;
-        const lonNorm = ((((lng + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
-        const c0 = Math.floor(lonNorm) % tw;
-        c0Arr[gx] = c0;
-        c1Arr[gx] = (c0 + 1) % tw;
-        txArr[gx] = lonNorm - Math.floor(lonNorm);
-      }
-      for (let gy = 0; gy < gh; gy++) {
-        const my = mercTop + ((gy + 0.5) / gh) * mercSpan;
-        const lat = (2 * Math.atan(Math.exp(my)) - Math.PI / 2) * 180 / Math.PI;
-        const rowBase = gy * gw;
-        if (lat > 85.0 || lat < -85.0) {
-          valid.fill(0, rowBase, rowBase + gw);
-          continue;
-        }
-        const latNorm = ((90.0 - lat) / 180.0) * (th - 1);
-        const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
-        const r1 = Math.min(th - 1, r0 + 1);
-        const ty = latNorm - r0;
-        const omy = 1 - ty;
-        const r0Off = r0 * tw;
-        const r1Off = r1 * tw;
-        for (let gx = 0; gx < gw; gx++) {
-          const gi = rowBase + gx;
-          valid[gi] = 1;
-          const c0 = c0Arr[gx];
-          const c1 = c1Arr[gx];
-          const tx = txArr[gx];
-          const omx = 1 - tx;
-          i00[gi] = (r0Off + c0) * 4;
-          i10[gi] = (r0Off + c1) * 4;
-          i01[gi] = (r1Off + c0) * 4;
-          i11[gi] = (r1Off + c1) * 4;
-          w00[gi] = omx * omy;
-          w10[gi] = tx * omy;
-          w01[gi] = omx * ty;
-          w11[gi] = tx * ty;
-        }
-      }
-    } else {
-      for (let gy = 0; gy < gh; gy++) {
-        const sy = ((gy + 0.5) / gh) * h;
-        const rowBase = gy * gw;
-        for (let gx = 0; gx < gw; gx++) {
-          const gi = rowBase + gx;
-          const sx = ((gx + 0.5) / gw) * w;
-          const ll = map.unproject([sx, sy]);
-          if (ll.lat > 85.0 || ll.lat < -85.0) {
-            valid[gi] = 0;
-            continue;
-          }
-          valid[gi] = 1;
-          const lonNorm = ((((ll.lng + 180.0) % 360.0) + 360.0) % 360.0) / 360.0 * tw;
-          const latNorm = ((90.0 - Math.max(-90.0, Math.min(90.0, ll.lat))) / 180.0) * (th - 1);
-          const c0 = Math.floor(lonNorm) % tw;
-          const c1 = (c0 + 1) % tw;
-          const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
-          const r1 = Math.min(th - 1, r0 + 1);
-          const tx = lonNorm - Math.floor(lonNorm);
-          const ty = latNorm - r0;
-          i00[gi] = (r0 * tw + c0) * 4;
-          i10[gi] = (r0 * tw + c1) * 4;
-          i01[gi] = (r1 * tw + c0) * 4;
-          i11[gi] = (r1 * tw + c1) * 4;
-          w00[gi] = (1 - tx) * (1 - ty);
-          w10[gi] = tx * (1 - ty);
-          w01[gi] = (1 - tx) * ty;
-          w11[gi] = tx * ty;
-        }
-      }
-    }
-  }
+  const pc = ensureGlobalProjCache(gw, gh, w, h, tw, th);
 
   const { i00: pI00, i10: pI10, i01: pI01, i11: pI11, w00: pW00, w10: pW10, w01: pW01, w11: pW11, valid: pValid } = pc;
   const oneMinusAlpha = 1 - alpha;
