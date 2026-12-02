@@ -108,6 +108,9 @@ struct Ff1Spec {
     /// Optional per-cell Manning roughness `n` combining U1 land cover.
     #[serde(default)]
     manning_n_grid: Option<Vec<f32>>,
+    /// Optional per-cell static waterbody/detention-pond mask (`1` = lake/basin/pond, excluded from street flood output).
+    #[serde(default)]
+    water_mask: Option<Vec<u8>>,
     #[serde(default = "default_duration")]
     duration_s: f32,
     #[serde(default = "default_threshold")]
@@ -270,7 +273,7 @@ impl PartialOrd for HeapCell {
 /// verbatim, while filling deep closed DSM quarry/lake/pond pits (> `max_dep_m`) to their
 /// hydrological spill level minus `max_dep_m` so runoff overflows downstream instead of stacking
 /// 3-8 m deep inside non-river DSM artifacts.
-fn condition_dem_priority_flood(z_in: &[f32], cols: usize, rows: usize, max_dep_m: f32) -> (Vec<f32>, Vec<u8>) {
+fn condition_dem_priority_flood(z_in: &[f32], cols: usize, rows: usize, dx_m: f32, max_dep_m: f32) -> (Vec<f32>, Vec<u8>) {
     let n = cols * rows;
     let mut z_filled = vec![0.0_f32; n];
     let mut visited = vec![false; n];
@@ -312,17 +315,36 @@ fn condition_dem_priority_flood(z_in: &[f32], cols: usize, rows: usize, max_dep_
 
     let mut z_cond = Vec::with_capacity(n);
     let mut pond_mask = vec![0_u8; n];
-    for i in 0..n {
-        let dep = (z_filled[i] - z_in[i]).max(0.0);
-        if dep > 1.2 {
-            // Deep closed basin (> 1.2 m below spill): existing lake / retention pond / ex-mining quarry pit
-            pond_mask[i] = 1;
-            z_cond.push(z_filled[i]);
-        } else if dep > max_dep_m {
-            // Cap residual depression depth to max_dep_m while preserving natural spill connectivity
-            z_cond.push(z_filled[i] - max_dep_m);
-        } else {
-            z_cond.push(z_in[i]);
+    let inv_2dx = 1.0 / (2.0 * dx_m.max(1.0));
+    for r in 0..rows {
+        let rm = r.saturating_sub(1);
+        let rp = (r + 1).min(rows - 1);
+        for c in 0..cols {
+            let cm = c.saturating_sub(1);
+            let cp = (c + 1).min(cols - 1);
+            let i = r * cols + c;
+            let dep = (z_filled[i] - z_in[i]).max(0.0);
+            if dep > 1.2 {
+                // Deep closed basin (> 1.2 m below spill): existing lake / retention pond / ex-mining quarry pit
+                pond_mask[i] = 1;
+                z_cond.push(z_filled[i]);
+            } else if dep > 0.0 {
+                let dz_dx = (z_filled[r * cols + cp] - z_filled[r * cols + cm]) * inv_2dx;
+                let dz_dy = (z_filled[rp * cols + c] - z_filled[rm * cols + c]) * inv_2dx;
+                let slope = (dz_dx * dz_dx + dz_dy * dz_dy).sqrt();
+                if slope > 0.025 {
+                    // Rolling/hilly terrain (> 2.5% slope): fill closed micro-depressions so runoff routes
+                    // downhill through unmapped <30 m culverts instead of speckling hillsides.
+                    z_cond.push(z_filled[i]);
+                } else if dep > max_dep_m {
+                    // Flat urban/floodplain terrain: cap residual depression depth to max_dep_m
+                    z_cond.push(z_filled[i] - max_dep_m);
+                } else {
+                    z_cond.push(z_in[i]);
+                }
+            } else {
+                z_cond.push(z_in[i]);
+            }
         }
     }
     (z_cond, pond_mask)
@@ -360,10 +382,19 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
         _ => vec![spec.manning_n * spec.manning_n; n],
     };
     let (mut z_vec, mut pond_mask) = if spec.clean_isolated_pits {
-        condition_dem_priority_flood(&spec.z_m, cols, rows, 0.60)
+        condition_dem_priority_flood(&spec.z_m, cols, rows, dx, 0.60)
     } else {
         (spec.z_m.clone(), vec![0_u8; n])
     };
+    if let Some(wm) = &spec.water_mask {
+        if wm.len() == n {
+            for i in 0..n {
+                if wm[i] != 0 {
+                    pond_mask[i] = 1;
+                }
+            }
+        }
+    }
 
     // Mask open-sea & intertidal estuary/mudflat cells (z <= 0.85 m connected to domain edge) out of land flood output
     if spec.mask_ocean {
@@ -960,6 +991,7 @@ mod tests {
             s1_saturation: 0.0,
             drain_mm_hr_grid: None,
             manning_n_grid: None,
+            water_mask: None,
             duration_s: 1800.0,
             threshold_m: 0.10,
             clean_isolated_pits: false,
@@ -1004,6 +1036,7 @@ mod tests {
             s1_saturation: 0.0,
             drain_mm_hr_grid: None,
             manning_n_grid: None,
+            water_mask: None,
             duration_s: 1200.0,
             threshold_m: 0.15,
             clean_isolated_pits: true,
@@ -1037,6 +1070,7 @@ mod tests {
             s1_saturation: s1,
             drain_mm_hr_grid: None,
             manning_n_grid: None,
+            water_mask: None,
             duration_s: 1800.0,
             threshold_m: 0.01,
             clean_isolated_pits: true,
@@ -1081,7 +1115,7 @@ mod tests {
                 z[r * cols + c] = 9.60;
             }
         }
-        let (zc, pm) = condition_dem_priority_flood(&z, cols, rows, 0.60);
+        let (zc, pm) = condition_dem_priority_flood(&z, cols, rows, 30.0, 0.60);
         assert_eq!(pm[4 * cols + 4], 1, "deep quarry must be masked as pond");
         assert!(zc[4 * cols + 4] >= 10.0, "deep quarry filled to spill level");
         assert_eq!(pm[10 * cols + 10], 0, "shallow street depression must not be masked");
@@ -1101,6 +1135,7 @@ mod tests {
             s1_saturation: 0.8,
             drain_mm_hr_grid: None,
             manning_n_grid: None,
+            water_mask: None,
             duration_s: 3600.0,
             threshold_m: 0.15,
             clean_isolated_pits: false,
@@ -1147,6 +1182,7 @@ mod tests {
             s1_saturation: 1.0,
             drain_mm_hr_grid: None,
             manning_n_grid: None,
+            water_mask: None,
             duration_s: 1200.0,
             threshold_m: 0.05,
             clean_isolated_pits: false,
@@ -1210,6 +1246,7 @@ mod tests {
             s1_saturation: 1.0,
             drain_mm_hr_grid: None,
             manning_n_grid: None,
+            water_mask: None,
             duration_s: 1200.0,
             threshold_m: 0.05,
             clean_isolated_pits: false,
@@ -1256,6 +1293,7 @@ mod tests {
             s1_saturation: 1.0,
             drain_mm_hr_grid: None,
             manning_n_grid: None,
+            water_mask: None,
             duration_s: 1800.0,
             threshold_m: 0.05,
             clean_isolated_pits: false,
@@ -1308,6 +1346,7 @@ mod tests {
             s1_saturation: 0.6,
             drain_mm_hr_grid: None,
             manning_n_grid: None,
+            water_mask: None,
             duration_s: 3600.0,
             threshold_m: 0.15,
             clean_isolated_pits: false,
@@ -1353,6 +1392,7 @@ mod tests {
             s1_saturation: 0.5,
             drain_mm_hr_grid: None,
             manning_n_grid: None,
+            water_mask: None,
             duration_s: 1800.0,
             threshold_m: 0.15,
             clean_isolated_pits: false,
@@ -1381,6 +1421,7 @@ mod tests {
             s1_saturation: 0.95,
             drain_mm_hr_grid: None,
             manning_n_grid: None,
+            water_mask: None,
             duration_s: 4.0 * 86400.0, // 4 days: 3.5 sunny days then Day 4 rain
             threshold_m: 0.01,
             clean_isolated_pits: false,
@@ -1424,6 +1465,7 @@ mod tests {
             s1_saturation: 1.0,
             drain_mm_hr_grid: None,
             manning_n_grid: None,
+            water_mask: None,
             duration_s: 600.0,
             threshold_m: 0.01,
             clean_isolated_pits: false,
