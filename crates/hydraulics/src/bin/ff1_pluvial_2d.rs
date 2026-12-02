@@ -21,6 +21,9 @@ struct RainStop {
     start_s: f32,
     end_s: f32,
     rain_mm_hr: f32,
+    /// Optional bilinear corner rates `[nw, ne, sw, se]` in mm/hr for spatial QPF interpolation.
+    #[serde(default)]
+    corner_rain_mm_hr: Option<[f32; 4]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -193,14 +196,33 @@ struct Ff1Output {
     snapshots: Vec<Ff1Snapshot>,
 }
 
-fn rain_rate_at(stops: &[RainStop], t_s: f32) -> f32 {
-    let mut r = 0.0_f32;
+fn rain_field_at(stops: &[RainStop], t_s: f32) -> (f32, Option<[f32; 4]>) {
+    let mut r_max = 0.0_f32;
+    let mut best_corners: Option<[f32; 4]> = None;
     for s in stops {
         if t_s >= s.start_s && t_s < s.end_s {
-            r = r.max(s.rain_mm_hr.max(0.0));
+            if let Some(c) = s.corner_rain_mm_hr {
+                let c_clean = [c[0].max(0.0), c[1].max(0.0), c[2].max(0.0), c[3].max(0.0)];
+                let cm = c_clean[0].max(c_clean[1]).max(c_clean[2]).max(c_clean[3]);
+                if cm >= r_max {
+                    r_max = cm;
+                    best_corners = Some([
+                        c_clean[0] * MM_HR_TO_M_S,
+                        c_clean[1] * MM_HR_TO_M_S,
+                        c_clean[2] * MM_HR_TO_M_S,
+                        c_clean[3] * MM_HR_TO_M_S,
+                    ]);
+                }
+            } else {
+                let v = s.rain_mm_hr.max(0.0);
+                if v > r_max {
+                    r_max = v;
+                    best_corners = None;
+                }
+            }
         }
     }
-    r * MM_HR_TO_M_S
+    (r_max * MM_HR_TO_M_S, best_corners)
 }
 
 fn tailwater_at(stops: &[TailwaterStop], t_s: f32) -> Option<f32> {
@@ -269,28 +291,22 @@ fn condition_dem_priority_flood(z_in: &[f32], cols: usize, rows: usize, max_dep_
     while let Some(HeapCell { elev, idx }) = heap.pop() {
         let r = idx / cols;
         let c = idx - r * cols;
-        for dr in [-1_isize, 0, 1] {
+        // Strict 4-connectivity matching the 4-face Bates (2010) SWE stencil so diagonal valleys
+        // never remain unconditioned closed pits in 4-connected surface routing.
+        for (dr, dc) in [(-1_isize, 0_isize), (1, 0), (0, -1), (0, 1)] {
             let nr = r as isize + dr;
-            if nr < 0 || nr >= rows as isize {
+            let nc = c as isize + dc;
+            if nr < 0 || nr >= rows as isize || nc < 0 || nc >= cols as isize {
                 continue;
             }
-            for dc in [-1_isize, 0, 1] {
-                if dr == 0 && dc == 0 {
-                    continue;
-                }
-                let nc = c as isize + dc;
-                if nc < 0 || nc >= cols as isize {
-                    continue;
-                }
-                let nidx = (nr as usize) * cols + (nc as usize);
-                if visited[nidx] {
-                    continue;
-                }
-                visited[nidx] = true;
-                let filled = z_in[nidx].max(elev + EPS);
-                z_filled[nidx] = filled;
-                heap.push(HeapCell { elev: filled, idx: nidx });
+            let nidx = (nr as usize) * cols + (nc as usize);
+            if visited[nidx] {
+                continue;
             }
+            visited[nidx] = true;
+            let filled = z_in[nidx].max(elev + EPS);
+            z_filled[nidx] = filled;
+            heap.push(HeapCell { elev: filled, idx: nidx });
         }
     }
 
@@ -391,11 +407,13 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
     for st in &spec.structures {
         match st {
             HydraulicStructure::RetentionPond { cells, excavate_m } => {
-                let ex = excavate_m.max(0.0);
+                // Cap effective excavation to 0.6 m above base water level and mask interior storage
+                // so detention ponds attenuate downstream runoff without stalling CFL or reading as street flood.
+                let ex = excavate_m.clamp(0.0, 0.6);
                 for &idx in cells {
                     if idx < n {
                         z_vec[idx] -= ex;
-                        pond_mask[idx] = 0;
+                        pond_mask[idx] = 1;
                     }
                 }
             }
@@ -443,8 +461,10 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
     let snap_iv = spec.snapshot_interval_s.filter(|&s| s >= 60.0);
     let mut next_snap_t = snap_iv.unwrap_or(f32::INFINITY);
     let mut snapshots: Vec<Ff1Snapshot> = Vec::new();
-    let mut s1_t = s1;
+    let mut s1_cell = vec![s1.clamp(0.05, 1.0); n];
     let s1_scale_init = (1.0 - 0.55 * s1).max(0.25);
+    let inv_rows_m1 = 1.0_f32 / (rows.saturating_sub(1).max(1) as f32);
+    let inv_cols_m1 = 1.0_f32 / (cols.saturating_sub(1).max(1) as f32);
 
     while t < spec.duration_s {
         let mut h_peak = 0.0_f32;
@@ -453,7 +473,7 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                 h_peak = hi;
             }
         }
-        let rain_m_s = rain_rate_at(&spec.stops, t);
+        let (rain_m_s, rain_corners) = rain_field_at(&spec.stops, t);
         let tw_opt = tailwater_at(&spec.tailwater_stops, t);
         let has_inflow = spec.structures.iter().any(|st| matches!(st, HydraulicStructure::Inflow { q_m3_s, start_s, end_s, .. } if *q_m3_s > 0.0 && t >= *start_s && t < *end_s));
         let dt_cfl = if h_peak > 1e-3 {
@@ -473,19 +493,8 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
             }
         }
 
-        // Dynamic S1 soil saturation evolution across multi-day (+144h) runs:
-        // dries exponentially during dry hours (k = 0.15/day), re-saturates with incoming rain (110 mm capacity).
-        if spec.dynamic_s1 {
-            let rain_mm_step = rain_m_s * dt * 1000.0;
-            let dry_decay = (-0.15_f32 * (dt / 86400.0)).exp();
-            s1_t = (s1_t * dry_decay + rain_mm_step / 110.0).clamp(0.05, 1.0);
-        }
-        let s1_dyn_mult = if spec.dynamic_s1 {
-            (1.0 - 0.55 * s1_t) / s1_scale_init
-        } else {
-            1.0
-        };
-        let rain_dh = rain_m_s * dt;
+        let dry_decay = if spec.dynamic_s1 { (-0.15_f32 * (dt / 86400.0)).exp() } else { 1.0 };
+        let rain_dh_uniform = rain_m_s * dt;
 
         // 1. Update interior x-face unit discharges qx (Bates et al. 2010 Eq. 11 + ST1 levee crest)
         for r in 0..rows {
@@ -602,10 +611,21 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                 let qn = if r > 0 { qy[(r - 1) * cols + c] } else { 0.0 };
                 let qs = if r + 1 < rows { qy[row_off + c] } else { 0.0 };
 
+                let rain_dh = match rain_corners {
+                    Some([nw, ne, sw, se]) => {
+                        let u = (c as f32) * inv_cols_m1;
+                        let v = (r as f32) * inv_rows_m1;
+                        let top = nw + (ne - nw) * u;
+                        let bot = sw + (se - sw) * u;
+                        (top + (bot - top) * v) * dt
+                    }
+                    None => rain_dh_uniform,
+                };
                 let mut h_new = h[idx] + dt_inv_dx * (qw - qe + qn - qs) + rain_dh;
                 step_in += rain_dh as f64;
 
-                // Urban storm-drainage + infiltration removal, gated by local tailwater & submerged catchment outfall
+                // Per-cell continuous Horton/Green-Ampt infiltration + urban storm-drainage,
+                // gated by local tailwater & submerged catchment outfall
                 let submergence_scale = match tw_opt {
                     Some(tw) => {
                         let local_s = ((z[idx] - tw) / 0.5).clamp(0.0, 1.0);
@@ -614,18 +634,28 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                     }
                     None => 1.0,
                 };
+                let s1_dyn_mult = if spec.dynamic_s1 {
+                    (1.0 - 0.55 * s1_cell[idx]) / s1_scale_init
+                } else {
+                    1.0
+                };
                 let drain_dh = drain_grid[idx] * s1_dyn_mult * submergence_scale * dt;
-                // Physically bounded open-water ET + deep seepage (1.5 mm/hr during dry weather) prevents multi-day frozen pits
-                let et_deep_dh = if rain_m_s == 0.0 && h_new > 0.05 && spec.dynamic_s1 {
-                    1.5 * MM_HR_TO_M_S * dt
+                // Smooth open-water ET + deep seepage (0.6 mm/hr asymptotic during dry hours)
+                let et_deep_dh = if rain_dh == 0.0 && h_new > H_DRY && spec.dynamic_s1 {
+                    0.6 * MM_HR_TO_M_S * dt * (h_new / (h_new + 0.05))
                 } else {
                     0.0
                 };
                 let total_loss_dh = drain_dh + et_deep_dh;
+                let mut removed = 0.0_f32;
                 if total_loss_dh > 0.0 && h_new > 0.0 {
-                    let removed = total_loss_dh.min(h_new);
+                    removed = total_loss_dh.min(h_new);
                     h_new -= removed;
                     step_drain += removed as f64;
+                }
+                if spec.dynamic_s1 {
+                    // Per-cell soil moisture dries exponentially and re-saturates from infiltrated depth (110 mm capacity)
+                    s1_cell[idx] = (s1_cell[idx] * dry_decay + (removed * 1000.0) / 110.0).clamp(0.05, 1.0);
                 }
 
                 // Perimeter boundary: tailwater-coupled backwater/head-limited exit, or free outflow
@@ -944,6 +974,7 @@ mod tests {
                 start_s: 0.0,
                 end_s: 900.0,
                 rain_mm_hr: 80.0,
+                corner_rain_mm_hr: None,
             }],
         };
         let out = solve_bates_local_inertial(&spec).unwrap();
@@ -987,6 +1018,7 @@ mod tests {
                 start_s: 0.0,
                 end_s: 1200.0,
                 rain_mm_hr: 15.0,
+                corner_rain_mm_hr: None,
             }],
         };
         let out = solve_bates_local_inertial(&spec).unwrap();
@@ -1019,6 +1051,7 @@ mod tests {
                 start_s: 0.0,
                 end_s: 1800.0,
                 rain_mm_hr: 50.0,
+                corner_rain_mm_hr: None,
             }],
         };
         let dry = solve_bates_local_inertial(&mk(0.1)).unwrap();
@@ -1194,7 +1227,7 @@ mod tests {
             dynamic_s1: false,
             mask_ocean: false,
             z_m: z,
-            stops: vec![RainStop { start_s: 0.0, end_s: 600.0, rain_mm_hr: 100.0 }],
+            stops: vec![RainStop { start_s: 0.0, end_s: 600.0, rain_mm_hr: 100.0, corner_rain_mm_hr: None }],
         };
         let out = solve_bates_local_inertial(&spec).unwrap();
         assert!(out.mass_residual_rel < 1e-4, "culvert must conserve mass: {}", out.mass_residual_rel);
@@ -1236,7 +1269,7 @@ mod tests {
             dynamic_s1: false,
             mask_ocean: false,
             z_m: z.clone(),
-            stops: vec![RainStop { start_s: 0.0, end_s: 900.0, rain_mm_hr: 300.0 }],
+            stops: vec![RainStop { start_s: 0.0, end_s: 900.0, rain_mm_hr: 300.0, corner_rain_mm_hr: None }],
         };
         let low_tide_no_pump = solve_bates_local_inertial(&mk(0.2, true)).unwrap();
         let high_tide_no_pump = solve_bates_local_inertial(&mk(3.0, true)).unwrap();
@@ -1358,7 +1391,7 @@ mod tests {
             dynamic_s1: dyn_s1,
             mask_ocean: false,
             z_m: vec![10.0; 100],
-            stops: vec![RainStop { start_s: 3.5 * 86400.0, end_s: 3.5 * 86400.0 + 3600.0, rain_mm_hr: 45.0 }],
+            stops: vec![RainStop { start_s: 3.5 * 86400.0, end_s: 3.5 * 86400.0 + 3600.0, rain_mm_hr: 45.0, corner_rain_mm_hr: None }],
         };
         let static_s1 = solve_bates_local_inertial(&mk(false)).unwrap();
         let dyn_s1 = solve_bates_local_inertial(&mk(true)).unwrap();
@@ -1368,5 +1401,49 @@ mod tests {
             dyn_s1.peak_depth_m,
             static_s1.peak_depth_m
         );
+    }
+
+    #[test]
+    fn test_bilinear_spatial_qpf_gradient() {
+        let cols = 10;
+        let rows = 10;
+        let mut z = vec![10.0_f32; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                if r == 0 || r + 1 == rows || c == 0 || c + 1 == cols {
+                    z[r * cols + c] = 20.0;
+                }
+            }
+        }
+        let spec = Ff1Spec {
+            cols,
+            rows,
+            dx_m: 30.0,
+            manning_n: 0.05,
+            drain_mm_hr: 0.0,
+            s1_saturation: 1.0,
+            drain_mm_hr_grid: None,
+            manning_n_grid: None,
+            duration_s: 600.0,
+            threshold_m: 0.01,
+            clean_isolated_pits: false,
+            tailwater_stops: vec![],
+            structures: vec![],
+            snapshot_interval_s: None,
+            outfall_invert_z_m: None,
+            dynamic_s1: true,
+            mask_ocean: false,
+            z_m: z,
+            stops: vec![RainStop {
+                start_s: 0.0,
+                end_s: 600.0,
+                rain_mm_hr: 100.0,
+                corner_rain_mm_hr: Some([120.0, 0.0, 120.0, 0.0]),
+            }],
+        };
+        let out = solve_bates_local_inertial(&spec).unwrap();
+        assert!(out.mass_residual_rel < 1e-4, "spatial QPF must conserve mass");
+        // West side (col 1) receives heavy rain while east side (col 8) stays much drier
+        assert!(out.depth_2cm[5 * cols + 1] > out.depth_2cm[5 * cols + 8]);
     }
 }

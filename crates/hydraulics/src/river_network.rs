@@ -454,9 +454,13 @@ pub fn run_river_network_cancellable(
                     continue;
                 }
                 let z_surf = surf_beds[c.aquifer_cell];
-                // Bare-earth bankfull estimate calibrated to monsoon river channel capacity.
-                let bare_bank_m =
-                    c.bed_elevation_m + (c.initial_depth_m / 0.30).clamp(3.2, 7.5);
+                // Use calibrated bankfull_depth_m when present, else reconstruct from initial_depth_m.
+                let cell_bf_m = if ec.bankfull_depth_m > 0.0 {
+                    ec.bankfull_depth_m.clamp(1.8, 12.0)
+                } else {
+                    (c.initial_depth_m / 0.30).clamp(3.2, 7.5)
+                };
+                let bare_bank_m = c.bed_elevation_m + cell_bf_m;
                 let eff_surf_m = z_surf.min(bare_bank_m).max(c.bed_elevation_m + 0.5);
                 fp_cells_opt[c.aquifer_cell] = Some(eff_surf_m);
                 let mut crest_m = eff_surf_m.max(c.bed_elevation_m + c.initial_depth_m + 0.35);
@@ -843,7 +847,11 @@ pub fn run_river_network_cancellable(
                     continue;
                 }
                 if let Some(cs) = st.get(ci) {
-                    let bankfull_d = (c.initial_depth_m / 0.45).clamp(2.2, 12.0);
+                    let bankfull_d = if branch.cells[ci].bankfull_depth_m > 0.0 {
+                        branch.cells[ci].bankfull_depth_m.clamp(1.5, 12.0)
+                    } else {
+                        (c.initial_depth_m / 0.45).clamp(2.2, 12.0)
+                    };
                     let bank_elev_m = (c.bed_elevation_m + bankfull_d).max(2.4);
                     let stage_m = c.bed_elevation_m + cs.depth_m;
                     let over = (stage_m - bank_elev_m).max(0.0) as f32;
