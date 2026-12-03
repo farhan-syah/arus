@@ -443,9 +443,12 @@ class PinDropControl {
     btn.innerHTML = pushpinSvg('#ef4444', 26, 38);
 
     btn.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== 0 || window.innerWidth <= 768) return;
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
       ev.preventDefault();
       ev.stopPropagation();
+      const isTouch = ev.pointerType === 'touch' || ev.pointerType === 'pen';
+      const fingerOffsetY = isTouch ? 28 : 0;
+      try { btn.setPointerCapture(ev.pointerId); } catch (_) {}
       const startX = ev.clientX;
       const startY = ev.clientY;
       let dragging = false;
@@ -464,7 +467,7 @@ class PinDropControl {
         }
         if (ghost) {
           ghost.style.left = `${me.clientX}px`;
-          ghost.style.top = `${me.clientY}px`;
+          ghost.style.top = `${me.clientY - fingerOffsetY}px`;
         }
       };
 
@@ -472,6 +475,7 @@ class PinDropControl {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', cleanupDrag);
+        try { btn.releasePointerCapture(ev.pointerId); } catch (_) {}
         if (ghost) {
           ghost.remove();
           ghost = null;
@@ -482,11 +486,13 @@ class PinDropControl {
         cleanupDrag();
         if (dragging) {
           const rect = this._map.getContainer().getBoundingClientRect();
+          const dropX = ue.clientX;
+          const dropY = ue.clientY - fingerOffsetY;
           if (
-            ue.clientX >= rect.left && ue.clientX <= rect.right
-            && ue.clientY >= rect.top && ue.clientY <= rect.bottom
+            dropX >= rect.left && dropX <= rect.right
+            && dropY >= rect.top && dropY <= rect.bottom
           ) {
-            const lngLat = this._map.unproject([ue.clientX - rect.left, ue.clientY - rect.top]);
+            const lngLat = this._map.unproject([dropX - rect.left, dropY - rect.top]);
             dropLivePinAt(lngLat.lng, lngLat.lat);
           }
         } else {
@@ -3029,64 +3035,82 @@ function buildLandImpactCrossSectionSvg({
   const wTop = isDanger ? 'rgba(239,68,68,0.42)' : (isWarn ? 'rgba(245,158,11,0.40)' : 'rgba(56,189,248,0.42)');
   const wBot = isDanger ? 'rgba(220,38,38,0.66)' : (isWarn ? 'rgba(217,119,6,0.58)' : 'rgba(2,132,199,0.66)');
 
-  // Atmospheric weather state with rain streak count, length & opacity scaled perceptually (log) to actual mm/hr
+  // Balanced Modern vector weather scene: cloud-driven rain columns behind scene objects (never crossing labels or scale)
   let wxLabel = 'Clear';
+  let wxIconSvg = '';
   let skyTop = '#fef9c3', skyBot = '#f8fafc';
   let weatherSvg = '';
-  let rainOverlaySvg = '';
-  if (rMm >= 0.2) {
-    const intensity = Math.min(1.0, Math.log10(1 + rMm) / Math.log10(1 + 40)); // perceptual 0..1 over 0.2..40 mm/hr
-    const nDrops = Math.max(5, Math.min(58, Math.round(4 + intensity * 52)));
-    const len = 6.5 + intensity * 9.5;
-    const slant = 1.4 + intensity * 5.0;
-    const strokeW = (0.9 + intensity * 0.65).toFixed(2);
-    const dropOp = (0.45 + intensity * 0.35).toFixed(2);
-    const dropCol = rMm >= 10.0 ? '#0369a1' : (rMm >= 2.5 ? '#0284c7' : '#38bdf8');
-    let drops = '';
-    for (let i = 0; i < nDrops; i++) {
-      // Deterministic quasi-random spread across full scene width (14..266) and sky-to-ground height (24..102)
-      const x = 14 + ((i * 67 + 19) % 252);
-      const y = 24 + ((i * 41 + 13) % 76);
-      drops += `<line x1="${x}" y1="${y}" x2="${(x - slant).toFixed(1)}" y2="${(y + len).toFixed(1)}" stroke="${dropCol}" stroke-width="${strokeW}" stroke-linecap="round" opacity="${dropOp}"/>`;
+  const rainOverlaySvg = '';
+  const buildRainBand = (x0, x1, yTop, yBot, slantX, nLines, colOp, lineOp) => {
+    const poly = `<polygon points="${x0},${yTop} ${x1},${yTop} ${(x1 - slantX).toFixed(1)},${yBot} ${(x0 - slantX).toFixed(1)},${yBot}" fill="url(#svRainColGrad)" opacity="${colOp.toFixed(2)}"/>`;
+    let lines = '';
+    for (let i = 0; i < nLines; i++) {
+      const frac = nLines > 1 ? (i + 0.5) / nLines : 0.5;
+      const lx = x0 + (x1 - x0) * frac;
+      const lenRatio = 0.72 + ((i % 3) * 0.11);
+      const ly2 = yTop + (yBot - yTop) * lenRatio;
+      const lx2 = lx - slantX * lenRatio;
+      lines += `<line x1="${lx.toFixed(1)}" y1="${(yTop + 2).toFixed(1)}" x2="${lx2.toFixed(1)}" y2="${ly2.toFixed(1)}" stroke="#f1f5f9" stroke-width="1.15" stroke-linecap="round" opacity="${lineOp.toFixed(2)}"/>`;
     }
-    rainOverlaySvg = `<g pointer-events="none">${drops}</g>`;
+    return poly + lines;
+  };
+  if (rMm >= 0.2) {
     if (rMm >= 25.0) {
       wxLabel = 'Thunderstorm';
-      skyTop = '#94a3b8'; skyBot = '#cbd5e1';
+      skyTop = '#8fa3b8'; skyBot = '#cbd5e1';
+      wxIconSvg = `<svg class="sv-wx-ico" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M4.5,12.5 C2.8,12.5 1.8,11.3 1.8,9.8 C1.8,8.4 2.8,7.3 4.2,7.1 C4.8,5.1 6.7,3.8 8.9,3.8 C11.4,3.8 13.5,5.5 14,7.8 C15.7,8 17,9.3 17,11 C17,12.6 15.8,13.5 14.2,13.5 L4.5,13.5 Z" fill="#475569"/><polygon points="10.2,10.2 7.8,14.8 9.8,14.8 8.8,18.6 12.6,13.4 10.6,13.4" fill="#facc15" stroke="#ca8a04" stroke-width="0.45"/></svg>`;
+      const band1 = buildRainBand(112, 166, 29, groundY - 2, 18, 7, 0.42, 0.78);
+      const band2 = buildRainBand(194, 232, 30, groundY - 12, 14, 4, 0.30, 0.60);
       weatherSvg = `
-        <g>
-          <path d="M 116,22 C 116,16 121,12 127,12 C 130,8 137,7 142,10 C 147,7 155,9 157,15 C 162,15 166,19 166,23 C 166,27 163,30 158,30 L 122,30 C 118,30 116,26 116,22 Z" fill="#475569"/>
-          <path d="M 188,24 C 188,19 192,15 197,15 C 200,11 207,11 211,14 C 216,12 222,15 224,19 C 228,19 231,22 231,25 C 231,28 228,31 224,31 L 193,31 C 190,31 188,28 188,24 Z" fill="#64748b"/>
-          <polygon points="143,28 136,42 142,42 138,54 150,38 144,38" fill="#facc15" stroke="#ca8a04" stroke-width="0.6"/>
+        <g pointer-events="none">
+          ${band1}
+          ${band2}
+          <path d="M 106,22 C 106,15.5 111.5,11 118,11 C 121.5,6.5 129.5,5.5 135.5,9 C 141,5.5 150,7.5 153,14 C 159,14 164,18 164,22.5 C 164,27 160.5,30 155,30 L 113,30 C 108.5,30 106,26.5 106,22 Z" fill="#475569"/>
+          <path d="M 188,24 C 188,19 192,15 197,15 C 200,11 207,11 211,14 C 216,12 222,15 224,19 C 228,19 231,22 231,25.5 C 231,28.5 228,31 224,31 L 193,31 C 190,31 188,28 188,24 Z" fill="#64748b"/>
+          <polygon points="139,28 132,42 138,42 134,54 146,38 140,38" fill="#facc15" stroke="#ca8a04" stroke-width="0.55"/>
         </g>`;
     } else if (rMm >= 10.0) {
       wxLabel = 'Heavy Rain';
-      skyTop = '#cbd5e1'; skyBot = '#e2e8f0';
+      skyTop = '#b6c5d6'; skyBot = '#e2e8f0';
+      wxIconSvg = `<svg class="sv-wx-ico" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M4.5,12 C2.8,12 1.8,10.8 1.8,9.4 C1.8,8 2.8,6.9 4.2,6.7 C4.8,4.8 6.7,3.5 8.9,3.5 C11.4,3.5 13.5,5.2 14,7.5 C15.7,7.7 17,9 17,10.6 C17,12.1 15.8,13 14.2,13 L4.5,13 Z" fill="#64748b"/><line x1="6.5" y1="14.5" x2="5.2" y2="17.8" stroke="#0284c7" stroke-width="1.5" stroke-linecap="round"/><line x1="10.2" y1="14.5" x2="8.9" y2="18.2" stroke="#0284c7" stroke-width="1.5" stroke-linecap="round"/><line x1="13.8" y1="14.5" x2="12.5" y2="17.6" stroke="#0284c7" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+      const band1 = buildRainBand(114, 166, 29, groundY - 4, 16, 6, 0.34, 0.72);
+      const band2 = buildRainBand(196, 232, 30, groundY - 16, 12, 3, 0.24, 0.55);
       weatherSvg = `
-        <g>
-          <path d="M 122,23 C 122,17 127,13 133,13 C 136,9 143,8 148,11 C 153,8 161,10 163,16 C 168,16 172,20 172,24 C 172,28 169,31 164,31 L 128,31 C 124,31 122,27 122,23 Z" fill="#64748b"/>
-          <path d="M 196,24 C 196,19 200,16 205,16 C 208,12 214,12 218,15 C 222,13 228,16 230,20 C 234,20 237,23 237,26 C 237,29 234,31 230,31 L 201,31 C 198,31 196,28 196,24 Z" fill="#94a3b8"/>
+        <g pointer-events="none">
+          ${band1}
+          ${band2}
+          <path d="M 108,22 C 108,16 113,11.5 119.5,11.5 C 123,7 130.5,6 136.5,9.5 C 142,6 150.5,8 153.5,14.5 C 159,14.5 163.5,18.5 163.5,23 C 163.5,27 160,30 155,30 L 115,30 C 110.5,30 108,26.5 108,22 Z" fill="#64748b"/>
+          <path d="M 190,24.5 C 190,19.5 194,16 199,16 C 202,12 208.5,12 212.5,15 C 217,13 223,16 225,20 C 229,20 232,23 232,26 C 232,29 229,31 225,31 L 195,31 C 192,31 190,28.5 190,24.5 Z" fill="#94a3b8"/>
         </g>`;
     } else if (rMm >= 2.5) {
       wxLabel = 'Moderate Rain';
-      skyTop = '#dbeafe'; skyBot = '#f1f5f9';
+      skyTop = '#d1e3f6'; skyBot = '#f1f5f9';
+      wxIconSvg = `<svg class="sv-wx-ico" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M4.5,12 C2.8,12 1.8,10.8 1.8,9.4 C1.8,8 2.8,6.9 4.2,6.7 C4.8,4.8 6.7,3.5 8.9,3.5 C11.4,3.5 13.5,5.2 14,7.5 C15.7,7.7 17,9 17,10.6 C17,12.1 15.8,13 14.2,13 L4.5,13 Z" fill="#94a3b8"/><line x1="7.8" y1="14.5" x2="6.8" y2="17.6" stroke="#0284c7" stroke-width="1.4" stroke-linecap="round"/><line x1="12.2" y1="14.5" x2="11.2" y2="17.6" stroke="#0284c7" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+      const band1 = buildRainBand(120, 166, 30, groundY - 10, 12, 5, 0.25, 0.65);
+      const band2 = buildRainBand(198, 228, 30, groundY - 24, 9, 2, 0.18, 0.48);
       weatherSvg = `
-        <g>
-          <path d="M 134,24 C 134,19 138,15 144,15 C 147,11 153,10 158,13 C 162,11 169,13 171,18 C 175,18 178,21 178,25 C 178,28 175,31 171,31 L 139,31 C 136,31 134,28 134,24 Z" fill="#94a3b8" opacity="0.88"/>
-          <path d="M 198,25 C 198,21 201,18 206,18 C 208,15 214,15 217,17 C 221,16 226,18 227,21 C 231,21 233,24 233,26 C 233,29 231,31 227,31 L 202,31 C 199,31 198,28 198,25 Z" fill="#cbd5e1" opacity="0.92"/>
+        <g pointer-events="none">
+          ${band1}
+          ${band2}
+          <path d="M 116,23 C 116,17.5 120.5,13.5 126.5,13.5 C 129.5,9.5 136.5,8.5 142,11.5 C 147,9 154,11 156.5,16 C 161,16 164.5,19.5 164.5,23.5 C 164.5,27 161.5,30 157,30 L 122,30 C 118,30 116,27 116,23 Z" fill="#94a3b8"/>
+          <path d="M 193,25 C 193,21 196.5,18 201,18 C 203.5,15 209,15 212.5,17 C 216,16 221,18 222.5,21.5 C 226,21.5 228.5,24 228.5,26.5 C 228.5,29 226,31 222.5,31 L 197.5,31 C 194.5,31 193,28.5 193,25 Z" fill="#cbd5e1"/>
         </g>`;
     } else {
       wxLabel = 'Light Rain';
       skyTop = '#e0f2fe'; skyBot = '#f8fafc';
+      wxIconSvg = `<svg class="sv-wx-ico" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M4.5,12 C2.8,12 1.8,10.8 1.8,9.4 C1.8,8 2.8,6.9 4.2,6.7 C4.8,4.8 6.7,3.5 8.9,3.5 C11.4,3.5 13.5,5.2 14,7.5 C15.7,7.7 17,9 17,10.6 C17,12.1 15.8,13 14.2,13 L4.5,13 Z" fill="#cbd5e1"/><line x1="9.8" y1="14.5" x2="9.0" y2="17.4" stroke="#38bdf8" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+      const band1 = buildRainBand(126, 166, 30, groundY - 22, 9, 3, 0.18, 0.55);
       weatherSvg = `
-        <g>
-          <path d="M 142,25 C 142,20 146,16 151,16 C 154,12 160,12 164,15 C 169,13 175,15 177,19 C 181,19 184,22 184,26 C 184,29 181,31 177,31 L 147,31 C 144,31 142,28 142,25 Z" fill="#cbd5e1" opacity="0.9"/>
-          <path d="M 198,26 C 198,22 201,19 205,19 C 208,16 213,16 216,18 C 220,17 224,19 225,22 C 228,22 230,24 230,27 C 230,29 228,31 225,31 L 202,31 C 200,31 198,29 198,26 Z" fill="#e2e8f0" opacity="0.95"/>
+        <g pointer-events="none">
+          ${band1}
+          <path d="M 122,24 C 122,19 126,15 131.5,15 C 134.5,11 140.5,10.5 145,13.5 C 149.5,11.5 155.5,13.5 157.5,18 C 161.5,18 164.5,21 164.5,24.5 C 164.5,28 161.5,30 157.5,30 L 127.5,30 C 124,30 122,27.5 122,24 Z" fill="#cbd5e1"/>
+          <path d="M 194,25.5 C 194,21.5 197,18.5 201.5,18.5 C 204,15.5 209,15.5 212,17.5 C 216,16.5 220,18.5 221.5,21.5 C 224.5,21.5 226.5,23.5 226.5,26.5 C 226.5,29 224.5,31 221.5,31 L 198,31 C 195.5,31 194,28.5 194,25.5 Z" fill="#e2e8f0"/>
         </g>`;
     }
   } else {
     wxLabel = 'Clear';
     skyTop = '#fef9c3'; skyBot = '#f8fafc';
+    wxIconSvg = `<svg class="sv-wx-ico" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><circle cx="10" cy="10" r="4.2" fill="#fbbf24"/><g stroke="#f59e0b" stroke-width="1.3" stroke-linecap="round"><line x1="10" y1="2.4" x2="10" y2="4.2"/><line x1="10" y1="15.8" x2="10" y2="17.6"/><line x1="2.4" y1="10" x2="4.2" y2="10"/><line x1="15.8" y1="10" x2="17.6" y2="10"/><line x1="4.6" y1="4.6" x2="5.9" y2="5.9"/><line x1="14.1" y1="14.1" x2="15.4" y2="15.4"/><line x1="15.4" y1="4.6" x2="14.1" y2="5.9"/><line x1="5.9" y1="14.1" x2="4.6" y2="15.4"/></g></svg>`;
     const sx = 224, sy = 25;
     const rays = [0, 45, 90, 135, 180, 225, 270, 315].map((deg) => {
       const rad = (deg * Math.PI) / 180;
@@ -3260,7 +3284,7 @@ function buildLandImpactCrossSectionSvg({
 
   return `
     <div class="sv-xs-head">
-      <span class="sv-xs-title">${_escShelter(cardHeading)}</span>
+      <span class="sv-xs-title">${!isWet && !isRoad ? wxIconSvg : ''}${_escShelter(cardHeading)}</span>
       <span class="sv-xs-status" style="color:${headRightColor}">${headRight}</span>
     </div>
     <svg class="sv-xs-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${_escShelter(cardHeading)}">
@@ -3268,6 +3292,11 @@ function buildLandImpactCrossSectionSvg({
         <linearGradient id="svSkyGrad" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="${skyTop}"/>
           <stop offset="100%" stop-color="${skyBot}"/>
+        </linearGradient>
+        <linearGradient id="svRainColGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#64748b" stop-opacity="0.72"/>
+          <stop offset="65%" stop-color="#94a3b8" stop-opacity="0.24"/>
+          <stop offset="100%" stop-color="#cbd5e1" stop-opacity="0"/>
         </linearGradient>
         <linearGradient id="svLandWater" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="${wTop}"/>

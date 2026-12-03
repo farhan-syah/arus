@@ -1944,7 +1944,14 @@ body.has-forecast-bar .site-verdict {
   margin-bottom: 4px;
 }
 .sv-xs-title {
-  color: var(--ink-2);
+  color: var(--ink-1);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.sv-wx-ico {
+  flex-shrink: 0;
+  display: block;
 }
 .sv-xs-status {
   font-variant-numeric: tabular-nums;
@@ -2155,6 +2162,7 @@ input:focus-visible {
     display: none;
   }
   .top-left {
+    flex: 0 0 auto;
     width: 100%;
     gap: 6px;
     flex-wrap: nowrap;
@@ -2371,8 +2379,9 @@ input:focus-visible {
   .seg-btn {
     min-height: 36px;
   }
-  .arus-pin-ctrl {
-    display: none !important;
+  .arus-pin-ctrl-btn {
+    width: 34px;
+    height: 42px;
   }
 }
 .arus-pin-ctrl {
