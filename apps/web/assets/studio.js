@@ -575,8 +575,43 @@ class PinDropControl {
     }
   }, 2400);
 
+  let mobileTapTimer = null;
+  let mobileLastMultiTouchTs = 0;
+  let mobileTouchDownTs = 0;
+  const cancelMobileTap = () => {
+    if (mobileTapTimer) {
+      clearTimeout(mobileTapTimer);
+      mobileTapTimer = null;
+    }
+  };
+  const canvas = map.getCanvas();
+  if (canvas) {
+    canvas.addEventListener('touchstart', (ev) => {
+      if (ev.touches && ev.touches.length > 1) {
+        mobileLastMultiTouchTs = performance.now();
+        cancelMobileTap();
+      } else {
+        mobileTouchDownTs = performance.now();
+      }
+    }, { passive: true });
+  }
+  map.on('dblclick', cancelMobileTap);
+  map.on('movestart', cancelMobileTap);
+  map.on('zoomstart', cancelMobileTap);
+
   map.on('mousemove', (e) => handleHover(e.lngLat.lng, e.lngLat.lat));
-  map.on('click', (e) => handleMapClick(e.lngLat.lng, e.lngLat.lat));
+  map.on('click', (e) => handleMapClick(e.lngLat.lng, e.lngLat.lat, e, {
+    cancelMobileTap,
+    scheduleMobileTap: (fn) => {
+      cancelMobileTap();
+      mobileTapTimer = setTimeout(() => {
+        mobileTapTimer = null;
+        fn();
+      }, 260);
+    },
+    getMobileLastMultiTouchTs: () => mobileLastMultiTouchTs,
+    getMobileTouchDownTs: () => mobileTouchDownTs,
+  }));
   map.on('moveend', () => {
     renderSecondaryLiveOverlays(false);
     updateFrameTelemetry();
@@ -2146,7 +2181,7 @@ function breachBund(lat, lon, radiusCells = 2) {
   renderFloodCanvas(false);
 }
 
-function handleMapClick(lon, lat) {
+function handleMapClick(lon, lat, evt = null, mobileCtl = null) {
   if (state.pinDropMode) {
     setPinDropMode(false);
     dropLivePinAt(lon, lat);
@@ -2177,7 +2212,39 @@ function handleMapClick(lon, lat) {
     showToast('Basin center updated in draft — click Run Simulation when ready.');
     return;
   }
-  if (state.profile === 'public') return;
+  if (state.profile === 'public') {
+    if (window.innerWidth <= 768 && mobileCtl) {
+      const target = evt?.originalEvent?.target;
+      if (target && target.closest && target.closest('.maplibregl-marker, .maplibregl-popup, .maplibregl-ctrl, .hud')) {
+        return;
+      }
+      const bodyCl = document.body.classList;
+      const alertsOpen = $('alerts-dropdown') && !$('alerts-dropdown').classList.contains('hidden');
+      const hasOpenOverlay = bodyCl.contains('mob-menu-open')
+        || bodyCl.contains('mob-tools-open')
+        || bodyCl.contains('mob-summary-open')
+        || bodyCl.contains('mob-layers-open')
+        || alertsOpen
+        || Boolean(overlayState.activeShelterPopup)
+        || Boolean(overlayState.activeFfrPopup);
+      if (hasOpenOverlay) return;
+      if (state.verdictTarget) {
+        clearLivePin();
+        return;
+      }
+      const now = performance.now();
+      if (now - mobileCtl.getMobileLastMultiTouchTs() < 500) return;
+      const downTs = mobileCtl.getMobileTouchDownTs();
+      if (downTs > 0 && now - downTs > 320 && now - downTs < 3000) return;
+      if (map && map.getZoom() < 8.0) return;
+      mobileCtl.scheduleMobileTap(() => {
+        if (state.profile === 'public' && window.innerWidth <= 768) {
+          dropLivePinAt(lon, lat);
+        }
+      });
+    }
+    return;
+  }
   if (state.tool === 'floodpin') {
     const depthM = parseFloat($('fp-depth')?.value || '0.5') || 0.5;
     state.observedGauges.push({ lat, lon, depth_m: depthM, radius_cells: 3 });
@@ -2376,7 +2443,6 @@ function lookupPointAcrossBasins(lon, lat) {
 }
 
 function dropLivePinAt(lon, lat) {
-  if (window.innerWidth <= 768) return;
   state.verdictTarget = { lon, lat };
   renderSiteVerdict(false);
 }

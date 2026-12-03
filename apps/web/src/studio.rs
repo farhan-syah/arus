@@ -101,9 +101,11 @@ fn StudioShell() -> Element {
                         div { id: "alerts-dropdown", class: "hud alerts-dropdown hidden",
                             div { class: "alerts-dd-head",
                                 span { id: "alerts-dd-title", "Active Flood Alerts" }
-                                span { id: "alerts-dd-sub", class: "alerts-dd-sub", "" }
+                                span { id: "alerts-dd-sub", class: "alerts-dd-sub", "Loading…" }
                             }
-                            div { id: "alerts-dd-list", class: "alerts-dd-list" }
+                            div { id: "alerts-dd-list", class: "alerts-dd-list",
+                                div { class: "alerts-dd-empty", "Checking active flood alerts…" }
+                            }
                         }
                     }
                     button { id: "btn-mobile-menu", class: "btn btn-icon mobile-only", title: "Menu", "aria-label": "Toggle menu",

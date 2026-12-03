@@ -587,8 +587,7 @@ input[type="range"] {
   flex-direction: column;
   gap: 8px;
 }
-body.has-forecast-bar .inspector,
-body.has-forecast-bar .site-verdict {
+body.has-forecast-bar .inspector {
   bottom: 94px;
 }
 .inspector-head {
@@ -2214,6 +2213,19 @@ input:focus-visible {
     bottom: 62px;
     width: auto;
     max-width: none;
+  }
+  #site-verdict {
+    max-height: 42vh;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    z-index: 32;
+  }
+  body.has-forecast-bar #site-verdict {
+    bottom: 132px;
+  }
+  #btn-sv-close {
+    min-width: 36px;
+    min-height: 36px;
   }
   .time-readout {
     min-width: 96px;
