@@ -510,13 +510,17 @@ fn StudioShell() -> Element {
             div { id: "sv-river-gauge", class: "sv-river-gauge hidden" }
             div { id: "sv-actions", class: "sv-actions",
                 label { class: "sv-ffe",
-                    span { "Floor height" }
-                    select { id: "sv-ffe-select", class: "ctl-select",
-                        option { value: "0", selected: true, "Ground (0 m)" }
-                        option { value: "0.3", "+0.3 m slab" }
-                        option { value: "0.6", "+0.6 m raised" }
-                        option { value: "1.2", "+1.2 m stilts" }
+                    span { class: "sv-ffe-lbl", "Floor height" }
+                    input {
+                        id: "sv-ffe-select",
+                        class: "sv-ffe-slider",
+                        r#type: "range",
+                        min: "0",
+                        max: "1.5",
+                        step: "0.1",
+                        value: "0",
                     }
+                    span { id: "sv-ffe-val", class: "sv-ffe-val", "0.0 m" }
                 }
                 button { id: "btn-sv-raise", class: "btn primary btn-xs", "Test +0.8 m Pad" }
             }

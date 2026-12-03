@@ -1935,12 +1935,75 @@ body.has-forecast-bar .site-verdict {
   color: var(--ink-3);
   text-align: center;
 }
+.sv-xs-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.sv-xs-title {
+  color: var(--ink-2);
+}
+.sv-xs-status {
+  font-variant-numeric: tabular-nums;
+}
+.sv-xs-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 8px;
+  background: var(--hud-well, rgba(241, 245, 249, 0.7));
+  border: 1px solid var(--hud-border, rgba(148, 163, 184, 0.25));
+}
+.sv-xs-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 6px;
+  font-size: 10.5px;
+  color: var(--ink-3);
+  line-height: 1.35;
+}
+.sv-xs-gauge {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+.sv-xs-meta {
+  font-variant-numeric: tabular-nums;
+}
+@keyframes svTrendPulse {
+  0%, 100% { opacity: 0.62; }
+  50% { opacity: 1; }
+}
+.sv-trend-chev {
+  animation: svTrendPulse var(--sv-tdur, 1.6s) ease-in-out infinite;
+}
 .sv-ffe {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   font-size: 11px;
   color: var(--ink-2);
+  width: 100%;
+}
+.sv-ffe-lbl {
+  white-space: nowrap;
+  font-weight: 500;
+}
+.sv-ffe-slider {
+  flex: 1;
+  height: 4px;
+  accent-color: var(--accent, #0284c7);
+  cursor: pointer;
+}
+.sv-ffe-val {
+  min-width: 38px;
+  text-align: right;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-1);
 }
 .sv-ffe .ctl-select {
   width: auto;

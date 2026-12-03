@@ -378,6 +378,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/live/shelters", get(get_live_shelters))
         .route("/api/v1/live/rain-obs", get(get_live_rain_obs))
         .route("/api/v1/live/waterlevels", get(get_live_waterlevels))
+        .route("/api/v1/live/cross-section", get(get_live_cross_section))
         .route("/api/v1/live/ff1", get(get_live_ff1))
         .route("/api/v1/weather/global/meta", get(get_weather_global_meta))
         .route("/api/v1/weather/global/{step}", get(get_weather_global_step))
@@ -1618,6 +1619,85 @@ async fn get_live_waterlevels(State(state): State<ApiState>) -> Response {
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "public, max-age=120")
         .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Deserialize)]
+struct CrossSectionQuery {
+    lat: f64,
+    lon: f64,
+    river: Option<String>,
+    max_dist_m: Option<f64>,
+}
+
+async fn get_live_cross_section(
+    State(state): State<ApiState>,
+    Query(q): Query<CrossSectionQuery>,
+) -> Response {
+    let Some(dir) = state.context_dir.clone() else {
+        return Json(serde_json::json!({ "found": false })).into_response();
+    };
+    let lat = q.lat;
+    let lon = q.lon;
+    let max_dist_m = q.max_dist_m.unwrap_or(650.0).clamp(50.0, 2000.0);
+    let river_hint = q
+        .river
+        .unwrap_or_default()
+        .to_lowercase()
+        .replace("sungai ", "")
+        .replace("sg. ", "")
+        .replace("sg ", "")
+        .trim()
+        .to_string();
+
+    let found = tokio::task::spawn_blocking(move || -> Option<serde_json::Value> {
+        let cand = dir.join("t1-xs-index.json");
+        let path = if cand.is_file() {
+            cand
+        } else if let Some(parent) = dir.parent() {
+            let sib = parent.join("data").join("t1-xs-index.json");
+            if sib.is_file() { sib } else { return None; }
+        } else {
+            return None;
+        };
+        let bytes = std::fs::read(&path).ok()?;
+        let root: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let arr = root.get("transects")?.as_array()?;
+        let cos_l = lat.to_radians().cos().max(0.2);
+        let mut best: Option<(f64, f64, &serde_json::Value)> = None;
+        for t in arr {
+            let tlat = t.get("lat")?.as_f64()?;
+            let tlon = t.get("lon")?.as_f64()?;
+            let d_m = ((tlat - lat) * 111_320.0).hypot((tlon - lon) * 111_320.0 * cos_l);
+            if d_m > max_dist_m {
+                continue;
+            }
+            let rname = t.get("river").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            let same = river_hint.len() >= 3 && rname.contains(&river_hint);
+            let score = if same { d_m * 0.25 } else { d_m };
+            if best.map(|(bs, _, _)| score < bs).unwrap_or(true) {
+                best = Some((score, d_m, t));
+            }
+        }
+        best.map(|(_, d_m, t)| {
+            let mut obj = t.clone();
+            if let Some(m) = obj.as_object_mut() {
+                m.insert("found".to_string(), serde_json::json!(true));
+                m.insert("snap_dist_m".to_string(), serde_json::json!(d_m.round()));
+            }
+            obj
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let payload = found.unwrap_or_else(|| serde_json::json!({ "found": false }));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .body(Body::from(payload.to_string()))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 

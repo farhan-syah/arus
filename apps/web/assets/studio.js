@@ -1584,10 +1584,10 @@ function updateSmoothWaterImage(meta, env, frame) {
   ) ? state.cachedDem.landMask : null;
 
   for (let py = 0; py < H; py++) {
-    const fy = (1 - (py + 0.5) / H) * (rows - 1);
+    const fy = Math.min(rows - 1, Math.max(0, (1 - (py + 0.5) / H) * rows - 0.5));
     const rNearest = Math.min(rows - 1, Math.max(0, Math.round(fy)));
     for (let px = 0; px < W; px++) {
-      const fx = ((px + 0.5) / W) * (cols - 1);
+      const fx = Math.min(cols - 1, Math.max(0, ((px + 0.5) / W) * cols - 0.5));
       const cNearest = Math.min(cols - 1, Math.max(0, Math.round(fx)));
       const out = (py * W + px) * 4;
 
@@ -1739,10 +1739,10 @@ function renderSecondaryLiveOverlays(forceRaster) {
           for (let i = 0; i < cols * rows; i++) speedArr[i] = Math.hypot(frame.vx[i], frame.vy[i]);
         }
         for (let py = 0; py < H; py++) {
-          const fy = (1 - (py + 0.5) / H) * (rows - 1);
+          const fy = Math.min(rows - 1, Math.max(0, (1 - (py + 0.5) / H) * rows - 0.5));
           const rN = Math.min(rows - 1, Math.max(0, Math.round(fy)));
           for (let px = 0; px < W; px++) {
-            const fx = ((px + 0.5) / W) * (cols - 1);
+            const fx = Math.min(cols - 1, Math.max(0, ((px + 0.5) / W) * cols - 0.5));
             const cN = Math.min(cols - 1, Math.max(0, Math.round(fx)));
             if (!meta.active_mask[rN * cols + cN]) continue;
             let rgba = null;
@@ -2387,10 +2387,12 @@ function lookupPointAcrossBasins(lon, lat) {
     if (!meta || !frames?.length) return null;
     const [minLon, minLat, maxLon, maxLat] = meta.wgs84_bounds;
     if (lon < minLon || lon > maxLon || lat < minLat || lat > maxLat) return null;
-    const col = Math.min(meta.cols - 1, Math.max(0, Math.floor(((lon - minLon) / (maxLon - minLon)) * meta.cols)));
-    const row = Math.min(meta.rows - 1, Math.max(0, Math.floor(((lat - minLat) / (maxLat - minLat)) * meta.rows)));
+    const fx = Math.min(meta.cols - 1, Math.max(0, ((lon - minLon) / (maxLon - minLon)) * meta.cols - 0.5));
+    const fy = Math.min(meta.rows - 1, Math.max(0, ((lat - minLat) / (maxLat - minLat)) * meta.rows - 0.5));
+    const col = Math.min(meta.cols - 1, Math.max(0, Math.round(fx)));
+    const row = Math.min(meta.rows - 1, Math.max(0, Math.round(fy)));
     const idx = row * meta.cols + col;
-    return { grid, frames, basinId, rainGrid: rainGrid || null, col, row, idx, active: Boolean(meta.active_mask[idx]) };
+    return { grid, frames, basinId, rainGrid: rainGrid || null, col, row, fx, fy, idx, active: Boolean(meta.active_mask[idx]) };
   };
   let best = null;
   let bestDepth = -1;
@@ -2400,8 +2402,9 @@ function lookupPointAcrossBasins(lon, lat) {
   let fallback = null;
   const scoreHit = (hit) => {
     const fIdx = Math.min(state.frameIdx, hit.frames.length - 1);
-    const cur = hit.frames[fIdx]?.depth?.[hit.idx] || 0;
-    const pk = hit.grid?.envelope?.max_depth_m?.[hit.idx] || 0;
+    const meta = hit.grid.metadata;
+    const cur = sampleBilinear(hit.frames[fIdx]?.depth, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy) ?? 0;
+    const pk = sampleBilinear(hit.grid?.envelope?.max_depth_m, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy) ?? 0;
     return [cur, pk];
   };
   if (state.profile === 'public' && state.liveOverlays.size > 0) {
@@ -2519,11 +2522,17 @@ function renderSiteVerdict(isFrameTick = false) {
   }
 
   const { grid, frames, idx } = hit;
+  const meta = grid.metadata;
   const env = grid.envelope;
   const ffeM = parseFloat($('sv-ffe-select')?.value || '0') || 0;
+  if ($('sv-ffe-val')) $('sv-ffe-val').textContent = ffeM > 0.01 ? `+${ffeM.toFixed(1)} m` : '0.0 m';
   const fIdx = Math.min(state.frameIdx, frames.length - 1);
-  const rawNowM = frames[fIdx]?.depth?.[idx] || 0;
-  const rawPeakM = env.max_depth_m[idx] || 0;
+  const rawNowM = (Number.isFinite(hit.fx) && Number.isFinite(hit.fy)
+    ? sampleBilinear(frames[fIdx]?.depth, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy)
+    : null) ?? (frames[fIdx]?.depth?.[idx] || 0);
+  const rawPeakM = (Number.isFinite(hit.fx) && Number.isFinite(hit.fy)
+    ? sampleBilinear(env.max_depth_m, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy)
+    : null) ?? (env.max_depth_m[idx] || 0);
   const cut = state.displayPrefs.depthCutoffM || 0.08;
   const isNowWet = rawNowM >= cut;
   const isFlooded = rawPeakM >= cut;
@@ -2551,6 +2560,40 @@ function renderSiteVerdict(isFrameTick = false) {
   const ff1Hit = (typeof sampleFf1DepthAt === 'function') ? sampleFf1DepthAt(lon, lat, targetMs) : null;
   const ff1DepthM = ff1Hit ? ff1Hit.depthM : 0;
   const ff1PeakM = ff1Hit ? Math.max(ff1DepthM, ff1Hit.cellPeakM || 0) : 0;
+  // Compute local flood rate of change (m/hr) from previous (-1h) -> now -> future (+1h) for trend chevrons
+  const fPrevIdx = Math.max(0, fIdx - 1);
+  const fNextIdx = Math.min(frames.length - 1, fIdx + 1);
+  const rawPrevM = (Number.isFinite(hit.fx) && Number.isFinite(hit.fy)
+    ? sampleBilinear(frames[fPrevIdx]?.depth, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy)
+    : null) ?? (frames[fPrevIdx]?.depth?.[idx] || 0);
+  const rawNextM = (Number.isFinite(hit.fx) && Number.isFinite(hit.fy)
+    ? sampleBilinear(frames[fNextIdx]?.depth, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy)
+    : null) ?? (frames[fNextIdx]?.depth?.[idx] || 0);
+  const ff1PrevM = (typeof sampleFf1DepthAt === 'function') ? (sampleFf1DepthAt(lon, lat, targetMs - 3 * 3600_000)?.depthM || 0) : 0;
+  const ff1NextM = (typeof sampleFf1DepthAt === 'function') ? (sampleFf1DepthAt(lon, lat, targetMs + 3 * 3600_000)?.depthM || 0) : 0;
+  const dtHrF1 = Math.max(1.0, ((frames[fNextIdx]?.time_s || 0) - (frames[fPrevIdx]?.time_s || 0)) / 3600.0);
+  const f1Rate = (rawNextM - rawPrevM) / dtHrF1;
+  let ff1Rate = (ff1NextM - ff1PrevM) / 6.0;
+  // Fallback when adjacent FF1 frames are not yet lazily inflated: use patch frame peak_depth_m envelope trend
+  if (Math.abs(ff1Rate) < 1e-4 && ff1Hit && ff1DepthM >= cut) {
+    const patch = (overlayState.ff1Patches || []).find((p) => p.name === ff1Hit.name);
+    if (patch && Array.isArray(patch.frames) && patch.frames.length >= 2) {
+      const pkAt = (ms) => {
+        let best = patch.frames[0];
+        let bd = Math.abs(best.timeMs - ms);
+        for (const fr of patch.frames) {
+          const d = Math.abs(fr.timeMs - ms);
+          if (d < bd) { bd = d; best = fr; }
+        }
+        return best.peakDepthM || 0;
+      };
+      const pNow = Math.max(0.15, pkAt(targetMs));
+      const pPrev = pkAt(targetMs - 6 * 3600_000);
+      const pNext = pkAt(targetMs + 6 * 3600_000);
+      ff1Rate = ((pNext - pPrev) / 12.0) * Math.min(1.5, ff1DepthM / pNow);
+    }
+  }
+  const trendRateMHr = Math.abs(ff1Rate) >= Math.abs(f1Rate) ? ff1Rate : f1Rate;
   const locCtx = (typeof classifyPinLocationContext === 'function') ? classifyPinLocationContext(lon, lat) : { kind: 'land', featureName: '' };
 
   // Unified CF1 = combined physical water (F1 river + FF1 30m pluvial)
@@ -2575,17 +2618,22 @@ function renderSiteVerdict(isFrameTick = false) {
   if (activeFfr && ff1DepthM < cut) contributors.push(`Flash Flood ${activeFfr.tier === 'warning' ? 'Warning' : 'Watch'}`);
   const contribText = contributors.length ? contributors.join(' · ') : 'None (Clear)';
 
-  const isWaterChannel = locCtx.kind === 'waterway' || locCtx.kind === 'river';
+  const isWaterChannel = locCtx.kind === 'river';
+  const isDrain = locCtx.kind === 'drain';
   const isWaterbody = locCtx.kind === 'waterbody';
   const isCoastal = locCtx.kind === 'coastal';
-  const nearGauge = isWaterChannel ? findNearestRiverGauge(lon, lat, 8.0) : null;
+  const isRoad = locCtx.kind === 'road';
+  const nearGauge = isWaterChannel ? findNearestRiverGauge(lon, lat, 15.0, locCtx.featureName) : null;
+  const fVx = frames[fIdx]?.vx?.[idx] || 0;
+  const fVy = frames[fIdx]?.vy?.[idx] || 0;
+  const flowSpeedMs = Math.hypot(fVx, fVy);
   const peakNote = (!state.envelopeMode && cf1PeakM > shownGroundM + 0.03)
     ? ` (5d peak ${fmtDepth(cf1PeakM, 2)})`
     : '';
   const hasLiveGauge = Boolean(nearGauge && Number.isFinite(nearGauge.level_m));
 
-  let label = 'NO FLOODING';
-  let msg = `Below ${Math.round(cut * 100)} cm flood cutoff for your ${fmtDepth(ffeM, 1)} floor. No flooding modelled within the forecast period — check official local warnings and ground conditions.`;
+  let label = '';
+  let msg = '';
   if (isWaterChannel) {
     const wwTitle = locCtx.featureName || (nearGauge?.river || nearGauge?.name) || (locCtx.kind === 'river' ? 'River Channel' : 'Waterway / Drain');
     if (hasLiveGauge) {
@@ -2594,60 +2642,92 @@ function renderSiteVerdict(isFrameTick = false) {
       lvl = gLo === 'danger' || gLo === 'warning' ? 'danger' : (gLo === 'alert' ? 'moderate' : 'low');
       label = `${locCtx.kind === 'river' ? 'RIVER' : 'WATERWAY'} · ${gSt.toUpperCase()}`;
       const normTxt = Number.isFinite(nearGauge.normal_m) ? ` vs ${nearGauge.normal_m.toFixed(2)} m normal` : '';
-      msg = `${wwTitle}: live gauge ${nearGauge.name} (${nearGauge.distKm.toFixed(1)} km) reads ${nearGauge.level_m.toFixed(2)} m${normTxt} (${gSt}). Stay clear of riverbanks.`;
+      msg = `${wwTitle}: live gauge ${nearGauge.name} (${nearGauge.distKm.toFixed(1)} km) reads ${nearGauge.level_m.toFixed(2)} m${normTxt}.`;
     } else {
       const chDepth = Math.max(0, shownGroundM);
       const chStatus = chDepth >= 1.0 ? 'Danger' : (chDepth >= 0.5 ? 'Warning' : (chDepth >= 0.15 ? 'Alert' : 'Normal'));
       lvl = chDepth >= 0.50 ? 'danger' : (chDepth >= 0.15 || activeFfr ? 'moderate' : 'low');
       label = locCtx.kind === 'river' ? 'RIVER CHANNEL' : 'WATERWAY';
-      const levelDesc = chDepth >= 0.05 ? `+${fmtDepth(chDepth, 2)} above bankfull` : 'within normal banks';
-      msg = `${wwTitle}: channel level is ${chStatus} (${levelDesc})${pointRain >= 2.0 ? ` under ${fmtRain(pointRain, 1)} rainfall` : ''}. Monitor river level and stay clear of banks.`;
+      msg = chDepth >= 0.05 ? `${wwTitle}: +${fmtDepth(chDepth, 2)} above bankfull.` : '';
     }
+  } else if (isDrain) {
+    const drName = locCtx.featureName || 'Stormwater Drain';
+    const spd = flowSpeedMs;
+    lvl = (spd >= 1.5 || shownGroundM >= 0.30) ? 'danger' : ((spd >= 0.6 || shownGroundM >= cut) ? 'moderate' : 'low');
+    label = spd >= 1.5 ? 'SWIFT DRAIN FLOW' : (shownGroundM >= cut ? 'DRAIN SURCHARGE' : 'DRAIN / WATERWAY');
+    msg = spd >= 1.5
+      ? `${drName}: swift flow (${spd.toFixed(2)} m/s). Keep away from open drains and culverts.`
+      : (shownGroundM >= cut ? `${drName}: surcharged (${fmtDepth(shownGroundM, 2)} overflow, ${spd.toFixed(2)} m/s).` : '');
   } else if (isWaterbody) {
-    const wbTitle = locCtx.featureName || 'Permanent Waterbody';
     lvl = 'low';
     label = 'WATERBODY';
-    msg = `${wbTitle}: permanent lake, reservoir, or detention pond. Water levels fluctuate with storm inflow.`;
+    msg = '';
   } else if (isCoastal) {
-    const cTitle = locCtx.featureName || 'Coastal / Tidal Water';
     lvl = 'low';
     label = 'TIDAL WATER';
-    msg = `${cTitle}: coastal or estuarine water. Levels vary with astronomical tide and storm surge.`;
+    msg = '';
+  } else if (isRoad) {
+    const rdName = locCtx.featureName || 'Roadway';
+    if (shownGroundM >= 0.30) {
+      lvl = 'danger';
+      label = 'ROAD FLOODED';
+      msg = `${rdName}: ${fmtDepth(shownGroundM, 2)} on road${peakNote}. Do not drive through floodwater.`;
+    } else if (shownGroundM >= cut) {
+      lvl = 'moderate';
+      label = 'ROAD PONDING';
+      msg = `${rdName}: ${fmtDepth(shownGroundM, 2)} surface ponding${peakNote}. Drive slowly.`;
+    } else {
+      lvl = 'low';
+      label = '';
+      msg = '';
+    }
   } else if (shownNetM >= 0.30 || (state.envelopeMode && cf1NetM >= 0.30)) {
     lvl = 'danger';
     const hasRiver = (state.envelopeMode ? rawPeakM : rawNowM) >= cut;
     const hasFlash = (state.envelopeMode ? ff1PeakM : ff1DepthM) >= cut;
     label = (hasRiver && hasFlash) ? 'COMPOUND FLOOD' : (hasFlash ? 'FLASH FLOOD' : 'RIVER FLOOD');
-    msg = `Floodwater reaches ${fmtDepth(shownNetM, 2)} above floor (${fmtDepth(shownGroundM, 2)} ground)${peakNote}. Move cars to high ground and do not drive through floodwater.`;
+    msg = `Water reaches ${fmtDepth(shownNetM, 2)} above floor (${fmtDepth(shownGroundM, 2)} ground)${peakNote}. Move vehicles to high ground.`;
   } else if (shownNetM >= 0.15 || (state.envelopeMode && cf1NetM >= 0.15)) {
     lvl = 'moderate';
     const hasFlash = (state.envelopeMode ? ff1PeakM : ff1DepthM) >= cut;
-    label = hasFlash ? 'FLASH PONDING' : 'WATCH · MOVE CARS';
-    msg = `Floodwater reaches ${fmtDepth(shownNetM, 2)} above floor (${fmtDepth(shownGroundM, 2)} ground — car floor height)${peakNote}. Move parked vehicles and monitor official alerts.`;
+    label = hasFlash ? 'FLASH PONDING' : 'WATCH';
+    msg = `Water reaches ${fmtDepth(shownNetM, 2)} above floor (${fmtDepth(shownGroundM, 2)} ground)${peakNote}. Move parked vehicles.`;
   } else if (shownNetM >= cut || cf1NetM >= cut) {
     lvl = 'moderate';
     label = 'WATCH';
     msg = shownNetM >= cut
-      ? `Shallow ponding up to ${fmtDepth(shownNetM, 2)} above floor (${fmtDepth(shownGroundM, 2)} ground)${peakNote}. Avoid low driveways and monitor official alerts.`
-      : `Currently clear (${fmtDepth(shownGroundM, 2)} ground), with forecast peak up to ${fmtDepth(cf1NetM, 2)} above floor (${fmtDepth(cf1PeakM, 2)} ground). Monitor official alerts.`;
+      ? `Shallow ponding up to ${fmtDepth(shownNetM, 2)} above floor (${fmtDepth(shownGroundM, 2)} ground)${peakNote}.`
+      : `Forecast peak ${fmtDepth(cf1NetM, 2)} above floor (${fmtDepth(cf1PeakM, 2)} ground).`;
   } else if (activeFfr && activeFfr.tier === 'warning') {
     lvl = 'danger';
     label = 'FLASH FLOOD WARNING';
-    msg = `River/catchment depth < ${Math.round(cut * 100)} cm, but convective Flash Flood Warning (${fmtRain(activeFfr.peakMmHr, 1)}) is active here. Expect rapid street and drain ponding.`;
+    msg = `Intense rainfall (${fmtRain(activeFfr.peakMmHr, 1)}). Expect rapid street and drain ponding.`;
   } else if (activeFfr || (pointFfi !== null && pointFfi >= 0.8)) {
     lvl = 'moderate';
     label = 'FLASH FLOOD WATCH';
     const rateTxt = activeFfr ? fmtRain(activeFfr.peakMmHr, 1) : fmtRain(pointRain, 1);
-    msg = `River/catchment depth < ${Math.round(cut * 100)} cm, but convective Flash Flood Watch (${rateTxt}) is active here. Avoid low-lying roads and underpasses.`;
-  } else if (pointRain >= 5.0) {
+    msg = `Heavy rain (${rateTxt}). Avoid low-lying roads and underpasses.`;
+  } else if (pointRain >= 10.0) {
     lvl = 'low';
     label = 'HEAVY RAIN';
-    msg = `Heavy rainfall (${fmtRain(pointRain, 1)}) with modelled depth below ${Math.round(cut * 100)} cm. Watch for localized street runoff.`;
+    msg = '';
   }
 
-  $('sv-badge').className = `lm-badge ${lvl}`;
-  $('sv-badge').textContent = label;
-  $('sv-summary').textContent = msg;
+  const svBadgeEl = $('sv-badge');
+  if (svBadgeEl) {
+    if (label) {
+      svBadgeEl.className = `lm-badge ${lvl}`;
+      svBadgeEl.textContent = label;
+      svBadgeEl.classList.remove('hidden');
+    } else {
+      svBadgeEl.classList.add('hidden');
+    }
+  }
+  const svSumEl = $('sv-summary');
+  if (svSumEl) {
+    svSumEl.textContent = msg;
+    svSumEl.classList.toggle('hidden', !msg);
+  }
   if (!isFrameTick) {
     $('sv-title').textContent = `${lat.toFixed(4)}°, ${lon.toFixed(4)}°`;
     const revKey = `rev:${lat.toFixed(4)},${lon.toFixed(4)}`;
@@ -2686,115 +2766,105 @@ function renderSiteVerdict(isFrameTick = false) {
   const isFfrOnly = !isFlooded && ff1DepthM < cut && Boolean(activeFfr || (pointFfi !== null && pointFfi >= 0.8));
   const svActionsEl = $('sv-actions');
   const svRiverGaugeEl = $('sv-river-gauge');
+  const svStatsEl = $('sv-stats');
   if (isWaterChannel) {
     const wwType = locCtx.kind === 'river' ? 'River' : 'Waterway';
     const wwName = locCtx.featureName || (nearGauge?.river || nearGauge?.name) || wwType;
+    const riverXs = getOrFetchRiverCrossSection(lon, lat, wwName);
     if (svActionsEl) svActionsEl.classList.add('hidden');
-    let pct, stLabel, stColor, curStageDisp, normStageDisp, thrDisp;
-    if (hasLiveGauge) {
-      const lv = nearGauge.level_m;
-      const nM = Number.isFinite(nearGauge.normal_m) ? nearGauge.normal_m : (lv - 1.0);
-      const aM = Number.isFinite(nearGauge.alert_m) ? nearGauge.alert_m : (nM + 1.0);
-      const wM = Number.isFinite(nearGauge.warning_m) ? nearGauge.warning_m : (aM + 0.5);
-      const dM = Number.isFinite(nearGauge.danger_m) ? nearGauge.danger_m : (wM + 0.5);
-      if (lv < aM) {
-        pct = Math.max(4, Math.min(24, 4 + ((lv - nM) / Math.max(0.1, aM - nM)) * 21));
-        stLabel = 'Normal';
-        stColor = '#16a34a';
-      } else if (lv < wM) {
-        pct = 25 + ((lv - aM) / Math.max(0.1, wM - aM)) * 25;
-        stLabel = 'Alert';
-        stColor = '#ca8a04';
-      } else if (lv < dM) {
-        pct = 50 + ((lv - wM) / Math.max(0.1, dM - wM)) * 25;
-        stLabel = 'Warning';
-        stColor = '#ea580c';
-      } else {
-        pct = Math.min(97, 75 + ((lv - dM) / Math.max(0.5, dM - wM)) * 22);
-        stLabel = 'Danger';
-        stColor = '#dc2626';
-      }
-      curStageDisp = `${lv.toFixed(2)} m`;
-      normStageDisp = Number.isFinite(nearGauge.normal_m) ? `${nearGauge.normal_m.toFixed(2)} m` : '—';
-      thrDisp = (Number.isFinite(nearGauge.alert_m) && Number.isFinite(nearGauge.danger_m))
-        ? `${nearGauge.alert_m.toFixed(1)} / ${nearGauge.danger_m.toFixed(1)} m`
-        : `${_escShelter(wwName)}`;
-    } else {
-      const d = Math.max(0, shownGroundM);
-      if (d < 0.15) {
-        pct = 4 + (d / 0.15) * 21;
-        stLabel = 'Normal';
-        stColor = '#16a34a';
-      } else if (d < 0.50) {
-        pct = 25 + ((d - 0.15) / 0.35) * 25;
-        stLabel = 'Alert';
-        stColor = '#ca8a04';
-      } else if (d < 1.00) {
-        pct = 50 + ((d - 0.50) / 0.50) * 25;
-        stLabel = 'Warning';
-        stColor = '#ea580c';
-      } else {
-        pct = Math.min(97, 75 + ((d - 1.00) / 0.60) * 22);
-        stLabel = 'Danger';
-        stColor = '#dc2626';
-      }
-      curStageDisp = d >= 0.05 ? `+${fmtDepth(d, 2)} overbank` : 'In-channel';
-      normStageDisp = 'Bankfull (0.00 m)';
-      thrDisp = _escShelter(wwName);
-    }
+    if (svStatsEl) svStatsEl.classList.add('hidden');
     if (svRiverGaugeEl) {
-      svRiverGaugeEl.innerHTML = `
-        <div class="sv-rg-head">
-          <span class="sv-rg-label">${hasLiveGauge ? 'Live River Gauge' : 'Channel Level'}</span>
-          <span class="sv-rg-now" style="color:${stColor}">${stLabel} · ${curStageDisp}</span>
-        </div>
-        <div class="sv-rg-track" aria-label="River level gauge: ${stLabel}">
-          <span class="sv-rg-seg"></span>
-          <span class="sv-rg-seg"></span>
-          <span class="sv-rg-seg"></span>
-          <span class="sv-rg-seg"></span>
-          <span class="sv-rg-ptr" style="left:${pct.toFixed(1)}%" title="Current: ${stLabel} (${curStageDisp})"></span>
-        </div>
-        <div class="sv-rg-ticks">
-          <span>Normal</span>
-          <span>Alert</span>
-          <span>Warning</span>
-          <span>Danger</span>
-        </div>
-      `;
+      svRiverGaugeEl.innerHTML = buildRiverCrossSectionSvg({
+        wwName,
+        nearGauge: hasLiveGauge ? nearGauge : null,
+        riverXs,
+        overbankM: Math.max(0, shownGroundM),
+        rainMmHr: pointRain,
+        obsRain,
+      });
       svRiverGaugeEl.classList.remove('hidden');
     }
-    $('sv-stats').innerHTML = `
-      <div class="mini-stat"><div class="mini-k">Current Level</div><div class="mini-v" style="color:${stColor}">${curStageDisp}</div></div>
-      <div class="mini-stat"><div class="mini-k">Normal Level</div><div class="mini-v">${normStageDisp}</div></div>
-      <div class="mini-stat"><div class="mini-k">${hasLiveGauge ? 'Alert / Danger' : 'Channel'}</div><div class="mini-v">${thrDisp}</div></div>
-      <div class="mini-stat"><div class="mini-k">${obsRain !== null ? 'Observed Rain' : 'Rainfall'}</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
-      <div class="mini-stat mini-stat-wide"><div class="mini-k">${hasLiveGauge ? 'Nearest Gauge' : 'Drivers'}</div><div class="mini-v">${hasLiveGauge ? `${_escShelter(nearGauge.name)} (${nearGauge.distKm.toFixed(1)} km${nearGauge.updated_myt ? ` · ${nearGauge.updated_myt}` : ''})` : _escShelter(contribText)}</div></div>
-    `;
+  } else if (isDrain) {
+    if (svActionsEl) svActionsEl.classList.add('hidden');
+    if (svStatsEl) svStatsEl.classList.add('hidden');
+    if (svRiverGaugeEl) {
+      svRiverGaugeEl.innerHTML = buildDrainCrossSectionSvg({
+        name: locCtx.featureName || 'Stormwater Drain',
+        speedMs: flowSpeedMs,
+        overflowM: Math.max(0, shownGroundM),
+        rainMmHr: pointRain,
+        obsRain,
+        cut,
+      });
+      svRiverGaugeEl.classList.remove('hidden');
+    }
   } else if (isWaterbody) {
     if (svActionsEl) svActionsEl.classList.add('hidden');
     if (svRiverGaugeEl) svRiverGaugeEl.classList.add('hidden');
-    $('sv-stats').innerHTML = `
+    if (svStatsEl) {
+      svStatsEl.classList.remove('hidden');
+      svStatsEl.innerHTML = `
       <div class="mini-stat"><div class="mini-k">Feature</div><div class="mini-v">${_escShelter(locCtx.featureName || 'Waterbody')}</div></div>
       <div class="mini-stat"><div class="mini-k">Status</div><div class="mini-v">Permanent Water</div></div>
       <div class="mini-stat"><div class="mini-k">${obsRain !== null ? 'Observed Rain' : 'Rainfall'}</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
       <div class="mini-stat"><div class="mini-k">Role</div><div class="mini-v">Storage / Retention</div></div>
     `;
+    }
   } else if (isCoastal) {
     if (svActionsEl) svActionsEl.classList.add('hidden');
     if (svRiverGaugeEl) svRiverGaugeEl.classList.add('hidden');
-    $('sv-stats').innerHTML = `
+    if (svStatsEl) {
+      svStatsEl.classList.remove('hidden');
+      svStatsEl.innerHTML = `
       <div class="mini-stat"><div class="mini-k">Feature</div><div class="mini-v">${_escShelter(locCtx.featureName || 'Coastal Water')}</div></div>
       <div class="mini-stat"><div class="mini-k">Status</div><div class="mini-v">Tidal / Estuarine</div></div>
       <div class="mini-stat"><div class="mini-k">${obsRain !== null ? 'Observed Rain' : 'Rainfall'}</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
       <div class="mini-stat"><div class="mini-k">Advisory</div><div class="mini-v">Monitor tide & surge</div></div>
     `;
+    }
+  } else if (isRoad) {
+    if (svActionsEl) svActionsEl.classList.add('hidden');
+    if (svStatsEl) svStatsEl.classList.add('hidden');
+    if (svRiverGaugeEl) {
+      svRiverGaugeEl.innerHTML = buildLandImpactCrossSectionSvg({
+        title: locCtx.featureName || 'Roadway',
+        depthM: shownGroundM,
+        peakM: cf1PeakM,
+        ffeM: 0,
+        isRoad: true,
+        rainMmHr: pointRain,
+        obsRain,
+        s1Sat: ff1Hit && Number.isFinite(ff1Hit.s1Sat) ? ff1Hit.s1Sat : null,
+        s1ApiMm: ff1Hit && Number.isFinite(ff1Hit.s1ApiMm) ? ff1Hit.s1ApiMm : null,
+        envelopeMode: state.envelopeMode,
+        cut,
+        trendRateMHr,
+      });
+      svRiverGaugeEl.classList.remove('hidden');
+    }
   } else {
     if (svActionsEl) svActionsEl.classList.remove('hidden');
-    if (svRiverGaugeEl) svRiverGaugeEl.classList.add('hidden');
+    if (svStatsEl) svStatsEl.classList.add('hidden');
+    if (svRiverGaugeEl) {
+      svRiverGaugeEl.innerHTML = buildLandImpactCrossSectionSvg({
+        title: 'Flood Impact Cross-Section',
+        depthM: shownGroundM,
+        peakM: cf1PeakM,
+        ffeM,
+        isRoad: false,
+        rainMmHr: pointRain,
+        obsRain,
+        s1Sat: ff1Hit && Number.isFinite(ff1Hit.s1Sat) ? ff1Hit.s1Sat : null,
+        s1ApiMm: ff1Hit && Number.isFinite(ff1Hit.s1ApiMm) ? ff1Hit.s1ApiMm : null,
+        envelopeMode: state.envelopeMode,
+        cut,
+        trendRateMHr,
+      });
+      svRiverGaugeEl.classList.remove('hidden');
+    }
   }
-  if (isWaterChannel || isWaterbody || isCoastal) {
-    // stats already rendered above
+  if (true) {
+    // Location-specific card already rendered above (River / Waterbody / Coastal / Road / Building)
   } else if (cf1PeakM >= cut) {
     const depthLabel = state.envelopeMode ? 'Peak Depth (5d)' : 'Flood Depth';
     const cf1Disp = shownGroundM >= 0.01 ? fmtDepth(shownGroundM, 2) : '< 1 cm';
@@ -2829,17 +2899,577 @@ function renderSiteVerdict(isFrameTick = false) {
   }
 }
 
-function findNearestRiverGauge(lon, lat, maxKm = 8.0) {
+function buildDrainCrossSectionSvg({ name, speedMs, overflowM, rainMmHr, obsRain, cut }) {
+  const W = 324, H = 152;
+  const spd = Math.max(0, Number.isFinite(speedMs) ? speedMs : 0);
+  const ov = Math.max(0, Number.isFinite(overflowM) ? overflowM : 0);
+  const rMm = Math.max(0, Number.isFinite(rainMmHr) ? rainMmHr : 0);
+  const isSurcharged = ov >= cut;
+
+  // Classify flow speed (m/s)
+  let spdLabel = 'Calm / Slow';
+  let stColor = '#0284c7';
+  let wTop = 'rgba(56,189,248,0.52)', wBot = 'rgba(2,132,199,0.82)';
+  if (spd >= 2.0) {
+    spdLabel = 'Swift / Hazardous'; stColor = '#dc2626'; wTop = 'rgba(239,68,68,0.62)'; wBot = 'rgba(185,28,28,0.86)';
+  } else if (spd >= 1.0) {
+    spdLabel = 'Fast Flow'; stColor = '#ea580c'; wTop = 'rgba(249,115,22,0.58)'; wBot = 'rgba(194,65,12,0.84)';
+  } else if (spd >= 0.35 || isSurcharged) {
+    spdLabel = isSurcharged ? 'Surcharged' : 'Moderate Flow'; stColor = '#ca8a04'; wTop = 'rgba(234,179,8,0.55)'; wBot = 'rgba(161,98,7,0.82)';
+  }
+
+  // Concrete U-channel geometry
+  const rimY = 46, bedY = 126;
+  const wallL = 62, wallR = 210, wallT = 14;
+  const midX = 0.5 * (wallL + wallR); // 136
+  const fillFrac = isSurcharged ? 1.18 : Math.min(0.88, Math.max(0.18, 0.22 + spd * 0.28 + Math.min(0.35, rMm / 40.0)));
+  const waterY = Math.max(20, bedY - fillFrac * (bedY - rimY));
+
+  const waterSvg = waterY < rimY
+    ? `<rect x="12" y="${waterY.toFixed(1)}" width="248" height="${(rimY - waterY).toFixed(1)}" fill="url(#svDrainWater)"/>
+       <rect x="${wallL}" y="${rimY}" width="${wallR - wallL}" height="${bedY - rimY}" fill="url(#svDrainWater)"/>`
+    : `<rect x="${wallL}" y="${waterY.toFixed(1)}" width="${wallR - wallL}" height="${(bedY - waterY).toFixed(1)}" fill="url(#svDrainWater)"/>`;
+
+  // Velocity chevrons inside the water column scaled by flow speed
+  const nChev = spd >= 1.5 ? 4 : (spd >= 0.6 ? 3 : (spd >= 0.15 ? 2 : 1));
+  const chevY = Math.min(bedY - 14, Math.max(rimY + 12, 0.5 * (waterY + bedY)));
+  let chevs = '';
+  for (let i = 0; i < nChev; i++) {
+    const cx = midX - (nChev - 1) * 14 + i * 28;
+    chevs += `<polyline points="${cx - 5},${(chevY - 6).toFixed(1)} ${cx + 2},${chevY.toFixed(1)} ${cx - 5},${(chevY + 6).toFixed(1)}" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>`;
+  }
+
+  // Right-side flow speed meter (0.0 to 2.5 m/s)
+  const spdPct = Math.min(1.0, spd / 2.5);
+  const spdBarH = 74;
+  const spdFillH = Math.max(4, spdPct * spdBarH);
+  const spdBarY = bedY - spdFillH;
+
+  const rainTxt = `${obsRain !== null ? 'Obs ' : ''}Rain ${fmtRain(rMm, 1)}`;
+  const statusTxt = isSurcharged ? `Overflow +${fmtDepth(ov, 2)}` : 'In-drain';
+
+  return `
+    <div class="sv-xs-head">
+      <span class="sv-xs-title">${_escShelter(name)}</span>
+      <span class="sv-xs-status" style="color:${stColor}">${spd.toFixed(2)} m/s · ${spdLabel}</span>
+    </div>
+    <svg class="sv-xs-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Waterway drain cross-section flow speed ${spd.toFixed(2)} m/s">
+      <defs>
+        <linearGradient id="svDrainWater" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${wTop}"/>
+          <stop offset="100%" stop-color="${wBot}"/>
+        </linearGradient>
+      </defs>
+      ${waterSvg}
+      <path d="M 12,${rimY} L ${wallL},${rimY} L ${wallL},${bedY} L ${wallR},${bedY} L ${wallR},${rimY} L 260,${rimY} L 260,${H - 12} L 12,${H - 12} Z" fill="#cbd5e1" stroke="#64748b" stroke-width="1.3"/>
+      <rect x="${wallL - wallT}" y="${rimY}" width="${wallT}" height="${bedY - rimY + 10}" fill="#94a3b8" stroke="#475569" stroke-width="1"/>
+      <rect x="${wallR}" y="${rimY}" width="${wallT}" height="${bedY - rimY + 10}" fill="#94a3b8" stroke="#475569" stroke-width="1"/>
+      <rect x="${wallL - wallT}" y="${bedY}" width="${wallR - wallL + wallT * 2}" height="10" fill="#94a3b8" stroke="#475569" stroke-width="1"/>
+      <line x1="${waterY < rimY ? 12 : wallL}" y1="${waterY.toFixed(1)}" x2="${waterY < rimY ? 260 : wallR}" y2="${waterY.toFixed(1)}" stroke="${stColor}" stroke-width="2"/>
+      ${chevs}
+      <rect x="${midX - 44}" y="${Math.max(10, waterY - 22).toFixed(1)}" width="88" height="17" rx="8.5" fill="${stColor}"/>
+      <text x="${midX}" y="${(Math.max(10, waterY - 22) + 11.8).toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="9.2" font-weight="700">${spd.toFixed(2)} m/s</text>
+      <text x="${midX}" y="${bedY + 21}" text-anchor="middle" fill="#475569" font-size="8.5" font-weight="600">Concrete Drain</text>
+      <rect x="278" y="${bedY - spdBarH}" width="10" height="${spdBarH}" rx="5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="0.9"/>
+      <rect x="278" y="${spdBarY.toFixed(1)}" width="10" height="${spdFillH.toFixed(1)}" rx="5" fill="${stColor}"/>
+      <text x="293" y="${bedY - spdBarH + 6}" fill="#64748b" font-size="8" font-weight="600">2.5</text>
+      <text x="293" y="${bedY - spdBarH * 0.5 + 3}" fill="#64748b" font-size="8">m/s</text>
+      <text x="293" y="${bedY}" fill="#64748b" font-size="8">0.0</text>
+    </svg>
+    <div class="sv-xs-foot">
+      <span class="sv-xs-meta">${statusTxt} · ${rainTxt}</span>
+    </div>
+  `;
+}
+
+function buildLandImpactCrossSectionSvg({
+  title, depthM, peakM, ffeM, isRoad, rainMmHr, obsRain, s1Sat, s1ApiMm, envelopeMode, cut, trendRateMHr = 0,
+}) {
+  const W = 332, H = 162;
+  const groundY = 130, topY = 18;
+  const dNow = Math.max(0, Number.isFinite(depthM) ? depthM : 0);
+  const dPeak = Math.max(dNow, Number.isFinite(peakM) ? peakM : 0);
+  const rMm = Math.max(0, Number.isFinite(rainMmHr) ? rainMmHr : 0);
+  const isWet = dNow >= cut;
+
+  // Real architectural scale: 0.0 to 3.0 m (person = 1.70 m, sedan = 1.45 m, door = 2.05 m, house eave = 2.45 m+)
+  const maxM = Math.max(3.0, Math.ceil((Math.max(dNow, dPeak, ffeM + 0.5) + 0.3) * 2) / 2);
+  const pxPerM = (groundY - topY) / maxM;
+  const yOf = (m) => groundY - Math.max(0, Math.min(maxM, m)) * pxPerM;
+
+  const aboveFloorM = Math.max(0, dNow - ffeM);
+  const isDanger = isRoad ? dNow >= 0.30 : aboveFloorM >= 0.30;
+  const isWarn = isRoad ? (dNow >= cut && dNow < 0.30) : (dNow >= cut && aboveFloorM < 0.30);
+  const stColor = isDanger ? '#dc2626' : (isWarn ? '#d97706' : '#0284c7');
+  const wTop = isDanger ? 'rgba(239,68,68,0.42)' : (isWarn ? 'rgba(245,158,11,0.40)' : 'rgba(56,189,248,0.42)');
+  const wBot = isDanger ? 'rgba(220,38,38,0.66)' : (isWarn ? 'rgba(217,119,6,0.58)' : 'rgba(2,132,199,0.66)');
+
+  // Atmospheric weather state with rain streak count, length & opacity scaled continuously to actual mm/hr
+  let wxLabel = 'Clear';
+  let skyTop = '#fef9c3', skyBot = '#f8fafc';
+  let weatherSvg = '';
+  if (rMm >= 0.2) {
+    const intensity = Math.min(1.0, Math.log10(1 + rMm) / Math.log10(1 + 50)); // smooth 0..1 over 0.2..50 mm/hr
+    const nDrops = Math.max(3, Math.min(36, Math.round(2 + rMm * 1.15)));
+    const len = 7 + intensity * 9;
+    const slant = 1.5 + intensity * 4.5;
+    const strokeW = (0.95 + intensity * 0.55).toFixed(2);
+    const dropOp = (0.42 + intensity * 0.36).toFixed(2);
+    const dropCol = rMm >= 10.0 ? '#0369a1' : (rMm >= 2.5 ? '#0284c7' : '#38bdf8');
+    let drops = '';
+    for (let i = 0; i < nDrops; i++) {
+      // Deterministic Halton-like spread across sky width (18..258) and height (28..96)
+      const x = 18 + ((i * 73 + 19) % 240);
+      const y = 26 + ((i * 37 + 11) % 68);
+      drops += `<line x1="${x}" y1="${y}" x2="${(x - slant).toFixed(1)}" y2="${(y + len).toFixed(1)}" stroke="${dropCol}" stroke-width="${strokeW}" stroke-linecap="round" opacity="${dropOp}"/>`;
+    }
+    if (rMm >= 25.0) {
+      wxLabel = 'Thunderstorm';
+      skyTop = '#94a3b8'; skyBot = '#cbd5e1';
+      weatherSvg = `
+        <g>
+          <path d="M 116,22 C 116,16 121,12 127,12 C 130,8 137,7 142,10 C 147,7 155,9 157,15 C 162,15 166,19 166,23 C 166,27 163,30 158,30 L 122,30 C 118,30 116,26 116,22 Z" fill="#475569"/>
+          <path d="M 188,24 C 188,19 192,15 197,15 C 200,11 207,11 211,14 C 216,12 222,15 224,19 C 228,19 231,22 231,25 C 231,28 228,31 224,31 L 193,31 C 190,31 188,28 188,24 Z" fill="#64748b"/>
+          <polygon points="143,28 136,42 142,42 138,54 150,38 144,38" fill="#facc15" stroke="#ca8a04" stroke-width="0.6"/>
+          ${drops}
+        </g>`;
+    } else if (rMm >= 10.0) {
+      wxLabel = 'Heavy Rain';
+      skyTop = '#cbd5e1'; skyBot = '#e2e8f0';
+      weatherSvg = `
+        <g>
+          <path d="M 122,23 C 122,17 127,13 133,13 C 136,9 143,8 148,11 C 153,8 161,10 163,16 C 168,16 172,20 172,24 C 172,28 169,31 164,31 L 128,31 C 124,31 122,27 122,23 Z" fill="#64748b"/>
+          <path d="M 196,24 C 196,19 200,16 205,16 C 208,12 214,12 218,15 C 222,13 228,16 230,20 C 234,20 237,23 237,26 C 237,29 234,31 230,31 L 201,31 C 198,31 196,28 196,24 Z" fill="#94a3b8"/>
+          ${drops}
+        </g>`;
+    } else if (rMm >= 2.5) {
+      wxLabel = 'Moderate Rain';
+      skyTop = '#dbeafe'; skyBot = '#f1f5f9';
+      weatherSvg = `
+        <g>
+          <path d="M 134,24 C 134,19 138,15 144,15 C 147,11 153,10 158,13 C 162,11 169,13 171,18 C 175,18 178,21 178,25 C 178,28 175,31 171,31 L 139,31 C 136,31 134,28 134,24 Z" fill="#94a3b8" opacity="0.82"/>
+          <path d="M 198,25 C 198,21 201,18 206,18 C 208,15 214,15 217,17 C 221,16 226,18 227,21 C 231,21 233,24 233,26 C 233,29 231,31 227,31 L 202,31 C 199,31 198,28 198,25 Z" fill="#cbd5e1" opacity="0.9"/>
+          ${drops}
+        </g>`;
+    } else {
+      wxLabel = 'Light Rain';
+      skyTop = '#e0f2fe'; skyBot = '#f8fafc';
+      weatherSvg = `
+        <g>
+          <path d="M 142,25 C 142,20 146,16 151,16 C 154,12 160,12 164,15 C 169,13 175,15 177,19 C 181,19 184,22 184,26 C 184,29 181,31 177,31 L 147,31 C 144,31 142,28 142,25 Z" fill="#cbd5e1" opacity="0.9"/>
+          <path d="M 198,26 C 198,22 201,19 205,19 C 208,16 213,16 216,18 C 220,17 224,19 225,22 C 228,22 230,24 230,27 C 230,29 228,31 225,31 L 202,31 C 200,31 198,29 198,26 Z" fill="#e2e8f0" opacity="0.95"/>
+          ${drops}
+        </g>`;
+    }
+  } else {
+    wxLabel = 'Clear';
+    skyTop = '#fef9c3'; skyBot = '#f8fafc';
+    const sx = 224, sy = 25;
+    const rays = [0, 45, 90, 135, 180, 225, 270, 315].map((deg) => {
+      const rad = (deg * Math.PI) / 180;
+      return `<line x1="${(sx + Math.cos(rad) * 10.5).toFixed(1)}" y1="${(sy + Math.sin(rad) * 10.5).toFixed(1)}" x2="${(sx + Math.cos(rad) * 14.5).toFixed(1)}" y2="${(sy + Math.sin(rad) * 14.5).toFixed(1)}" stroke="#f59e0b" stroke-width="1.3" stroke-linecap="round" opacity="0.8"/>`;
+    }).join('');
+    weatherSvg = `<g><circle cx="${sx}" cy="${sy}" r="8" fill="#fbbf24" opacity="0.92"/>${rays}</g>`;
+  }
+
+  const yWater = yOf(dNow);
+  const yPeak = yOf(dPeak);
+  const yFloor = yOf(ffeM);
+  const yUnsafeDrive = yOf(0.30);
+
+  // Right-side architectural ruler
+  const stepM = maxM <= 3.0 ? 0.5 : 1.0;
+  const tickVals = [];
+  for (let v = 0; v <= maxM + 1e-4; v += stepM) tickVals.push(v);
+  const ticks = tickVals.map((val) => {
+    const ty = yOf(val);
+    const major = Math.abs(val - Math.round(val)) < 1e-3;
+    return `
+      <line x1="274" y1="${ty.toFixed(1)}" x2="${major ? 282 : 279}" y2="${ty.toFixed(1)}" stroke="#94a3b8" stroke-width="${major ? 1.15 : 0.85}"/>
+      ${major || val === 0.5 ? `<text x="285" y="${(ty + 3.0).toFixed(1)}" fill="#64748b" font-size="8.5" font-weight="${major ? 600 : 500}">${val.toFixed(1)}m</text>` : ''}
+    `;
+  }).join('');
+
+  // Professional architectural 1-story house facade (door = 2.05 m, window sill = 0.95 m, eave = ffeM + 2.45 m)
+  const houseSvg = !isRoad ? (() => {
+    const hx = 18, hw = 80;
+    const eaveY = Math.max(18, yOf(ffeM + 2.45));
+    const ridgeY = Math.max(6, eaveY - 15);
+    const doorTop = Math.max(eaveY + 6, yOf(ffeM + 2.02));
+    const doorH = Math.max(12, yFloor - doorTop);
+    const winBot = yOf(ffeM + 0.95);
+    const winTop = Math.max(eaveY + 8, yOf(ffeM + 1.85));
+    const winH = Math.max(10, winBot - winTop);
+    return `
+      <g>
+        ${ffeM > 0.02 ? `<rect x="${hx}" y="${yFloor.toFixed(1)}" width="${hw}" height="${(groundY - yFloor).toFixed(1)}" fill="#cbd5e1" stroke="#64748b" stroke-width="0.9"/>` : ''}
+        <rect x="${hx}" y="${eaveY.toFixed(1)}" width="${hw}" height="${(yFloor - eaveY).toFixed(1)}" fill="#ffffff" stroke="#94a3b8" stroke-width="1"/>
+        <rect x="${hx}" y="${eaveY.toFixed(1)}" width="${hw}" height="4" fill="#cbd5e1" opacity="0.55"/>
+        <polygon points="${hx - 6},${(eaveY + 2).toFixed(1)} ${hx + hw * 0.5},${ridgeY.toFixed(1)} ${hx + hw + 6},${(eaveY + 2).toFixed(1)}" fill="#334155"/>
+        <polygon points="${hx - 3},${(eaveY + 1).toFixed(1)} ${hx + hw * 0.5},${(ridgeY + 2.5).toFixed(1)} ${hx + hw + 3},${(eaveY + 1).toFixed(1)}" fill="#475569"/>
+        <rect x="${hx + 10}" y="${winTop.toFixed(1)}" width="25" height="${winH.toFixed(1)}" rx="1.5" fill="#e0f2fe" stroke="#64748b" stroke-width="0.95"/>
+        <polygon points="${hx + 11},${(winTop + winH - 1).toFixed(1)} ${hx + 22},${(winTop + 1).toFixed(1)} ${hx + 27},${(winTop + 1).toFixed(1)} ${hx + 16},${(winTop + winH - 1).toFixed(1)}" fill="#ffffff" opacity="0.55"/>
+        <line x1="${hx + 22.5}" y1="${winTop.toFixed(1)}" x2="${hx + 22.5}" y2="${(winTop + winH).toFixed(1)}" stroke="#64748b" stroke-width="0.85"/>
+        <line x1="${hx + 10}" y1="${(winTop + winH * 0.5).toFixed(1)}" x2="${hx + 35}" y2="${(winTop + winH * 0.5).toFixed(1)}" stroke="#64748b" stroke-width="0.85"/>
+        <rect x="${hx + 46}" y="${doorTop.toFixed(1)}" width="22" height="${doorH.toFixed(1)}" rx="1.5" fill="#64748b" stroke="#475569" stroke-width="0.95"/>
+        <rect x="${hx + 49}" y="${(doorTop + 3).toFixed(1)}" width="16" height="${Math.max(4, doorH * 0.35).toFixed(1)}" rx="1" fill="#94a3b8" opacity="0.55"/>
+        <circle cx="${hx + 63}" cy="${(doorTop + doorH * 0.55).toFixed(1)}" r="1.4" fill="#f8fafc"/>
+        <line x1="${hx - 2}" y1="${yFloor.toFixed(1)}" x2="${hx + hw + 2}" y2="${yFloor.toFixed(1)}" stroke="#1e293b" stroke-width="2.1"/>
+        <text x="${hx + hw * 0.5}" y="${groundY + 18}" text-anchor="middle" fill="#475569" font-size="8.5" font-weight="600">Building</text>
+      </g>
+    `;
+  })() : '';
+
+  // Sleek modern sedan vector (1.45 m tall)
+  const carH = 1.45 * pxPerM;
+  const carW = carH * 2.15;
+  const carX = isRoad ? 54 : 114;
+  const carY0 = groundY - carH;
+  const sX = carW / 100;
+  const sY = carH / 46;
+  const carSvg = `
+    <g>
+      <g transform="translate(${carX.toFixed(1)}, ${carY0.toFixed(1)}) scale(${sX.toFixed(3)}, ${sY.toFixed(3)})">
+        <path d="M 5,36 C 3,36 2,34 2,31 L 3,24 C 4,20 9,18 20,17 L 34,6 C 39,2.5 46,2 56,2 L 68,2 C 76,2 82,6 88,16 L 96,19 C 98.5,20 99,23 99,27 L 99,33 C 99,35 97,36 94,36 L 86,36 A 10,10 0 0 0 66,36 L 34,36 A 10,10 0 0 0 14,36 Z" fill="#334155" stroke="#1e293b" stroke-width="1.2"/>
+        <path d="M 10,24 L 93,24" stroke="#94a3b8" stroke-width="0.9" opacity="0.45"/>
+        <path d="M 35,8 C 39,5 45,4.5 54,4.5 L 65,4.5 C 72,4.5 77,7.5 82,15.5 L 26,15.5 Z" fill="#e0f2fe" opacity="0.92"/>
+        <line x1="55" y1="4.5" x2="53" y2="15.5" stroke="#334155" stroke-width="1.7"/>
+        <rect x="94" y="21" width="4.5" height="3.2" rx="1" fill="#fef08a"/>
+        <rect x="2.5" y="21.5" width="3.8" height="3" rx="0.8" fill="#f87171"/>
+        <circle cx="24" cy="36" r="9.5" fill="#0f172a"/>
+        <circle cx="24" cy="36" r="4.6" fill="#cbd5e1"/>
+        <circle cx="76" cy="36" r="9.5" fill="#0f172a"/>
+        <circle cx="76" cy="36" r="4.6" fill="#cbd5e1"/>
+      </g>
+      <text x="${(carX + carW * 0.5).toFixed(1)}" y="${groundY + 18}" text-anchor="middle" fill="#475569" font-size="8.5" font-weight="600">Vehicle</text>
+    </g>
+  `;
+
+  // Architectural solid human silhouette (1.70 m tall)
+  const personH = 1.70 * pxPerM;
+  const pScale = personH / 100;
+  const px = isRoad ? 210 : 240;
+  const pTopY = groundY - personH;
+  const personSvg = `
+    <g>
+      <g transform="translate(${(px - 18 * pScale).toFixed(1)}, ${pTopY.toFixed(1)}) scale(${pScale.toFixed(3)})" fill="#334155">
+        <circle cx="18" cy="10" r="8.2"/>
+        <path d="M 10,21 C 5,21 2.5,25 2.5,31 L 2.5,53 C 2.5,55.5 4.2,57 6.2,57 C 8.2,57 9.5,55.5 9.5,53 L 9.5,33 L 11,33 L 11,96 C 11,98.5 12.8,100 14.8,100 C 16.8,100 17.5,98.5 17.5,96 L 17.5,62 L 18.5,62 L 18.5,96 C 18.5,98.5 19.2,100 21.2,100 C 23.2,100 25,98.5 25,96 L 25,33 L 26.5,33 L 26.5,53 C 26.5,55.5 27.8,57 29.8,57 C 31.8,57 33.5,55.5 33.5,53 L 33.5,31 C 33.5,25 31,21 26,21 Z"/>
+      </g>
+      <text x="${px}" y="${groundY + 18}" text-anchor="middle" fill="#475569" font-size="8.5" font-weight="600">Person</text>
+    </g>
+  `;
+
+  const groundBar = isRoad
+    ? `<rect x="10" y="${groundY}" width="260" height="8" rx="2" fill="#334155"/><line x1="20" y1="${groundY + 4}" x2="260" y2="${groundY + 4}" stroke="#f8fafc" stroke-width="1.3" stroke-dasharray="10,8"/>`
+    : `<rect x="10" y="${groundY}" width="260" height="7" rx="2" fill="#cbd5e1" stroke="#94a3b8" stroke-width="0.8"/>`;
+
+  const waterSvg = isWet
+    ? `
+      <rect x="10" y="${yWater.toFixed(1)}" width="260" height="${(groundY - yWater).toFixed(1)}" fill="url(#svLandWater)"/>
+      <line x1="10" y1="${yWater.toFixed(1)}" x2="270" y2="${yWater.toFixed(1)}" stroke="${stColor}" stroke-width="2"/>
+    `
+    : '';
+
+  const peakLineSvg = (!envelopeMode && dPeak > Math.max(dNow, cut) + 0.05)
+    ? `<line x1="10" y1="${yPeak.toFixed(1)}" x2="270" y2="${yPeak.toFixed(1)}" stroke="#dc2626" stroke-width="1" stroke-dasharray="3,2.5" opacity="0.75"/>`
+    : '';
+
+  const unsafeLineSvg = (isRoad && isWet)
+    ? `<line x1="10" y1="${yUnsafeDrive.toFixed(1)}" x2="270" y2="${yUnsafeDrive.toFixed(1)}" stroke="#dc2626" stroke-width="1" stroke-dasharray="3,2.5" opacity="0.8"/>
+       <line x1="14" y1="14" x2="28" y2="14" stroke="#dc2626" stroke-width="1.2" stroke-dasharray="3,2"/>
+       <text x="32" y="17" fill="#dc2626" font-size="8.2" font-weight="600">0.3 m Unsafe to drive</text>`
+    : '';
+
+  // Only show water-depth pill when actually flooded (never show a confusing "Dry" tag)
+  const pillW = 74;
+  const pillX = isRoad ? 148 : 132;
+  const pillY = Math.max(topY + 2, Math.min(groundY - 22, yWater - 22));
+  const depthPillSvg = isWet
+    ? `<rect x="${pillX}" y="${pillY.toFixed(1)}" width="${pillW}" height="17" rx="8.5" fill="${stColor}"/>
+       <text x="${(pillX + pillW * 0.5).toFixed(1)}" y="${(pillY + 11.8).toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="9.2" font-weight="700">${fmtDepth(dNow, 2)}</text>`
+    : '';
+
+  const cardHeading = isRoad ? title : (isWet ? 'Flood Impact' : 'Site Conditions');
+  const headRight = isWet
+    ? (isRoad ? `${fmtDepth(dNow, 2)} on road` : `${fmtDepth(dNow, 2)}${ffeM > 0 ? ` · ${fmtDepth(aboveFloorM, 2)} above floor` : ''}`)
+    : `${wxLabel}${rMm >= 0.2 ? ` · ${fmtRain(rMm, 1)}` : ''}`;
+
+  const rainTxt = `${obsRain !== null ? 'Obs ' : ''}Rain ${fmtRain(rMm, 1)}`;
+  const s1Txt = s1Sat !== null ? ` · Soil ${Math.round(s1Sat * 100)}%${s1ApiMm !== null ? ` (API ${Math.round(s1ApiMm)} mm)` : ''}` : '';
+  const peakTxt = (!envelopeMode && dPeak > Math.max(dNow, cut) + 0.03) ? ` · 5d Peak ${fmtDepth(dPeak, 2)}` : '';
+
+  // 7-level graduated flood trend indicator (-3..+3) on right margin
+  const tr = (!envelopeMode && Number.isFinite(trendRateMHr)) ? trendRateMHr : 0;
+  const absTr = Math.abs(tr);
+  let trendSvg = '';
+  if ((isWet || dPeak >= cut) && absTr >= 0.002) {
+    const rising = tr > 0;
+    const tier = absTr >= 0.08 ? 3 : (absTr >= 0.02 ? 2 : 1);
+    const dur = tier === 3 ? '0.8s' : (tier === 2 ? '1.3s' : '2.0s');
+    const tCol = rising
+      ? (tier === 3 ? '#dc2626' : (tier === 2 ? '#ea580c' : '#d97706'))
+      : (tier === 3 ? '#2563eb' : (tier === 2 ? '#0891b2' : '#0d9488'));
+    const trailOps = tier === 3 ? [0.35, 0.65, 1.0] : (tier === 2 ? [0.50, 1.0] : [1.0]);
+    const cx = 319;
+    const baseCy = 66;
+    const stepY = 8.5;
+    for (let i = 0; i < tier; i++) {
+      const cy = baseCy + (i - (tier - 1) * 0.5) * stepY;
+      // Leading tip (top for rising, bottom for falling) gets highest opacity (1.0)
+      const orderIdx = rising ? (tier - 1 - i) : i;
+      const baseOp = trailOps[orderIdx];
+      const delay = (orderIdx * 0.18).toFixed(2);
+      const pts = rising
+        ? `${cx - 5.2},${(cy + 3.2).toFixed(1)} ${cx},${(cy - 3.2).toFixed(1)} ${cx + 5.2},${(cy + 3.2).toFixed(1)}`
+        : `${cx - 5.2},${(cy - 3.2).toFixed(1)} ${cx},${(cy + 3.2).toFixed(1)} ${cx + 5.2},${(cy - 3.2).toFixed(1)}`;
+      trendSvg += `<polyline class="sv-trend-chev" points="${pts}" fill="none" stroke="${tCol}" stroke-opacity="${baseOp}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="--sv-tdur:${dur};animation-delay:${delay}s"/>`;
+    }
+  } else if (isWet && !envelopeMode) {
+    trendSvg = `
+      <line x1="313.8" y1="63.5" x2="324.2" y2="63.5" stroke="#94a3b8" stroke-width="2.1" stroke-linecap="round"/>
+      <line x1="313.8" y1="68.5" x2="324.2" y2="68.5" stroke="#94a3b8" stroke-width="2.1" stroke-linecap="round"/>
+    `;
+  }
+
+  return `
+    <div class="sv-xs-head">
+      <span class="sv-xs-title">${_escShelter(cardHeading)}</span>
+      <span class="sv-xs-status" style="color:${isWet ? stColor : '#475569'}">${headRight}</span>
+    </div>
+    <svg class="sv-xs-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${_escShelter(cardHeading)}">
+      <defs>
+        <linearGradient id="svSkyGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${skyTop}"/>
+          <stop offset="100%" stop-color="${skyBot}"/>
+        </linearGradient>
+        <linearGradient id="svLandWater" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${wTop}"/>
+          <stop offset="100%" stop-color="${wBot}"/>
+        </linearGradient>
+      </defs>
+      <rect x="0" y="0" width="${W}" height="${groundY}" fill="url(#svSkyGrad)"/>
+      ${weatherSvg}
+      ${houseSvg}
+      ${carSvg}
+      ${personSvg}
+      ${waterSvg}
+      ${peakLineSvg}
+      ${unsafeLineSvg}
+      ${groundBar}
+      <line x1="278" y1="${topY}" x2="278" y2="${groundY}" stroke="#94a3b8" stroke-width="1.15"/>
+      ${ticks}
+      ${trendSvg}
+      ${depthPillSvg}
+    </svg>
+    <div class="sv-xs-foot">
+      <span class="sv-xs-meta">${rainTxt}${s1Txt}${peakTxt}</span>
+    </div>
+  `;
+}
+
+function getOrFetchRiverCrossSection(lon, lat, riverName = '') {
+  if (!overlayState.riverXsCache) overlayState.riverXsCache = new Map();
+  const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
+  if (overlayState.riverXsCache.has(key)) {
+    return overlayState.riverXsCache.get(key);
+  }
+  overlayState.riverXsCache.set(key, null);
+  const qs = `lat=${encodeURIComponent(lat.toFixed(5))}&lon=${encodeURIComponent(lon.toFixed(5))}&river=${encodeURIComponent(riverName || '')}`;
+  fetch(apiUrl(`api/v1/live/cross-section?${qs}`))
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      overlayState.riverXsCache.set(key, data && data.found ? data : { found: false });
+      if (state.verdictTarget && Math.abs(state.verdictTarget.lat - lat) < 1e-4 && Math.abs(state.verdictTarget.lon - lon) < 1e-4) {
+        renderSiteVerdict(true);
+      }
+    })
+    .catch(() => {});
+  return null;
+}
+
+function buildRiverCrossSectionSvg({ wwName, nearGauge, riverXs = null, overbankM, rainMmHr, obsRain }) {
+  const W = 324, H = 166;
+  const bankLeft = 8, leftRimX = 34, leftToeX = 62, rightToeX = 164, rightRimX = 192, bankRight = 218;
+  const midX = 0.5 * (leftToeX + rightToeX); // 113
+  const topY = 26, bedY = 132;
+  let curVal, normVal, alertVal, warnVal, dangerVal, unitSuffix, stLabel, stColor, waterTopCol, waterBotCol, headroomTxt, footLeft;
+
+  if (nearGauge && Number.isFinite(nearGauge.level_m)) {
+    curVal = nearGauge.level_m;
+    normVal = Number.isFinite(nearGauge.normal_m) ? nearGauge.normal_m : curVal - 1.5;
+    alertVal = Number.isFinite(nearGauge.alert_m) ? nearGauge.alert_m : normVal + 2.0;
+    warnVal = Number.isFinite(nearGauge.warning_m) ? nearGauge.warning_m : alertVal + 1.0;
+    dangerVal = Number.isFinite(nearGauge.danger_m) ? nearGauge.danger_m : warnVal + 1.0;
+    unitSuffix = ' m';
+    if (curVal >= dangerVal) {
+      stLabel = 'Danger'; stColor = '#dc2626'; waterTopCol = 'rgba(239,68,68,0.72)'; waterBotCol = 'rgba(185,28,28,0.88)';
+    } else if (curVal >= warnVal) {
+      stLabel = 'Warning'; stColor = '#ea580c'; waterTopCol = 'rgba(249,115,22,0.68)'; waterBotCol = 'rgba(194,65,12,0.86)';
+    } else if (curVal >= alertVal) {
+      stLabel = 'Alert'; stColor = '#ca8a04'; waterTopCol = 'rgba(234,179,8,0.62)'; waterBotCol = 'rgba(161,98,7,0.84)';
+    } else {
+      stLabel = 'Normal'; stColor = '#0284c7'; waterTopCol = 'rgba(56,189,248,0.62)'; waterBotCol = 'rgba(2,132,199,0.85)';
+    }
+    const toDanger = dangerVal - curVal;
+    headroomTxt = toDanger > 0
+      ? `${toDanger.toFixed(2)} m below Danger`
+      : `+${Math.abs(toDanger).toFixed(2)} m above Danger`;
+    const upd = nearGauge.updated_myt ? ` · ${nearGauge.updated_myt}` : '';
+    footLeft = `${_escShelter(nearGauge.name)} (${nearGauge.distKm.toFixed(1)} km${upd})`;
+  } else {
+    const bf = 1.80;
+    normVal = 0.65;
+    alertVal = 1.35;
+    warnVal = 1.60;
+    dangerVal = bf;
+    curVal = overbankM >= 0.05 ? bf + overbankM : 0.70;
+    unitSuffix = ' m';
+    if (overbankM >= 0.50) {
+      stLabel = 'Danger'; stColor = '#dc2626'; waterTopCol = 'rgba(239,68,68,0.72)'; waterBotCol = 'rgba(185,28,28,0.88)';
+    } else if (overbankM >= 0.15) {
+      stLabel = 'Warning'; stColor = '#ea580c'; waterTopCol = 'rgba(249,115,22,0.68)'; waterBotCol = 'rgba(194,65,12,0.86)';
+    } else {
+      stLabel = 'Normal'; stColor = '#0284c7'; waterTopCol = 'rgba(56,189,248,0.62)'; waterBotCol = 'rgba(2,132,199,0.85)';
+    }
+    headroomTxt = overbankM >= 0.05 ? `+${overbankM.toFixed(2)} m overbank` : 'Within banks (ungauged)';
+    footLeft = `${_escShelter(wwName)} · Modelled reach`;
+  }
+
+  // Use only measured/extracted river cross-section widths (never invent widths from gauge headroom)
+  const hasRealXs = Boolean(riverXs && riverXs.found && Number.isFinite(riverXs.top_width_m));
+  const topWidthM = hasRealXs ? Math.round(riverXs.top_width_m) : null;
+  const botWidthM = hasRealXs && Number.isFinite(riverXs.bottom_width_m) ? Math.round(riverXs.bottom_width_m) : null;
+  const widthPrefix = (hasRealXs && riverXs.width_source === 'measured_wc_osm') ? '' : '~';
+
+  const span = Math.max(1.0, dangerVal - normVal);
+  const bedVal = Math.min(normVal - span * 0.32, curVal - span * 0.14);
+  const maxVal = Math.max(dangerVal + span * 0.18, curVal + span * 0.14);
+  const yOf = (v) => {
+    const t = Math.max(0, Math.min(1, (v - bedVal) / Math.max(0.1, maxVal - bedVal)));
+    return bedY - t * (bedY - topY);
+  };
+
+  const yNorm = yOf(normVal);
+  const yAlert = yOf(alertVal);
+  const yWarn = yOf(warnVal);
+  const yDanger = yOf(dangerVal);
+  const yCur = yOf(curVal);
+  const crestY = Math.max(topY + 4, Math.min(bedY - 26, yDanger));
+
+  const xAtY = (y) => {
+    if (y <= crestY) return [bankLeft, bankRight];
+    const f = Math.max(0, Math.min(1, (y - crestY) / Math.max(1, bedY - crestY)));
+    return [
+      leftRimX + f * (leftToeX - leftRimX),
+      rightRimX - f * (rightRimX - rightToeX),
+    ];
+  };
+  const [wlX, wrX] = xAtY(yCur);
+  const waterPoly = yCur <= crestY
+    ? `${bankLeft},${yCur.toFixed(1)} ${bankRight},${yCur.toFixed(1)} ${bankRight},${crestY.toFixed(1)} ${rightRimX},${crestY.toFixed(1)} ${rightToeX},${bedY} ${leftToeX},${bedY} ${leftRimX},${crestY.toFixed(1)} ${bankLeft},${crestY.toFixed(1)}`
+    : `${wlX.toFixed(1)},${yCur.toFixed(1)} ${wrX.toFixed(1)},${yCur.toFixed(1)} ${rightToeX},${bedY} ${leftToeX},${bedY}`;
+
+  const bankPoly = `${bankLeft},${crestY.toFixed(1)} ${leftRimX},${crestY.toFixed(1)} ${leftToeX},${bedY} ${rightToeX},${bedY} ${rightRimX},${crestY.toFixed(1)} ${bankRight},${crestY.toFixed(1)} ${bankRight},${H - 22} ${bankLeft},${H - 22}`;
+
+  // De-overlap right-side threshold labels (minimum 12 px vertical separation) while keeping lines at exact elevation
+  const thrs = [
+    { y: yDanger, ly: yDanger, col: '#dc2626', lbl: 'Danger', val: dangerVal },
+    { y: yWarn, ly: yWarn, col: '#ea580c', lbl: 'Warning', val: warnVal },
+    { y: yAlert, ly: yAlert, col: '#ca8a04', lbl: 'Alert', val: alertVal },
+    { y: yNorm, ly: yNorm, col: '#16a34a', lbl: 'Normal', val: normVal },
+  ].sort((a, b) => a.y - b.y);
+  const minGap = 12.5;
+  for (let i = 1; i < thrs.length; i++) {
+    if (thrs[i].ly < thrs[i - 1].ly + minGap) {
+      thrs[i].ly = thrs[i - 1].ly + minGap;
+    }
+  }
+  const maxLblY = bedY + 2;
+  if (thrs[thrs.length - 1].ly > maxLblY) {
+    thrs[thrs.length - 1].ly = maxLblY;
+    for (let i = thrs.length - 2; i >= 0; i--) {
+      if (thrs[i].ly > thrs[i + 1].ly - minGap) {
+        thrs[i].ly = thrs[i + 1].ly - minGap;
+      }
+    }
+  }
+
+  const thrSvg = thrs.map((t) => {
+    const leader = Math.abs(t.ly - t.y) > 1.0
+      ? `<line x1="${bankRight + 1}" y1="${t.y.toFixed(1)}" x2="${bankRight + 8}" y2="${t.ly.toFixed(1)}" stroke="${t.col}" stroke-width="0.9" opacity="0.75"/>`
+      : '';
+    return `
+      <line x1="${leftRimX}" y1="${t.y.toFixed(1)}" x2="${bankRight + 1}" y2="${t.y.toFixed(1)}" stroke="${t.col}" stroke-width="1" stroke-dasharray="3,2.5" opacity="0.85"/>
+      ${leader}
+      <text x="${bankRight + 10}" y="${(t.ly + 3.2).toFixed(1)}" fill="${t.col}" font-size="9.2" font-weight="600">${t.lbl} ${t.val.toFixed(1)}m</text>
+    `;
+  }).join('');
+
+  const curLabel = nearGauge ? `${curVal.toFixed(2)}${unitSuffix}` : (overbankM >= 0.05 ? `+${overbankM.toFixed(2)}m` : 'In-channel');
+  const pillW = 96;
+  const pillY = Math.max(topY + 2, Math.min(bedY - 20, yCur - 19));
+  const rainTxt = `${obsRain !== null ? 'Obs ' : ''}Rain ${fmtRain(rainMmHr, 1)}`;
+  const topDimY = Math.max(10, crestY - 11);
+  const botDimY = bedY + 14;
+
+  return `
+    <div class="sv-xs-head">
+      <span class="sv-xs-title">${_escShelter(wwName)} Cross-Section</span>
+      <span class="sv-xs-status" style="color:${stColor}">${stLabel} · ${curLabel}</span>
+    </div>
+    <svg class="sv-xs-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="River cross-section showing current level ${curLabel}">
+      <defs>
+        <linearGradient id="svXsWater" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${waterTopCol}"/>
+          <stop offset="100%" stop-color="${waterBotCol}"/>
+        </linearGradient>
+      </defs>
+      <polygon points="${waterPoly}" fill="url(#svXsWater)"/>
+      <polygon points="${bankPoly}" fill="rgba(148,163,184,0.22)" stroke="rgba(100,116,139,0.55)" stroke-width="1.35"/>
+      <line x1="${bankLeft}" y1="${crestY.toFixed(1)}" x2="${leftRimX}" y2="${crestY.toFixed(1)}" stroke="#16a34a" stroke-width="2.2" opacity="0.75"/>
+      <line x1="${rightRimX}" y1="${crestY.toFixed(1)}" x2="${bankRight}" y2="${crestY.toFixed(1)}" stroke="#16a34a" stroke-width="2.2" opacity="0.75"/>
+      ${hasRealXs ? `<g stroke="#64748b" stroke-width="0.9" fill="#475569" font-size="8.5" font-weight="600">
+        <line x1="${leftRimX}" y1="${topDimY.toFixed(1)}" x2="${rightRimX}" y2="${topDimY.toFixed(1)}"/>
+        <line x1="${leftRimX}" y1="${(topDimY - 3).toFixed(1)}" x2="${leftRimX}" y2="${(topDimY + 3).toFixed(1)}"/>
+        <line x1="${rightRimX}" y1="${(topDimY - 3).toFixed(1)}" x2="${rightRimX}" y2="${(topDimY + 3).toFixed(1)}"/>
+        <rect x="${(midX - 32).toFixed(1)}" y="${(topDimY - 6).toFixed(1)}" width="64" height="11" rx="3" fill="var(--hud-well, #f1f5f9)" stroke="none"/>
+        <text x="${midX}" y="${(topDimY + 2.8).toFixed(1)}" text-anchor="middle" stroke="none">Top ${widthPrefix}${topWidthM} m</text>
+        ${botWidthM !== null ? `<line x1="${leftToeX}" y1="${botDimY}" x2="${rightToeX}" y2="${botDimY}"/>
+        <line x1="${leftToeX}" y1="${botDimY - 3}" x2="${leftToeX}" y2="${botDimY + 3}"/>
+        <line x1="${rightToeX}" y1="${botDimY - 3}" x2="${rightToeX}" y2="${botDimY + 3}"/>
+        <rect x="${(midX - 32).toFixed(1)}" y="${botDimY - 6}" width="64" height="11" rx="3" fill="var(--hud-well, #f1f5f9)" stroke="none"/>
+        <text x="${midX}" y="${botDimY + 2.8}" text-anchor="middle" stroke="none">Bed ${widthPrefix}${botWidthM} m</text>` : ''}
+      </g>` : `<text x="${midX}" y="${botDimY + 2}" text-anchor="middle" fill="#64748b" font-size="8.5">Riverbed</text>`}
+      ${thrSvg}
+      <line x1="${wlX.toFixed(1)}" y1="${yCur.toFixed(1)}" x2="${wrX.toFixed(1)}" y2="${yCur.toFixed(1)}" stroke="${stColor}" stroke-width="2.2"/>
+      <rect x="${(midX - pillW / 2).toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW}" height="17" rx="8.5" fill="${stColor}"/>
+      <text x="${midX}" y="${(pillY + 11.8).toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="9.2" font-weight="700">NOW ${curLabel}</text>
+    </svg>
+    <div class="sv-xs-foot">
+      <span class="sv-xs-gauge">${footLeft}</span>
+      <span class="sv-xs-meta">${headroomTxt} · ${rainTxt}</span>
+    </div>
+  `;
+}
+
+function findNearestRiverGauge(lon, lat, maxKm = 15.0, riverName = '') {
   const liveList = Array.isArray(overlayState.waterLevels?.stations) ? overlayState.waterLevels.stations : [];
   const spots = liveList.length ? liveList : (Array.isArray(state.outlookHotspots) ? state.outlookHotspots : []);
+  const normR = String(riverName || '').toLowerCase().replace(/^sungai\s+|^sg\.?\s+/, '').trim();
   let best = null;
-  let bestD = maxKm;
+  let bestScore = Infinity;
   const cosL = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
   for (const s of spots) {
     if (!Number.isFinite(s.lat) || !Number.isFinite(s.lon) || s.kind === 'tide') continue;
     const d = Math.hypot((s.lat - lat) * 111.32, (s.lon - lon) * 111.32 * cosL);
-    if (d <= bestD) {
-      bestD = d;
+    if (d > maxKm) continue;
+    const sTxt = `${s.river || ''} ${s.basin || ''} ${s.name || ''}`.toLowerCase();
+    const sameRiver = normR.length >= 3 && sTxt.includes(normR);
+    // Prefer a gauge on the same river (even if slightly farther) over a gauge on an adjacent stream
+    const score = sameRiver ? d * 0.25 : d;
+    if (score < bestScore) {
+      bestScore = score;
       best = { ...s, distKm: d };
     }
   }
@@ -2850,14 +3480,12 @@ function classifyPinLocationContext(lon, lat) {
   if (!map) return { kind: 'land', featureName: '' };
   try {
     const pt = map.project([lon, lat]);
-    // Scale hit box gently with zoom so low-zoom taps do not grab rivers >1 km away
     const z = map.getZoom();
-    const rad = z >= 12 ? 14 : (z >= 9.5 ? 9 : 5);
-    const feats = map.queryRenderedFeatures([[pt.x - rad, pt.y - rad], [pt.x + rad, pt.y + rad]]);
-    let waterwayFallback = null;
-    let waterbodyFallback = null;
-    let coastalFallback = null;
-    for (const f of feats) {
+    // 1. Tight +/-5 px check right under the pin tip: road/river directly under cursor wins
+    const tightFeats = map.queryRenderedFeatures([[pt.x - 5, pt.y - 5], [pt.x + 5, pt.y + 5]]);
+    let tightRoad = null;
+    let tightDrain = null;
+    for (const f of tightFeats) {
       const lid = String(f.layer?.id || '').toLowerCase();
       const sl = String(f.sourceLayer || '').toLowerCase();
       const cls = String(f.properties?.class || '').toLowerCase();
@@ -2869,20 +3497,47 @@ function classifyPinLocationContext(lon, lat) {
         if (cls === 'river' || cls === 'canal') {
           return { kind: 'river', featureName: nm };
         }
-        if (!waterwayFallback) waterwayFallback = { kind: 'waterway', featureName: nm };
+        if (!tightDrain) tightDrain = { kind: 'drain', featureName: nm };
+      }
+      if (sl === 'water' && (cls === 'river' || cls === 'canal')) {
+        return { kind: 'river', featureName: nm };
+      }
+      if (z >= 13.0 && sl === 'transportation' && !tightRoad) {
+        if (cls === 'motorway' || cls === 'trunk' || cls === 'primary' || cls === 'secondary' || cls === 'tertiary' || cls === 'minor' || cls === 'street') {
+          tightRoad = { kind: 'road', featureName: nm };
+        }
+      }
+    }
+    if (tightRoad) return tightRoad;
+    if (tightDrain) return tightDrain;
+
+    // 2. Slightly wider check for major river channels, waterbodies, and coastal water
+    const rad = z >= 12 ? 10 : (z >= 9.5 ? 7 : 4);
+    const feats = map.queryRenderedFeatures([[pt.x - rad, pt.y - rad], [pt.x + rad, pt.y + rad]]);
+    let waterbodyFallback = null;
+    let coastalFallback = null;
+    for (const f of feats) {
+      const lid = String(f.layer?.id || '').toLowerCase();
+      const sl = String(f.sourceLayer || '').toLowerCase();
+      const cls = String(f.properties?.class || '').toLowerCase();
+      const nm = String(f.properties?.name || f.properties?.name_en || '').trim();
+      if (lid === 'arus-river-line' || lid === 'arus-river-halo') {
+        return { kind: 'river', featureName: nm };
+      }
+      if (sl === 'waterway' && (cls === 'river' || cls === 'canal')) {
+        return { kind: 'river', featureName: nm };
       }
       if (sl === 'water') {
-        if (cls === 'river' || cls === 'canal' || cls === 'stream') {
+        if (cls === 'river' || cls === 'canal') {
           return { kind: 'river', featureName: nm };
         }
         if (cls === 'ocean' || cls === 'sea' || cls === 'bay' || cls === 'estuary' || cls === 'tidalflat') {
           if (!coastalFallback) coastalFallback = { kind: 'coastal', featureName: nm };
-        } else if (cls === 'lake' || cls === 'pond' || cls === 'reservoir' || cls === 'basin') {
+        } else {
           if (!waterbodyFallback) waterbodyFallback = { kind: 'waterbody', featureName: nm };
         }
       }
     }
-    if (waterwayFallback) return waterwayFallback;
     if (waterbodyFallback) return waterbodyFallback;
     if (coastalFallback) return coastalFallback;
   } catch (_) {}
@@ -6063,6 +6718,7 @@ function wireUi() {
     runSimulation(state.lastCompareMode);
   });
   $('btn-sv-close').addEventListener('click', clearLivePin);
+  $('sv-ffe-select').addEventListener('input', () => renderSiteVerdict(true));
   $('sv-ffe-select').addEventListener('change', () => renderSiteVerdict(false));
   $('btn-sv-raise').addEventListener('click', () => {
     if (!state.verdictTarget) return;
@@ -10866,7 +11522,7 @@ async function ensureFf1Data() {
               if (!fr.depth_2cm_zlib_b64 || !fr.time_utc) continue;
               const fMs = Date.parse(fr.time_utc);
               if (!Number.isFinite(fMs)) continue;
-              frames.push({ timeMs: fMs, b64: fr.depth_2cm_zlib_b64, depth2cm: null, loading: false });
+              frames.push({ timeMs: fMs, peakDepthM: Number(fr.peak_depth_m) || 0, b64: fr.depth_2cm_zlib_b64, depth2cm: null, loading: false });
             }
             frames.sort((a, b) => a.timeMs - b.timeMs);
             if (frames.length) {
