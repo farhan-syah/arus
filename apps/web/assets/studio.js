@@ -3456,7 +3456,31 @@ function buildRiverCrossSectionSvg({ wwName, nearGauge, riverXs = null, overbank
   let curVal, normVal, alertVal, warnVal, dangerVal, unitSuffix, stLabel, stColor, waterTopCol, waterBotCol, headroomTxt, footLeft;
 
   if (nearGauge && Number.isFinite(nearGauge.level_m)) {
-    curVal = nearGauge.level_m;
+    const frameMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : Date.now();
+    const rsf = overlayState.riverStageForecast;
+    let fcstDeltaM = 0;
+    let isFcstStage = false;
+    if (rsf && rsf.issued_utc && Array.isArray(rsf.steps_h) && rsf.stations && nearGauge.station_id) {
+      const ser = rsf.stations[String(nearGauge.station_id)];
+      const issMs = Date.parse(rsf.issued_utc);
+      if (Array.isArray(ser) && ser.length === rsf.steps_h.length && Number.isFinite(issMs)) {
+        const leadH = (frameMs - issMs) / 3600_000;
+        if (leadH > 1.0) {
+          isFcstStage = true;
+          const sh = rsf.steps_h;
+          const clamped = Math.max(sh[0], Math.min(sh[sh.length - 1], leadH));
+          let i0 = 0;
+          for (let i = 0; i < sh.length - 1; i++) {
+            if (sh[i] <= clamped) i0 = i;
+          }
+          const i1 = Math.min(sh.length - 1, i0 + 1);
+          const a = sh[i1] > sh[i0] ? (clamped - sh[i0]) / (sh[i1] - sh[i0]) : 0;
+          fcstDeltaM = ser[i0] * (1 - a) + ser[i1] * a;
+        }
+      }
+    }
+    curVal = nearGauge.level_m + fcstDeltaM;
+    nearGauge._isFcstStage = isFcstStage;
     normVal = Number.isFinite(nearGauge.normal_m) ? nearGauge.normal_m : curVal - 1.5;
     alertVal = Number.isFinite(nearGauge.alert_m) ? nearGauge.alert_m : normVal + 2.0;
     warnVal = Number.isFinite(nearGauge.warning_m) ? nearGauge.warning_m : alertVal + 1.0;
@@ -3580,7 +3604,7 @@ function buildRiverCrossSectionSvg({ wwName, nearGauge, riverXs = null, overbank
   const curLabel = nearGauge ? `${curVal.toFixed(2)}${unitSuffix}` : (overbankM >= 0.05 ? `+${overbankM.toFixed(2)}m` : `${curVal.toFixed(2)} m`);
   const frameMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : Date.now();
   const isNearNow = Math.abs(frameMs - Date.now()) <= 90 * 60_000;
-  const pillPrefix = nearGauge ? (isNearNow ? 'NOW' : 'LIVE') : 'EST';
+  const pillPrefix = nearGauge ? (nearGauge._isFcstStage ? 'FCST' : (isNearNow ? 'NOW' : 'LIVE')) : 'EST';
   const pillW = 96;
   const pillY = Math.max(topY + 2, Math.min(bedY - 20, yCur - 19));
   const rainTxt = `${obsRain !== null ? 'Obs ' : ''}Rain ${fmtRain(rainMmHr, 1)}`;
@@ -12117,11 +12141,20 @@ async function ensureWaterLevelsData() {
   if (overlayState.waterLevels || overlayState.waterLevelsLoading) return overlayState.waterLevels;
   overlayState.waterLevelsLoading = true;
   try {
-    const resp = await fetch(apiUrl('api/v1/live/waterlevels'));
+    const [resp, rsfResp] = await Promise.all([
+      fetch(apiUrl('api/v1/live/waterlevels')),
+      fetch(apiUrl('api/v1/live/river-stage-forecast')).catch(() => null),
+    ]);
     if (resp.ok) {
       const data = await resp.json();
       if (data && Array.isArray(data.stations)) {
         overlayState.waterLevels = data;
+      }
+    }
+    if (rsfResp && rsfResp.ok) {
+      const rsfData = await rsfResp.json();
+      if (rsfData && rsfData.stations) {
+        overlayState.riverStageForecast = rsfData;
       }
     }
   } catch (_) {}

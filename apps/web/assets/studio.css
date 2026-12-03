@@ -2067,8 +2067,11 @@ input:focus-visible {
     padding: 6px 10px;
     gap: 6px;
   }
-  .search-select { width: 190px; }
-  .search-input { width: 130px; min-width: 110px; }
+  .top-left { flex: 1 1 320px; min-width: 0; }
+  .top-actions { flex-shrink: 0; flex-wrap: wrap; }
+  .mode-tabs { flex-shrink: 0; }
+  .search-select { width: 160px; }
+  .search-input { width: 110px; min-width: 80px; }
   .status-pill { max-width: calc(50vw - 220px); }
   .timeline { width: min(580px, calc(100vw - 24px)); }
   .forecast-bar { width: min(540px, calc(100vw - 24px)); }

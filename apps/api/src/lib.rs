@@ -378,6 +378,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/live/shelters", get(get_live_shelters))
         .route("/api/v1/live/rain-obs", get(get_live_rain_obs))
         .route("/api/v1/live/waterlevels", get(get_live_waterlevels))
+        .route("/api/v1/live/river-stage-forecast", get(get_live_river_stage_forecast))
         .route("/api/v1/live/cross-section", get(get_live_cross_section))
         .route("/api/v1/live/waterbody", get(get_live_waterbody))
         .route("/api/v1/live/river-channels", get(get_live_river_channels))
@@ -1632,6 +1633,26 @@ struct CrossSectionQuery {
     lon: f64,
     river: Option<String>,
     max_dist_m: Option<f64>,
+}
+
+async fn get_live_river_stage_forecast(State(state): State<ApiState>) -> Response {
+    let Some(dir) = state.context_dir.clone() else {
+        return Json(serde_json::json!({ "stations": {} })).into_response();
+    };
+    let body = tokio::task::spawn_blocking(move || {
+        let p = resolve_data_file(&dir, "river-stage-forecast.json")?;
+        std::fs::read_to_string(p).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| r#"{"stations":{}}"#.to_string());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 struct CachedSpatialIndex {
