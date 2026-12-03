@@ -1980,6 +1980,64 @@ body.has-forecast-bar .site-verdict {
 .sv-trend-chev {
   animation: svTrendPulse var(--sv-tdur, 1.6s) ease-in-out infinite;
 }
+.sv-rain-outlook {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hud-border, rgba(148, 163, 184, 0.25));
+}
+.sv-ro-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+  font-size: 11px;
+}
+.sv-ro-title {
+  font-weight: 600;
+  color: var(--ink-1);
+  white-space: nowrap;
+}
+.sv-ro-loading {
+  color: var(--ink-3);
+  font-size: 10px;
+}
+.sv-ro-metrics {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.sv-ro-metric {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  line-height: 1.15;
+}
+.sv-ro-metric b {
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.sv-ro-metric span {
+  font-size: 9.5px;
+  color: var(--ink-3);
+  margin-top: 1px;
+}
+.sv-ro-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 6px;
+  background: var(--hud-well, rgba(241, 245, 249, 0.55));
+}
+.sv-ro-bar {
+  cursor: pointer;
+  transition: opacity 0.12s ease;
+}
+.sv-ro-bar:hover {
+  opacity: 0.78;
+}
 .sv-ffe {
   display: flex;
   align-items: center;

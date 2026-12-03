@@ -2868,6 +2868,26 @@ function renderSiteVerdict(isFrameTick = false) {
       svRiverGaugeEl.classList.remove('hidden');
     }
   }
+  if (svRiverGaugeEl) {
+    const rainOutlookHtml = buildRainOutlook24hHtml(lon, lat, targetMs, pointRain);
+    if (rainOutlookHtml) {
+      if (isCoastal) {
+        svRiverGaugeEl.innerHTML = rainOutlookHtml;
+        svRiverGaugeEl.classList.remove('hidden');
+      } else {
+        svRiverGaugeEl.insertAdjacentHTML('beforeend', rainOutlookHtml);
+      }
+    }
+    if (!svRiverGaugeEl._roClickBound) {
+      svRiverGaugeEl._roClickBound = true;
+      svRiverGaugeEl.addEventListener('click', (ev) => {
+        const bar = ev.target && ev.target.closest ? ev.target.closest('.sv-ro-bar') : null;
+        if (!bar) return;
+        const ms = Number(bar.getAttribute('data-epoch-ms'));
+        if (Number.isFinite(ms)) jumpTimelineToEpochMs(ms);
+      });
+    }
+  }
   if (true) {
     // Location-specific card already rendered above (River / Waterbody / Coastal / Road / Building)
   } else if (cf1PeakM >= cut) {
@@ -3193,14 +3213,17 @@ function buildLandImpactCrossSectionSvg({
        <text x="${(pillX + pillW * 0.5).toFixed(1)}" y="${(pillY + 11.8).toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="9.2" font-weight="700">${fmtDepth(dNow, 2)}</text>`
     : '';
 
-  const cardHeading = isRoad ? title : (isWet ? 'Flood Impact' : 'Site Conditions');
+  const rainCol = rMm >= 25 ? '#dc2626' : (rMm >= 10 ? '#ea580c' : (rMm >= 5 ? '#d97706' : (rMm >= 2 ? '#0284c7' : (rMm >= 0.2 ? '#0369a1' : '#64748b'))));
+  const cardHeading = isRoad ? title : (isWet ? 'Flood Impact' : wxLabel);
   const headRight = isWet
     ? (isRoad ? `${fmtDepth(dNow, 2)} on road` : `${fmtDepth(dNow, 2)}${ffeM > 0 ? ` · ${fmtDepth(aboveFloorM, 2)} above floor` : ''}`)
-    : `${wxLabel}${rMm >= 0.2 ? ` · ${fmtRain(rMm, 1)}` : ''}`;
+    : (rMm >= 0.2 ? `${obsRain !== null ? 'Obs ' : ''}${fmtRain(rMm, 1)}` : 'Dry');
+  const headRightColor = isWet ? stColor : rainCol;
 
-  const rainTxt = `${obsRain !== null ? 'Obs ' : ''}Rain ${fmtRain(rMm, 1)}`;
-  const s1Txt = s1Sat !== null ? ` · Soil ${Math.round(s1Sat * 100)}%${s1ApiMm !== null ? ` (API ${Math.round(s1ApiMm)} mm)` : ''}` : '';
-  const peakTxt = (!envelopeMode && dPeak > Math.max(dNow, cut) + 0.03) ? ` · 5d Peak ${fmtDepth(dPeak, 2)}` : '';
+  const footParts = [];
+  if (s1Sat !== null) footParts.push(`Soil ${Math.round(s1Sat * 100)}%${s1ApiMm !== null ? ` (API ${Math.round(s1ApiMm)} mm)` : ''}`);
+  if (!envelopeMode && dPeak > Math.max(dNow, cut) + 0.03) footParts.push(`5d Peak ${fmtDepth(dPeak, 2)}`);
+  const footHtml = footParts.length ? `<div class="sv-xs-foot"><span class="sv-xs-meta">${footParts.join(' · ')}</span></div>` : '';
 
   // 7-level graduated flood trend indicator (-3..+3) on right margin
   const tr = (!envelopeMode && Number.isFinite(trendRateMHr)) ? trendRateMHr : 0;
@@ -3238,7 +3261,7 @@ function buildLandImpactCrossSectionSvg({
   return `
     <div class="sv-xs-head">
       <span class="sv-xs-title">${_escShelter(cardHeading)}</span>
-      <span class="sv-xs-status" style="color:${isWet ? stColor : '#475569'}">${headRight}</span>
+      <span class="sv-xs-status" style="color:${headRightColor}">${headRight}</span>
     </div>
     <svg class="sv-xs-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${_escShelter(cardHeading)}">
       <defs>
@@ -3266,9 +3289,7 @@ function buildLandImpactCrossSectionSvg({
       ${trendSvg}
       ${depthPillSvg}
     </svg>
-    <div class="sv-xs-foot">
-      <span class="sv-xs-meta">${rainTxt}${s1Txt}${peakTxt}</span>
-    </div>
+    ${footHtml}
   `;
 }
 
@@ -3310,6 +3331,246 @@ function getOrFetchWaterbody(lon, lat) {
     })
     .catch(() => {});
   return null;
+}
+
+function getOrFetchWeatherPoint(lon, lat) {
+  if (!overlayState.weatherPointCache) overlayState.weatherPointCache = new Map();
+  const runKey = wxAnim?.meta?.run_utc || '';
+  const key = `${lat.toFixed(3)},${lon.toFixed(3)}|${runKey}`;
+  if (overlayState.weatherPointCache.has(key)) {
+    return overlayState.weatherPointCache.get(key);
+  }
+  if (overlayState.weatherPointCache.size >= 32) {
+    const oldest = overlayState.weatherPointCache.keys().next().value;
+    if (oldest !== undefined) overlayState.weatherPointCache.delete(oldest);
+  }
+  overlayState.weatherPointCache.set(key, null);
+  const qs = `lat=${encodeURIComponent(lat.toFixed(5))}&lon=${encodeURIComponent(lon.toFixed(5))}`;
+  fetch(apiUrl(`api/v1/weather/point?${qs}`))
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      overlayState.weatherPointCache.set(key, data && Array.isArray(data.steps) ? data : { steps: [] });
+      if (state.verdictTarget && Math.abs(state.verdictTarget.lat - lat) < 1e-3 && Math.abs(state.verdictTarget.lon - lon) < 1e-3) {
+        renderSiteVerdict(true);
+      }
+    })
+    .catch(() => {
+      overlayState.weatherPointCache.set(key, { steps: [] });
+    });
+  return null;
+}
+
+function jumpTimelineToEpochMs(targetEpochMs) {
+  if (!Number.isFinite(targetEpochMs)) return;
+  if (state.profile !== 'researcher' && state.spanHours > 0) {
+    const rawBaseMs = state.startEpochMs
+      || (state.serverContext?.context?.cycle_iso ? Date.parse(state.serverContext.context.cycle_iso) : Date.now());
+    const baseSnap15Ms = Math.floor(rawBaseMs / 900_000) * 900_000;
+    const minFrameHr = state.frames.length ? Math.round((state.frames[0]?.time_s || 0) / 3600) : 0;
+    const hr = Math.round((targetEpochMs - baseSnap15Ms) / 3600_000);
+    state.forecastHour = Math.max(minFrameHr, Math.min(state.spanHours, hr));
+    state.frameIdx = findNearestFrameIdxByHour(state.frames, state.forecastHour);
+    if ($('scrubber')) $('scrubber').value = String(state.frameIdx);
+    updateTimeReadout();
+    renderFloodCanvas(true);
+    if (state.verdictTarget) renderSiteVerdict(true);
+  }
+}
+
+function buildRainOutlook24hHtml(lon, lat, frameEpochMs, currentRainMmHr) {
+  const pt = getOrFetchWeatherPoint(lon, lat);
+  if (pt === null) {
+    return `<div class="sv-rain-outlook"><div class="sv-ro-head"><span class="sv-ro-title">Rain accumulation</span><span class="sv-ro-loading">Loading…</span></div></div>`;
+  }
+  const steps = Array.isArray(pt.steps) ? pt.steps : [];
+  const runMs = pt.run_utc ? Date.parse(pt.run_utc) : NaN;
+  if (!steps.length || !Number.isFinite(runMs)) return '';
+
+  const stepMap = new Map();
+  for (const s of steps) {
+    const sh = Number(s.step_h);
+    const mmHr = Number.isFinite(Number(s.rain_mm_hr))
+      ? Number(s.rain_mm_hr)
+      : (Number.isFinite(Number(s.rain_3h_mm)) ? Number(s.rain_3h_mm) / 3.0 : 0);
+    if (Number.isFinite(sh)) stepMap.set(sh, Math.max(0, mmHr));
+  }
+  const stepKeys = Array.from(stepMap.keys()).sort((a, b) => a - b);
+  const sampleGlobal = (hr) => {
+    if (stepMap.has(hr)) return stepMap.get(hr);
+    if (!stepKeys.length || hr < stepKeys[0] || hr > stepKeys[stepKeys.length - 1]) return 0;
+    let lo = stepKeys[0], hi = stepKeys[stepKeys.length - 1];
+    for (let i = 0; i < stepKeys.length - 1; i++) {
+      if (stepKeys[i] <= hr && stepKeys[i + 1] >= hr) {
+        lo = stepKeys[i];
+        hi = stepKeys[i + 1];
+        break;
+      }
+    }
+    const a = hi > lo ? (hr - lo) / (hi - lo) : 0;
+    return stepMap.get(lo) * (1 - a) + stepMap.get(hi) * a;
+  };
+
+  // Optional 5.5 km regional radar/nowcast hourly samples (-12h..+3h around issued_utc)
+  const reg = pt.regional && Array.isArray(pt.regional.steps) ? pt.regional : null;
+  const regIssMs = reg && reg.issued_utc ? Date.parse(reg.issued_utc) : NaN;
+  const regPts = [];
+  if (reg && Number.isFinite(regIssMs)) {
+    for (const rs of reg.steps) {
+      const sm = Number(rs.step_min);
+      const rm = Number(rs.rain_mm_hr);
+      if (Number.isFinite(sm) && Number.isFinite(rm)) {
+        regPts.push({ ms: regIssMs + sm * 60_000, sm, mm: Math.max(0, rm) });
+      }
+    }
+    regPts.sort((a, b) => a.ms - b.ms);
+  }
+  const sampleAtEpoch = (epochMs) => {
+    const leadH = Math.round((epochMs - runMs) / 3600_000);
+    const hasGlobal = stepKeys.length && leadH >= stepKeys[0] && leadH <= stepKeys[stepKeys.length - 1];
+    const gMm = hasGlobal ? sampleGlobal(leadH) : null;
+    if (regPts.length) {
+      const minMs = regPts[0].ms - 1800_000;
+      const maxMs = regPts[regPts.length - 1].ms + 1800_000;
+      if (epochMs >= minMs && epochMs <= maxMs) {
+        let best = regPts[0];
+        let bestD = Math.abs(regPts[0].ms - epochMs);
+        for (let i = 1; i < regPts.length; i++) {
+          const d = Math.abs(regPts[i].ms - epochMs);
+          if (d < bestD) { bestD = d; best = regPts[i]; }
+        }
+        if (bestD <= 3600_000) {
+          // Full regional weight for past/now (<= 0m), smooth blend to global by +180m
+          const wReg = best.sm <= 0 ? 1.0 : Math.max(0, Math.min(1, 1 - best.sm / 180));
+          return best.mm * wReg + (gMm !== null ? gMm : 0) * (1 - wReg);
+        }
+      }
+    }
+    if (typeof sampleObservedRainAt === 'function' && epochMs <= getClockNowMs()) {
+      const obs = sampleObservedRainAt(lon, lat, epochMs);
+      if (obs !== null && Number.isFinite(obs)) return Math.max(0, obs);
+    }
+    return gMm !== null ? gMm : 0;
+  };
+
+  // Centered 25-hour window: -12h .. 0h (active frame) .. +12h
+  const t0Ms = Math.floor(frameEpochMs / 3600_000) * 3600_000;
+  const bars = [];
+  for (let off = -12; off <= 12; off++) {
+    const epochMs = t0Ms + off * 3600_000;
+    let mm = sampleAtEpoch(epochMs);
+    if (off === 0 && Number.isFinite(currentRainMmHr) && currentRainMmHr >= 0) {
+      mm = currentRainMmHr;
+    }
+    bars.push({ idx: off + 12, off, epochMs, mm });
+  }
+
+  // Rolling totals anchored at active frame: 3h (0..+2h), 6h (0..+5h), 24h (-12h..+11h)
+  const sum3 = bars.slice(12, 15).reduce((acc, b) => acc + b.mm, 0);
+  const sum6 = bars.slice(12, 18).reduce((acc, b) => acc + b.mm, 0);
+  const sum24 = bars.slice(0, 24).reduce((acc, b) => acc + b.mm, 0);
+  const fmtAcc = (v) => (v >= 10 ? `${Math.round(v)} mm` : `${v.toFixed(1)} mm`);
+  const accColor = (v, hi, mid) => (v >= hi ? '#dc2626' : (v >= mid ? '#d97706' : (v >= 0.5 ? '#0284c7' : '#64748b')));
+
+  const peakMm = Math.max(...bars.map((b) => b.mm), 0);
+  const maxScale = Math.max(8, peakMm * 1.22);
+  const W = 320, H = 64;
+  const padL = 6, padR = 6, topY = 14, baseY = 48;
+  const chartW = W - padL - padR;
+  const chartH = baseY - topY;
+  const nBars = bars.length; // 25 (-12..+12)
+  const slotW = chartW / nBars;
+  const barW = Math.max(4, slotW - 2.4);
+
+  const barColor = (mm) => {
+    if (mm >= 25) return '#dc2626';
+    if (mm >= 10) return '#ea580c';
+    if (mm >= 5) return '#f59e0b';
+    if (mm >= 2) return '#0284c7';
+    if (mm >= 0.2) return '#38bdf8';
+    return 'rgba(148,163,184,0.28)';
+  };
+
+  const tz = typeof getActiveTimeZone === 'function' ? getActiveTimeZone() : 'UTC';
+  const fmtHrShort = (ms) => {
+    try {
+      const h24 = Number(new Date(ms).toLocaleString('en-GB', { hour: '2-digit', hour12: false, timeZone: tz }));
+      if (!Number.isFinite(h24)) return '';
+      const h12 = h24 % 12 || 12;
+      return `${h12}${h24 >= 12 ? 'P' : 'A'}`;
+    } catch (_) {
+      return '';
+    }
+  };
+  const fmtHrTooltip = (ms, off) => {
+    const rel = off === 0 ? 'Selected' : (off > 0 ? `+${off}h` : `${off}h`);
+    try {
+      const t = new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: tz });
+      return `${t} (${rel})`;
+    } catch (_) {
+      return rel;
+    }
+  };
+
+  // Up to 3 non-overlapping peak labels (>= 1.0 mm/hr)
+  const labelIdx = new Set();
+  if (peakMm >= 1.0) {
+    const sorted = bars.filter((b) => b.mm >= 1.0).sort((a, b) => b.mm - a.mm);
+    for (const cand of sorted) {
+      if (labelIdx.size >= 3) break;
+      let tooClose = false;
+      for (const ex of labelIdx) {
+        if (Math.abs(ex - cand.idx) < 4) { tooClose = true; break; }
+      }
+      if (!tooClose) labelIdx.add(cand.idx);
+    }
+  }
+
+  const midX = padL + 12 * slotW + slotW * 0.5;
+  let barsSvg = '';
+  let labelsSvg = '';
+  let ticksSvg = '';
+  for (const b of bars) {
+    const x = padL + b.idx * slotW + (slotW - barW) * 0.5;
+    const h = b.mm >= 0.15 ? Math.max(2.5, (b.mm / maxScale) * chartH) : 1.5;
+    const y = baseY - h;
+    const col = barColor(b.mm);
+    const pastOp = b.off < 0 ? ' opacity="0.62"' : '';
+    const activeStroke = b.off === 0 ? ' stroke="#0f172a" stroke-width="1.1"' : '';
+    const tip = `${fmtHrTooltip(b.epochMs, b.off)}: ${b.mm.toFixed(1)} mm/hr`;
+    barsSvg += `<rect class="sv-ro-bar" data-epoch-ms="${b.epochMs}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="1.6" fill="${col}"${pastOp}${activeStroke}><title>${tip}</title></rect>`;
+    if (labelIdx.has(b.idx)) {
+      const cx = x + barW * 0.5;
+      const ly = Math.max(9.5, y - 3);
+      labelsSvg += `<text x="${cx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">${b.mm >= 10 ? b.mm.toFixed(0) : b.mm.toFixed(1)}</text>`;
+    }
+    if (b.off === -12 || b.off === -6 || b.off === 0 || b.off === 6 || b.off === 12) {
+      const cx = x + barW * 0.5;
+      const anchor = b.off === -12 ? 'start' : (b.off === 12 ? 'end' : 'middle');
+      const tx = b.off === -12 ? padL : (b.off === 12 ? W - padR : cx);
+      const lbl = b.off === 0 ? fmtHrShort(b.epochMs) : (b.off === -12 ? '-12h' : (b.off === 12 ? '+12h' : fmtHrShort(b.epochMs)));
+      const fw = b.off === 0 ? ' font-weight="700" fill="#0f172a"' : ' fill="#64748b"';
+      ticksSvg += `<text x="${tx.toFixed(1)}" y="${H - 3}" text-anchor="${anchor}" font-size="8.5"${fw}>${lbl}</text>`;
+    }
+  }
+
+  return `<div class="sv-rain-outlook">
+    <div class="sv-ro-head">
+      <span class="sv-ro-title">Rain accumulation</span>
+      <span class="sv-ro-metrics">
+        <span class="sv-ro-metric"><b style="color:${accColor(sum3, 30, 10)}">${fmtAcc(sum3)}</b><span>3h</span></span>
+        <span class="sv-ro-metric"><b style="color:${accColor(sum6, 50, 20)}">${fmtAcc(sum6)}</b><span>6h</span></span>
+        <span class="sv-ro-metric"><b style="color:${accColor(sum24, 100, 40)}">${fmtAcc(sum24)}</b><span>24h</span></span>
+      </span>
+    </div>
+    <svg class="sv-ro-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Rainfall histogram from -12h to +12h">
+      <rect x="${padL}" y="${topY - 2}" width="${(midX - padL).toFixed(1)}" height="${(baseY - topY + 2).toFixed(1)}" fill="rgba(148,163,184,0.07)"/>
+      <line x1="${midX.toFixed(1)}" y1="${topY - 4}" x2="${midX.toFixed(1)}" y2="${baseY + 2}" stroke="#ef4444" stroke-width="1.2" stroke-dasharray="2.5 2" opacity="0.85"/>
+      <line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="rgba(148,163,184,0.35)" stroke-width="1"/>
+      ${barsSvg}
+      ${labelsSvg}
+      ${ticksSvg}
+    </svg>
+  </div>`;
 }
 
 function buildWaterbodyCrossSectionSvg({ name, kind, areaHa, areaKm2, perimeterM, wseM, depthM, rainMmHr, obsRain }) {

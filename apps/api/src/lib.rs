@@ -2228,6 +2228,7 @@ async fn get_weather_point(
     let Some(wdir) = resolve_weather_global_dir(&state) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let rdir = resolve_weather_regional_dir(&state);
     let lat = q.lat;
     let lon = q.lon;
     let weather_cache = Arc::clone(&state.weather_cache);
@@ -2280,7 +2281,83 @@ async fn get_weather_point(
                 "wind_speed_kmh": spd_kmh,
                 "wind_dir_deg": dir_deg,
                 "rain_3h_mm": (tp3h * 100.0).round() / 100.0,
+                "rain_mm_hr": ((tp3h / 3.0) * 100.0).round() / 100.0,
             }));
+        }
+        let mut regional_val = serde_json::Value::Null;
+        if let Some(ref rd) = rdir
+            && let Ok(rmeta_raw) = std::fs::read_to_string(rd.join("meta.json"))
+            && let Ok(rmeta) = serde_json::from_str::<serde_json::Value>(&rmeta_raw)
+            && let Some(bounds) = rmeta.get("bounds").and_then(|v| v.as_array())
+            && bounds.len() == 4
+        {
+            let bw = bounds[0].as_f64().unwrap_or(0.0);
+            let bs = bounds[1].as_f64().unwrap_or(0.0);
+            let be = bounds[2].as_f64().unwrap_or(0.0);
+            let bn = bounds[3].as_f64().unwrap_or(0.0);
+            let max_mm = rmeta.get("max_mm_hr").and_then(|v| v.as_f64()).unwrap_or(60.0);
+            if lon >= bw && lon <= be && lat >= bs && lat <= bn
+                && let Some(steps_min) = rmeta.get("steps_min").and_then(|v| v.as_array())
+            {
+                let mut reg_steps = Vec::new();
+                for sv in steps_min {
+                    let Some(sm) = sv.as_i64() else { continue };
+                    if sm % 60 != 0 && sm != 0 {
+                        continue;
+                    }
+                    let Ok(file) = std::fs::File::open(rd.join(format!("step_{sm}.png"))) else {
+                        continue;
+                    };
+                    let decoder = png::Decoder::new(std::io::BufReader::new(file));
+                    let Ok(mut reader) = decoder.read_info() else {
+                        continue;
+                    };
+                    let mut buf = vec![0u8; reader.output_buffer_size()];
+                    let Ok(info) = reader.next_frame(&mut buf) else {
+                        continue;
+                    };
+                    let tw = info.width as usize;
+                    let th = info.height as usize;
+                    let ch = match info.color_type {
+                        png::ColorType::Rgba => 4usize,
+                        png::ColorType::Rgb => 3usize,
+                        png::ColorType::GrayscaleAlpha => 2usize,
+                        png::ColorType::Grayscale => 1usize,
+                        _ => continue,
+                    };
+                    if tw < 2 || th < 2 || buf.len() < tw * th * ch {
+                        continue;
+                    }
+                    let cf = (((lon - bw) / (be - bw)) * tw as f64 - 0.5).clamp(0.0, (tw - 1) as f64);
+                    let rf = (((bn - lat) / (bn - bs)) * th as f64 - 0.5).clamp(0.0, (th - 1) as f64);
+                    let c0 = cf.floor() as usize;
+                    let c1 = (c0 + 1).min(tw - 1);
+                    let r0 = rf.floor() as usize;
+                    let r1 = (r0 + 1).min(th - 1);
+                    let tx = cf - c0 as f64;
+                    let ty = rf - r0 as f64;
+                    let v00 = buf[(r0 * tw + c0) * ch] as f64;
+                    let v10 = buf[(r0 * tw + c1) * ch] as f64;
+                    let v01 = buf[(r1 * tw + c0) * ch] as f64;
+                    let v11 = buf[(r1 * tw + c1) * ch] as f64;
+                    let b = v00 * (1.0 - tx) * (1.0 - ty)
+                        + v10 * tx * (1.0 - ty)
+                        + v01 * (1.0 - tx) * ty
+                        + v11 * tx * ty;
+                    let f = b / 255.0;
+                    let mm_hr = (f * f * max_mm * 100.0).round() / 100.0;
+                    reg_steps.push(serde_json::json!({
+                        "step_min": sm,
+                        "rain_mm_hr": mm_hr,
+                    }));
+                }
+                if !reg_steps.is_empty() {
+                    regional_val = serde_json::json!({
+                        "issued_utc": rmeta.get("issued_utc").and_then(|v| v.as_str()).unwrap_or(""),
+                        "steps": reg_steps,
+                    });
+                }
+            }
         }
         Ok(serde_json::json!({
             "run_utc": meta.run_utc,
@@ -2289,11 +2366,20 @@ async fn get_weather_point(
             "resolution_deg": meta.resolution_deg,
             "sources": meta.sources,
             "steps": series,
+            "regional": regional_val,
         }))
     })
     .await;
     match out {
-        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Ok(val)) => {
+            let body = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "public, max-age=300")
+                .body(Body::from(body))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
