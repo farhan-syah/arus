@@ -11464,6 +11464,7 @@ function getActiveFf1Frame(p, targetMs) {
     }
     const fr = p.frames[bestIdx];
     if (fr.depth2cm) {
+      fr.lastUsed = Date.now();
       return { key: `${bestIdx}:${scaleKey}`, depth2cm: fr.depth2cm, scale };
     }
     if (fr.b64 && !fr.loading) {
@@ -11472,11 +11473,11 @@ function getActiveFf1Frame(p, targetMs) {
         if (fd && fd.length === p.cols * p.rows) {
           fr.depth2cm = fd;
           fr.lastUsed = Date.now();
-          // LRU eviction: keep at most 2 inflated frames per patch (prevents ~870 MB mobile OOM)
+          // LRU eviction: keep up to 5 inflated frames per patch (covers prev/now/next trend + scrub without thrashing)
           const inflated = p.frames.filter((x) => x.depth2cm);
-          if (inflated.length > 2) {
+          if (inflated.length > 5) {
             inflated.sort((a, b) => (a.lastUsed || 0) - (b.lastUsed || 0));
-            for (let k = 0; k < inflated.length - 2; k++) {
+            for (let k = 0; k < inflated.length - 5; k++) {
               if (inflated[k] !== fr && inflated[k].b64) inflated[k].depth2cm = null;
             }
           }
