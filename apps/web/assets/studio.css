@@ -1879,7 +1879,7 @@ body.has-forecast-bar .site-verdict {
   margin-bottom: 6px;
 }
 .sv-rg-label {
-  color: var(--muted);
+  color: var(--ink-3);
 }
 .sv-rg-now {
   font-variant-numeric: tabular-nums;
@@ -1918,13 +1918,13 @@ body.has-forecast-bar .site-verdict {
   height: 0;
   border-left: 5px solid transparent;
   border-right: 5px solid transparent;
-  border-top: 6px solid var(--ink, #0f172a);
+  border-top: 6px solid var(--ink-1, #0f172a);
 }
 .sv-rg-ptr::after {
   content: '';
   width: 3px;
   height: 12px;
-  background: var(--ink, #0f172a);
+  background: var(--ink-1, #0f172a);
   border: 1.5px solid #ffffff;
   border-radius: 2px;
   margin-top: -1px;
@@ -1933,7 +1933,7 @@ body.has-forecast-bar .site-verdict {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   font-size: 10px;
-  color: var(--muted);
+  color: var(--ink-3);
   text-align: center;
 }
 .sv-ffe {

@@ -756,7 +756,7 @@ fn StudioShell() -> Element {
                         }
                         div { class: "storm-preset-pills",
                             button { class: "btn btn-xs storm-preset-btn", r#type: "button", "data-storm-preset": "burst", "Dry → Burst → Drain" }
-                            button { class: "btn btn-xs storm-preset-btn", r#type: "button", "data-storm-preset": "forecast-6h", "Forecast QPF (Next 6h)" }
+                            button { class: "btn btn-xs storm-preset-btn", r#type: "button", "data-storm-preset": "forecast-6h", "Forecast Rain (Next 6h)" }
                             button { class: "btn btn-xs storm-preset-btn", r#type: "button", "data-storm-preset": "storm-100yr", "100-yr Storm" }
                             button { class: "btn btn-xs storm-preset-btn", r#type: "button", "data-storm-preset": "off", "Clear Schedule" }
                         }

@@ -329,9 +329,13 @@ fn condition_dem_priority_flood(z_in: &[f32], cols: usize, rows: usize, dx_m: f3
                 pond_mask[i] = 1;
                 z_cond.push(z_filled[i]);
             } else if dep > 0.0 {
-                let dz_dx = (z_filled[r * cols + cp] - z_filled[r * cols + cm]) * inv_2dx;
-                let dz_dy = (z_filled[rp * cols + c] - z_filled[rm * cols + c]) * inv_2dx;
-                let slope = (dz_dx * dz_dx + dz_dy * dz_dy).sqrt();
+                let dz_dx_f = (z_filled[r * cols + cp] - z_filled[r * cols + cm]) * inv_2dx;
+                let dz_dy_f = (z_filled[rp * cols + c] - z_filled[rm * cols + c]) * inv_2dx;
+                let dz_dx_i = (z_in[r * cols + cp] - z_in[r * cols + cm]) * inv_2dx;
+                let dz_dy_i = (z_in[rp * cols + c] - z_in[rm * cols + c]) * inv_2dx;
+                let slope = (dz_dx_f * dz_dx_f + dz_dy_f * dz_dy_f)
+                    .sqrt()
+                    .max((dz_dx_i * dz_dx_i + dz_dy_i * dz_dy_i).sqrt());
                 if slope > 0.025 {
                     // Rolling/hilly terrain (> 2.5% slope): fill closed micro-depressions so runoff routes
                     // downhill through unmapped <30 m culverts instead of speckling hillsides.
@@ -373,7 +377,7 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
     let s1 = spec.s1_saturation.clamp(0.0, 1.0);
     // Higher antecedent soil saturation S1 reduces effective loss capacity
     let s1_scale = 1.0 - 0.55 * s1;
-    let drain_grid: Vec<f32> = match &spec.drain_mm_hr_grid {
+    let mut drain_grid: Vec<f32> = match &spec.drain_mm_hr_grid {
         Some(g) if g.len() == n => g.iter().map(|&v| v.max(0.0) * MM_HR_TO_M_S).collect(),
         _ => vec![spec.drain_mm_hr.max(0.0) * s1_scale * MM_HR_TO_M_S; n],
     };
@@ -391,6 +395,7 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
             for i in 0..n {
                 if wm[i] != 0 {
                     pond_mask[i] = 1;
+                    drain_grid[i] = 0.0;
                 }
             }
         }
@@ -694,9 +699,17 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                     match tw_opt {
                         Some(tw) => {
                             let eta = z[idx] + h_new;
-                            if tw > eta + H_DRY {
+                            // On coastal/ocean-masked domains, enforce a 2.2 m MSL minimum coastal bund crest on
+                            // land perimeter cells so normal daily astronomical high tides lock outfalls without
+                            // pouring seawater across dry inland tile borders, while storm surges still overtop.
+                            let eff_crest = if spec.mask_ocean && pond_mask[idx] == 0 {
+                                eta.max(2.35)
+                            } else {
+                                eta
+                            };
+                            if tw > eff_crest + H_DRY {
                                 // Tidal/river backwater inflow into low perimeter cells
-                                let dh_head = tw - eta;
+                                let dh_head = tw - eff_crest;
                                 let q_in = (G * dh_head).sqrt() * dh_head * 0.35;
                                 let in_dh = (q_in * dt_inv_dx).min(dh_head * 0.5);
                                 h_new += in_dh;
