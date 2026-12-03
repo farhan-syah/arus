@@ -384,6 +384,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/live/ff1", get(get_live_ff1))
         .route("/api/v1/weather/global/meta", get(get_weather_global_meta))
         .route("/api/v1/weather/global/{step}", get(get_weather_global_step))
+        .route("/api/v1/weather/regional/meta", get(get_weather_regional_meta))
+        .route("/api/v1/weather/regional/{step}", get(get_weather_regional_step))
         .route("/api/v1/weather/point", get(get_weather_point))
         .route("/api/v1/live/{basin}/grid", get(get_live_basin_grid))
         .route(
@@ -2042,6 +2044,79 @@ async fn get_weather_global_step(
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/png")
             .header(header::CACHE_CONTROL, "public, max-age=1800")
+            .body(Body::from(b))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn resolve_weather_regional_dir(state: &ApiState) -> Option<std::path::PathBuf> {
+    if let Ok(env_dir) = std::env::var("ARUS_WEATHER_REGIONAL_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        let p = std::path::PathBuf::from(env_dir.trim());
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Some(dir) = &state.context_dir {
+        let cand = dir.join("radar-2km");
+        if cand.is_dir() {
+            return Some(cand);
+        }
+        if let Some(parent) = dir.parent() {
+            let sib = parent.join("data").join("radar-2km");
+            if sib.is_dir() {
+                return Some(sib);
+            }
+        }
+    }
+    None
+}
+
+async fn get_weather_regional_meta(State(state): State<ApiState>) -> Response {
+    let Some(rdir) = resolve_weather_regional_dir(&state) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(rdir.join("meta.json")).ok())
+        .await
+        .ok()
+        .flatten();
+    match bytes {
+        Some(b) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "public, max-age=120")
+            .body(Body::from(b))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn get_weather_regional_step(
+    State(state): State<ApiState>,
+    Path(step_raw): Path<String>,
+) -> Response {
+    let step_clean = step_raw.trim_end_matches(".png");
+    let Ok(step_min) = step_clean.parse::<i32>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !(-720..=360).contains(&step_min) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(rdir) = resolve_weather_regional_dir(&state) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let fname = format!("step_{step_min}.png");
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(rdir.join(fname)).ok())
+        .await
+        .ok()
+        .flatten();
+    match bytes {
+        Some(b) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(header::CACHE_CONTROL, "public, max-age=300")
             .body(Body::from(b))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         None => StatusCode::NOT_FOUND.into_response(),

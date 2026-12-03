@@ -2509,36 +2509,31 @@ function renderSiteVerdict(isFrameTick = false) {
     };
   }
 
-  if (!hit || !hit.active) {
-    if (!isFrameTick) $('sv-title').textContent = `${lat.toFixed(4)}°, ${lon.toFixed(4)}°`;
-    $('sv-badge').className = 'lm-badge low';
-    $('sv-badge').textContent = 'NO DATA';
-    $('sv-summary').textContent = 'This coordinate lies outside active live flood coverage.';
-    $('sv-stats').innerHTML = '';
-    if ($('sv-actions')) $('sv-actions').classList.add('hidden');
-    if ($('sv-river-gauge')) $('sv-river-gauge').classList.add('hidden');
-    placePinMarker('#64748b');
-    return;
-  }
-
-  const { grid, frames, idx } = hit;
-  const meta = grid.metadata;
-  const env = grid.envelope;
+  const hasBasin = Boolean(hit && hit.active && hit.grid && Array.isArray(hit.frames) && hit.frames.length);
+  const grid = hasBasin ? hit.grid : null;
+  const frames = hasBasin ? hit.frames : [];
+  const idx = hasBasin ? hit.idx : 0;
+  const meta = grid ? grid.metadata : null;
+  const env = grid ? grid.envelope : null;
   const ffeM = parseFloat($('sv-ffe-select')?.value || '0') || 0;
   if ($('sv-ffe-val')) $('sv-ffe-val').textContent = ffeM > 0.01 ? `+${ffeM.toFixed(1)} m` : '0.0 m';
-  const fIdx = Math.min(state.frameIdx, frames.length - 1);
-  const rawNowM = (Number.isFinite(hit.fx) && Number.isFinite(hit.fy)
-    ? sampleBilinear(frames[fIdx]?.depth, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy)
-    : null) ?? (frames[fIdx]?.depth?.[idx] || 0);
-  const rawPeakM = (Number.isFinite(hit.fx) && Number.isFinite(hit.fy)
-    ? sampleBilinear(env.max_depth_m, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy)
-    : null) ?? (env.max_depth_m[idx] || 0);
+  const fIdx = hasBasin ? Math.min(state.frameIdx, frames.length - 1) : 0;
+  const rawNowM = hasBasin
+    ? ((Number.isFinite(hit.fx) && Number.isFinite(hit.fy)
+      ? sampleBilinear(frames[fIdx]?.depth, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy)
+      : null) ?? (frames[fIdx]?.depth?.[idx] || 0))
+    : 0;
+  const rawPeakM = hasBasin
+    ? ((Number.isFinite(hit.fx) && Number.isFinite(hit.fy)
+      ? sampleBilinear(env.max_depth_m, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy)
+      : null) ?? (env.max_depth_m[idx] || 0))
+    : 0;
   const cut = state.displayPrefs.depthCutoffM || 0.08;
   const isNowWet = rawNowM >= cut;
   const isFlooded = rawPeakM >= cut;
   const netM = isFlooded ? Math.max(0, rawPeakM - ffeM) : 0;
-  const totalSec = Math.max(1, frames[frames.length - 1].time_s || 1);
-  const recInfo = computeRecessionSummary(idx, env.threshold_m || 0.15, frames);
+  const totalSec = hasBasin ? Math.max(1, frames[frames.length - 1].time_s || 1) : 1;
+  const recInfo = hasBasin ? computeRecessionSummary(idx, env.threshold_m || 0.15, frames) : { label: 'Clear' };
 
   let lvl = 'low';
   const targetMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : Date.now();
@@ -2550,7 +2545,7 @@ function renderSiteVerdict(isFrameTick = false) {
     ? obsRain
     : ((globalRain !== null && Number.isFinite(globalRain))
         ? globalRain
-        : samplePointRainMmHr(hit.rainGrid, grid.metadata.wgs84_bounds, lon, lat));
+        : (hasBasin ? samplePointRainMmHr(hit.rainGrid, grid.metadata.wgs84_bounds, lon, lat) : 0));
   const activeFfr = (typeof findActiveFlashFloodAlertAt === 'function')
     ? findActiveFlashFloodAlertAt(lon, lat)
     : null;
@@ -2561,18 +2556,22 @@ function renderSiteVerdict(isFrameTick = false) {
   const ff1DepthM = ff1Hit ? ff1Hit.depthM : 0;
   const ff1PeakM = ff1Hit ? Math.max(ff1DepthM, ff1Hit.cellPeakM || 0) : 0;
   // Compute local flood rate of change (m/hr) from previous (-1h) -> now -> future (+1h) for trend chevrons
-  const fPrevIdx = Math.max(0, fIdx - 1);
-  const fNextIdx = Math.min(frames.length - 1, fIdx + 1);
-  const rawPrevM = (Number.isFinite(hit.fx) && Number.isFinite(hit.fy)
-    ? sampleBilinear(frames[fPrevIdx]?.depth, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy)
-    : null) ?? (frames[fPrevIdx]?.depth?.[idx] || 0);
-  const rawNextM = (Number.isFinite(hit.fx) && Number.isFinite(hit.fy)
-    ? sampleBilinear(frames[fNextIdx]?.depth, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy)
-    : null) ?? (frames[fNextIdx]?.depth?.[idx] || 0);
+  const fPrevIdx = hasBasin ? Math.max(0, fIdx - 1) : 0;
+  const fNextIdx = hasBasin ? Math.min(frames.length - 1, fIdx + 1) : 0;
+  const rawPrevM = hasBasin
+    ? ((Number.isFinite(hit.fx) && Number.isFinite(hit.fy)
+      ? sampleBilinear(frames[fPrevIdx]?.depth, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy)
+      : null) ?? (frames[fPrevIdx]?.depth?.[idx] || 0))
+    : 0;
+  const rawNextM = hasBasin
+    ? ((Number.isFinite(hit.fx) && Number.isFinite(hit.fy)
+      ? sampleBilinear(frames[fNextIdx]?.depth, meta.active_mask, meta.cols, meta.rows, hit.fx, hit.fy)
+      : null) ?? (frames[fNextIdx]?.depth?.[idx] || 0))
+    : 0;
   const ff1PrevM = (typeof sampleFf1DepthAt === 'function') ? (sampleFf1DepthAt(lon, lat, targetMs - 3 * 3600_000)?.depthM || 0) : 0;
   const ff1NextM = (typeof sampleFf1DepthAt === 'function') ? (sampleFf1DepthAt(lon, lat, targetMs + 3 * 3600_000)?.depthM || 0) : 0;
-  const dtHrF1 = Math.max(1.0, ((frames[fNextIdx]?.time_s || 0) - (frames[fPrevIdx]?.time_s || 0)) / 3600.0);
-  const f1Rate = (rawNextM - rawPrevM) / dtHrF1;
+  const dtHrF1 = hasBasin ? Math.max(1.0, ((frames[fNextIdx]?.time_s || 0) - (frames[fPrevIdx]?.time_s || 0)) / 3600.0) : 1.0;
+  const f1Rate = hasBasin ? ((rawNextM - rawPrevM) / dtHrF1) : 0;
   let ff1Rate = (ff1NextM - ff1PrevM) / 6.0;
   // Fallback when adjacent FF1 frames are not yet lazily inflated: use patch frame peak_depth_m envelope trend
   if (Math.abs(ff1Rate) < 1e-4 && ff1Hit && ff1DepthM >= cut) {
@@ -10758,26 +10757,29 @@ function renderShelterMarkers() {
 
 function ecmwfRainHrRgba(mmHr) {
   const v = Math.max(0, mmHr);
+  if (v <= 0.03) return [56, 120, 178, 0];
+  // Interpolate in sqrt(mm/hr) space for perceptually uniform gradient width (no sudden cliff into blue)
+  const sv = Math.sqrt(v);
   const stops = [
-    [0.0,   111, 111, 111,  38],
-    [0.2,    60, 116, 160,  95],
-    [2.0,    59, 161, 161, 120],
-    [2.67,   59, 161,  61, 138],
-    [3.33,  130, 161,  59, 150],
-    [5.0,   161, 161,  59, 162],
-    [6.67,  161,  59,  59, 175],
-    [10.33, 161,  59, 161, 188],
-    [16.67, 168, 168, 168, 196],
+    [0.0,             56, 120, 178,   0],
+    [Math.sqrt(0.2),  54, 134, 186,  64],
+    [Math.sqrt(0.8),  46, 158, 180,  98],
+    [Math.sqrt(2.0),  58, 172, 134, 118],
+    [Math.sqrt(4.0), 128, 182,  82, 126],
+    [Math.sqrt(7.5), 196, 178,  52, 131],
+    [Math.sqrt(13.0),214, 118,  42, 135],
+    [Math.sqrt(22.0),196,  52,  62, 138],
+    [Math.sqrt(36.0),148,  36, 130, 140],
   ];
-  if (v >= stops[stops.length - 1][0]) {
+  if (sv >= stops[stops.length - 1][0]) {
     const s = stops[stops.length - 1];
     return [s[1], s[2], s[3], s[4]];
   }
   for (let i = 0; i < stops.length - 1; i++) {
     const a = stops[i];
     const b = stops[i + 1];
-    if (v <= b[0]) {
-      const k = (v - a[0]) / (b[0] - a[0]);
+    if (sv <= b[0]) {
+      const k = (sv - a[0]) / Math.max(1e-6, b[0] - a[0]);
       return [
         Math.round(a[1] + k * (b[1] - a[1])),
         Math.round(a[2] + k * (b[2] - a[2])),
@@ -10964,7 +10966,130 @@ function startWindLoop() {
   wxAnim.rafId = requestAnimationFrame(step);
 }
 
+async function ensureRegionalWeatherMeta() {
+  if (wxAnim.regMeta !== undefined || wxAnim.regMetaLoading) return wxAnim.regMeta;
+  wxAnim.regMetaLoading = true;
+  if (!wxAnim.regStepCache) wxAnim.regStepCache = new Map();
+  if (!wxAnim.regStepLoading) wxAnim.regStepLoading = new Set();
+  try {
+    const resp = await fetch(apiUrl('api/v1/weather/regional/meta'));
+    if (resp.ok) {
+      wxAnim.regMeta = await resp.json();
+    } else {
+      wxAnim.regMeta = null;
+    }
+  } catch (_) {
+    wxAnim.regMeta = null;
+  }
+  wxAnim.regMetaLoading = false;
+  if (wxAnim.regMeta) {
+    const br = pickRegionalStepBracket(wxAnim.regMeta);
+    if (br) {
+      if (!wxAnim.regStepCache.has(br.s0)) ensureRegionalWeatherStep(br.s0);
+      if (br.s1 !== br.s0 && !wxAnim.regStepCache.has(br.s1)) ensureRegionalWeatherStep(br.s1);
+    }
+    if (overlayState.showWeather) renderWeatherOverlay(true);
+    if (state.verdictTarget && typeof renderSiteVerdict === 'function') renderSiteVerdict(true);
+  }
+  return wxAnim.regMeta;
+}
+
+async function ensureRegionalWeatherStep(stepMin) {
+  if (!wxAnim.regStepCache) wxAnim.regStepCache = new Map();
+  if (!wxAnim.regStepLoading) wxAnim.regStepLoading = new Set();
+  if (wxAnim.regStepCache.has(stepMin) || wxAnim.regStepLoading.has(stepMin)) return;
+  wxAnim.regStepLoading.add(stepMin);
+  try {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = reject;
+      const tag = wxAnim.regMeta?.issued_utc ? `?r=${encodeURIComponent(wxAnim.regMeta.issued_utc)}` : '';
+      img.src = apiUrl(`api/v1/weather/regional/${stepMin}.png${tag}`);
+    });
+    const off = document.createElement('canvas');
+    off.width = img.width;
+    off.height = img.height;
+    const octx = off.getContext('2d', { willReadFrequently: true });
+    octx.drawImage(img, 0, 0);
+    const idata = octx.getImageData(0, 0, img.width, img.height);
+    wxAnim.regStepCache.set(stepMin, { width: img.width, height: img.height, data: idata.data });
+  } catch (_) {}
+  wxAnim.regStepLoading.delete(stepMin);
+  if (overlayState.showWeather) renderWeatherOverlay(true);
+  if (state.verdictTarget && typeof renderSiteVerdict === 'function') renderSiteVerdict(true);
+}
+
+function pickRegionalStepBracket(meta) {
+  const steps = Array.isArray(meta?.steps_min) && meta.steps_min.length ? meta.steps_min : null;
+  if (!steps || !meta.issued_utc) return null;
+  const issuedMs = Date.parse(meta.issued_utc);
+  if (!Number.isFinite(issuedMs)) return null;
+  const targetMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : Date.now();
+  const wantMin = (targetMs - issuedMs) / 60_000;
+  const minS = steps[0];
+  const maxS = steps[steps.length - 1];
+  if (wantMin < minS - 20 || wantMin > maxS + 15) return null;
+  const clamped = Math.max(minS, Math.min(maxS, wantMin));
+  let s0 = minS, s1 = minS;
+  for (let i = 0; i < steps.length; i++) {
+    if (steps[i] <= clamped) {
+      s0 = steps[i];
+      s1 = steps[Math.min(steps.length - 1, i + 1)];
+    } else break;
+  }
+  const alpha = s1 > s0 ? Math.max(0, Math.min(1, (clamped - s0) / (s1 - s0))) : 0;
+  // Smooth temporal fade at window edges
+  let tw = 1.0;
+  if (wantMin < minS) tw = Math.max(0, 1.0 - (minS - wantMin) / 20.0);
+  else if (wantMin > maxS - 30) tw = Math.max(0, Math.min(1, (maxS + 15 - wantMin) / 45.0));
+  return { s0, s1, alpha, tw };
+}
+
+function sampleRegionalRainMmHr(lon, lat) {
+  const meta = wxAnim.regMeta;
+  if (!meta || !Array.isArray(meta.bounds) || meta.bounds.length !== 4) return null;
+  const [w, s, e, n] = meta.bounds;
+  if (lon < w || lon > e || lat < s || lat > n) return null;
+  const br = pickRegionalStepBracket(meta);
+  if (!br || br.tw <= 0.001) return null;
+  const tex0 = wxAnim.regStepCache?.get(br.s0);
+  const tex1 = br.s1 !== br.s0 ? wxAnim.regStepCache?.get(br.s1) : tex0;
+  if (!tex0) ensureRegionalWeatherStep(br.s0);
+  if (br.s1 !== br.s0 && !tex1) ensureRegionalWeatherStep(br.s1);
+  const texA = tex0 || tex1;
+  if (!texA) return null;
+  const maxMm = Number(meta.max_mm_hr || 60.0);
+  const sampleOne = (tex) => {
+    const tw = tex.width, th = tex.height, td = tex.data;
+    const cf = Math.max(0, Math.min(tw - 1, ((lon - w) / (e - w)) * tw - 0.5));
+    const rf = Math.max(0, Math.min(th - 1, ((n - lat) / (n - s)) * th - 0.5));
+    const c0 = Math.floor(cf), c1 = Math.min(tw - 1, c0 + 1);
+    const r0 = Math.floor(rf), r1 = Math.min(th - 1, r0 + 1);
+    const tx = cf - c0, ty = rf - r0;
+    const v00 = td[(r0 * tw + c0) * 4];
+    const v10 = td[(r0 * tw + c1) * 4];
+    const v01 = td[(r1 * tw + c0) * 4];
+    const v11 = td[(r1 * tw + c1) * 4];
+    const b = v00 * (1 - tx) * (1 - ty) + v10 * tx * (1 - ty) + v01 * (1 - tx) * ty + v11 * tx * ty;
+    const f = b / 255.0;
+    return f * f * maxMm;
+  };
+  let mmHr = sampleOne(texA);
+  if (tex0 && tex1 && tex0 !== tex1 && br.alpha > 0.001) {
+    mmHr = sampleOne(tex0) * (1 - br.alpha) + sampleOne(tex1) * br.alpha;
+  }
+  const fDeg = 1.5;
+  const dx = Math.min(lon - w, e - lon);
+  const dy = Math.min(lat - s, n - lat);
+  const wx = dx >= fDeg ? 1.0 : 0.5 * (1.0 - Math.cos(Math.PI * dx / fDeg));
+  const wy = dy >= fDeg ? 1.0 : 0.5 * (1.0 - Math.cos(Math.PI * dy / fDeg));
+  return { mmHr, weight: wx * wy * br.tw };
+}
+
 async function ensureGlobalWeatherMeta() {
+  ensureRegionalWeatherMeta();
   if (wxAnim.meta || wxAnim.metaLoading) return wxAnim.meta;
   wxAnim.metaLoading = true;
   try {
@@ -11081,10 +11206,15 @@ function sampleGlobalRainMmHr(lon, lat) {
     const f = bB / 255.0;
     return (f * f * tpMax) / 3.0;
   };
+  let baseMm = sampleOne(texA);
   if (tex0 && tex1 && tex0 !== tex1 && alpha > 0.001) {
-    return sampleOne(tex0) * (1 - alpha) + sampleOne(tex1) * alpha;
+    baseMm = sampleOne(tex0) * (1 - alpha) + sampleOne(tex1) * alpha;
   }
-  return sampleOne(texA);
+  const reg = sampleRegionalRainMmHr(lon, lat);
+  if (reg && reg.weight > 0.001) {
+    return reg.mmHr * reg.weight + baseMm * (1 - reg.weight);
+  }
+  return baseMm;
 }
 
 function getFfiNeighborSteps(meta, s0) {
@@ -12276,13 +12406,19 @@ function renderWeatherOverlay(force) {
   const blendBoth = Boolean(tex0 && tex1 && tex0 !== tex1 && alpha > 0.001 && tex0.width === tex1.width && tex0.height === tex1.height);
 
   const ctr = map.getCenter();
-  const key = `g:${s0}-${s1}:${blendBoth ? alpha.toFixed(2) : (tex0 ? '0' : '1')}:${ctr.lng.toFixed(3)}:${ctr.lat.toFixed(3)}:${map.getZoom().toFixed(2)}:${w}x${h}`;
+  const regBr = wxAnim.regMeta ? pickRegionalStepBracket(wxAnim.regMeta) : null;
+  const regTex0 = regBr ? wxAnim.regStepCache?.get(regBr.s0) : null;
+  const regTex1 = regBr && regBr.s1 !== regBr.s0 ? wxAnim.regStepCache?.get(regBr.s1) : regTex0;
+  if (regBr && !regTex0) ensureRegionalWeatherStep(regBr.s0);
+  if (regBr && regBr.s1 !== regBr.s0 && !regTex1) ensureRegionalWeatherStep(regBr.s1);
+  const regKey = regBr ? `r:${regBr.s0}-${regBr.s1}:${regBr.alpha.toFixed(2)}:${regTex0 ? 1 : 0}${regTex1 ? 1 : 0}` : 'r:0';
+  const key = `g:${s0}-${s1}:${blendBoth ? alpha.toFixed(2) : (tex0 ? '0' : '1')}:${regKey}:${ctr.lng.toFixed(3)}:${ctr.lat.toFixed(3)}:${map.getZoom().toFixed(2)}:${w}x${h}`;
   if (!force && wxAnim.lastKey === key) return;
   wxAnim.lastKey = key;
 
-  // True geographic (lon, lat) projection from the 0.25-deg global RGBA texture
-  const gw = 120;
-  const gh = 75;
+  // True geographic (lon, lat) projection (320x200 when 2.8 km regional radar is active for crisp smooth contours)
+  const gw = (regBr && (regTex0 || regTex1)) ? 320 : 160;
+  const gh = (regBr && (regTex0 || regTex1)) ? 200 : 100;
   const cellCount = gw * gh;
 
   if (!wxAnim.offCanvas || wxAnim.offCanvas.width !== gw || wxAnim.offCanvas.height !== gh) {
@@ -12333,6 +12469,20 @@ function renderWeatherOverlay(force) {
 
   const { i00: pI00, i10: pI10, i01: pI01, i11: pI11, w00: pW00, w10: pW10, w01: pW01, w11: pW11, valid: pValid } = pc;
   const oneMinusAlpha = 1 - alpha;
+  const regActive = Boolean(regBr && (regTex0 || regTex1) && wxAnim.regMeta?.bounds?.length === 4);
+  const regB = regActive ? wxAnim.regMeta.bounds : null;
+  const regMax = regActive ? Number(wxAnim.regMeta.max_mm_hr || 60.0) : 60.0;
+  const regA = regTex0 || regTex1;
+  const regBlend = Boolean(regTex0 && regTex1 && regTex0 !== regTex1 && regBr.alpha > 0.001);
+  const flatNorthReg = regActive && Math.abs(map.getPitch()) < 0.01 && Math.abs(map.getBearing()) < 0.01;
+  const tlReg = flatNorthReg ? map.unproject([0, 0]) : null;
+  const brReg = flatNorthReg ? map.unproject([w, h]) : null;
+  const toMercYReg = (latDeg) => Math.log(Math.tan(Math.PI / 4 + Math.max(-85.0511, Math.min(85.0511, latDeg)) * Math.PI / 360));
+  const mercTopReg = flatNorthReg ? toMercYReg(tlReg.lat) : 0;
+  const mercSpanReg = flatNorthReg ? (toMercYReg(brReg.lat) - mercTopReg) : 0;
+  const lonWReg = flatNorthReg ? tlReg.lng : 0;
+  const lonSpanReg = flatNorthReg ? (brReg.lng - tlReg.lng) : 0;
+
   for (let gi = 0; gi < cellCount; gi++) {
     if (!pValid[gi]) continue;
     const i00 = pI00[gi];
@@ -12358,6 +12508,43 @@ function renderWeatherOverlay(force) {
       rB = rB * oneMinusAlpha + rB1 * alpha;
       gB = gB * oneMinusAlpha + gB1 * alpha;
       mmHr = mmHr * oneMinusAlpha + mmHr1 * alpha;
+    }
+    if (regActive) {
+      const gy = Math.floor(gi / gw);
+      const gx = gi - gy * gw;
+      let lng, lat;
+      if (flatNorthReg) {
+        lng = lonWReg + ((gx + 0.5) / gw) * lonSpanReg;
+        const my = mercTopReg + ((gy + 0.5) / gh) * mercSpanReg;
+        lat = (2 * Math.atan(Math.exp(my)) - Math.PI / 2) * 180 / Math.PI;
+      } else {
+        const ll = map.unproject([((gx + 0.5) / gw) * w, ((gy + 0.5) / gh) * h]);
+        lng = ll.lng; lat = ll.lat;
+      }
+      if (lng >= regB[0] && lng <= regB[2] && lat >= regB[1] && lat <= regB[3]) {
+        const rtw = regA.width, rth = regA.height;
+        const cf = Math.max(0, Math.min(rtw - 1, ((lng - regB[0]) / (regB[2] - regB[0])) * rtw - 0.5));
+        const rf = Math.max(0, Math.min(rth - 1, ((regB[3] - lat) / (regB[3] - regB[1])) * rth - 0.5));
+        const rc0 = Math.floor(cf), rc1 = Math.min(rtw - 1, rc0 + 1);
+        const rr0 = Math.floor(rf), rr1 = Math.min(rth - 1, rr0 + 1);
+        const rtx = cf - rc0, rty = rf - rr0;
+        const rw00 = (1 - rtx) * (1 - rty), rw10 = rtx * (1 - rty), rw01 = (1 - rtx) * rty, rw11 = rtx * rty;
+        const ri00 = (rr0 * rtw + rc0) * 4, ri10 = (rr0 * rtw + rc1) * 4, ri01 = (rr1 * rtw + rc0) * 4, ri11 = (rr1 * rtw + rc1) * 4;
+        const sampleReg = (d) => {
+          const bv = d[ri00] * rw00 + d[ri10] * rw10 + d[ri01] * rw01 + d[ri11] * rw11;
+          const fv = bv / 255.0;
+          return fv * fv * regMax;
+        };
+        const regMm = regBlend
+          ? sampleReg(regTex0.data) * (1 - regBr.alpha) + sampleReg(regTex1.data) * regBr.alpha
+          : sampleReg(regA.data);
+        const dxR = Math.min(lng - regB[0], regB[2] - lng);
+        const dyR = Math.min(lat - regB[1], regB[3] - lat);
+        const wxR = dxR >= 1.5 ? 1.0 : 0.5 * (1.0 - Math.cos(Math.PI * dxR / 1.5));
+        const wyR = dyR >= 1.5 ? 1.0 : 0.5 * (1.0 - Math.cos(Math.PI * dyR / 1.5));
+        const rwBlend = wxR * wyR * regBr.tw;
+        mmHr = regMm * rwBlend + mmHr * (1 - rwBlend);
+      }
     }
 
     const uMs = uMin + (rB / 255.0) * uSpan;
@@ -12391,7 +12578,7 @@ function renderWeatherOverlay(force) {
   rctx.fillRect(0, 0, w, h);
   rctx.save();
   rctx.imageSmoothingEnabled = true;
-  rctx.filter = 'blur(2px)';
+  rctx.filter = 'blur(4px)';
   rctx.drawImage(off, 0, 0, w, h);
   rctx.restore();
 
