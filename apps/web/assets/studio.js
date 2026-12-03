@@ -2702,11 +2702,11 @@ function renderSiteVerdict(isFrameTick = false) {
     lvl = 'danger';
     label = 'FLASH FLOOD WARNING';
     msg = `Intense rainfall (${fmtRain(activeFfr.peakMmHr, 1)}). Expect rapid street and drain ponding.`;
-  } else if (activeFfr || (pointFfi !== null && pointFfi >= 0.8)) {
+  } else if (activeFfr || (pointFfi !== null && pointFfi >= 1.0 && pointRain >= 5.0)) {
     lvl = 'moderate';
     label = 'FLASH FLOOD WATCH';
     const rateTxt = activeFfr ? fmtRain(activeFfr.peakMmHr, 1) : fmtRain(pointRain, 1);
-    msg = `Heavy rain (${rateTxt}). Avoid low-lying roads and underpasses.`;
+    msg = `${pointRain >= 10.0 || (activeFfr && activeFfr.peakMmHr >= 10.0) ? 'Heavy rain' : 'Sustained rain'} (${rateTxt}). Avoid low-lying roads and underpasses.`;
   } else if (pointRain >= 10.0) {
     lvl = 'low';
     label = 'HEAVY RAIN';
@@ -2800,15 +2800,21 @@ function renderSiteVerdict(isFrameTick = false) {
     }
   } else if (isWaterbody) {
     if (svActionsEl) svActionsEl.classList.add('hidden');
-    if (svRiverGaugeEl) svRiverGaugeEl.classList.add('hidden');
-    if (svStatsEl) {
-      svStatsEl.classList.remove('hidden');
-      svStatsEl.innerHTML = `
-      <div class="mini-stat"><div class="mini-k">Feature</div><div class="mini-v">${_escShelter(locCtx.featureName || 'Waterbody')}</div></div>
-      <div class="mini-stat"><div class="mini-k">Status</div><div class="mini-v">Permanent Water</div></div>
-      <div class="mini-stat"><div class="mini-k">${obsRain !== null ? 'Observed Rain' : 'Rainfall'}</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
-      <div class="mini-stat"><div class="mini-k">Role</div><div class="mini-v">Storage / Retention</div></div>
-    `;
+    if (svStatsEl) svStatsEl.classList.add('hidden');
+    if (svRiverGaugeEl) {
+      const wb = getOrFetchWaterbody(lon, lat);
+      svRiverGaugeEl.innerHTML = buildWaterbodyCrossSectionSvg({
+        name: (wb && wb.found && wb.name) ? wb.name : (locCtx.featureName || ''),
+        kind: (wb && wb.found && wb.kind) ? wb.kind : 'waterbody',
+        areaHa: (wb && wb.found && Number.isFinite(Number(wb.area_ha))) ? Number(wb.area_ha) : null,
+        areaKm2: (wb && wb.found && Number.isFinite(Number(wb.area_km2))) ? Number(wb.area_km2) : null,
+        perimeterM: (wb && wb.found && Number.isFinite(Number(wb.perimeter_m))) ? Number(wb.perimeter_m) : null,
+        wseM: (wb && wb.found && Number.isFinite(Number(wb.wse_m))) ? Number(wb.wse_m) : null,
+        depthM: (wb && wb.found && wb.depth_m !== null && Number.isFinite(Number(wb.depth_m))) ? Number(wb.depth_m) : null,
+        rainMmHr: pointRain,
+        obsRain,
+      });
+      svRiverGaugeEl.classList.remove('hidden');
     }
   } else if (isCoastal) {
     if (svActionsEl) svActionsEl.classList.add('hidden');
@@ -3004,25 +3010,27 @@ function buildLandImpactCrossSectionSvg({
   const wTop = isDanger ? 'rgba(239,68,68,0.42)' : (isWarn ? 'rgba(245,158,11,0.40)' : 'rgba(56,189,248,0.42)');
   const wBot = isDanger ? 'rgba(220,38,38,0.66)' : (isWarn ? 'rgba(217,119,6,0.58)' : 'rgba(2,132,199,0.66)');
 
-  // Atmospheric weather state with rain streak count, length & opacity scaled continuously to actual mm/hr
+  // Atmospheric weather state with rain streak count, length & opacity scaled perceptually (log) to actual mm/hr
   let wxLabel = 'Clear';
   let skyTop = '#fef9c3', skyBot = '#f8fafc';
   let weatherSvg = '';
+  let rainOverlaySvg = '';
   if (rMm >= 0.2) {
-    const intensity = Math.min(1.0, Math.log10(1 + rMm) / Math.log10(1 + 50)); // smooth 0..1 over 0.2..50 mm/hr
-    const nDrops = Math.max(3, Math.min(36, Math.round(2 + rMm * 1.15)));
-    const len = 7 + intensity * 9;
-    const slant = 1.5 + intensity * 4.5;
-    const strokeW = (0.95 + intensity * 0.55).toFixed(2);
-    const dropOp = (0.42 + intensity * 0.36).toFixed(2);
+    const intensity = Math.min(1.0, Math.log10(1 + rMm) / Math.log10(1 + 40)); // perceptual 0..1 over 0.2..40 mm/hr
+    const nDrops = Math.max(5, Math.min(58, Math.round(4 + intensity * 52)));
+    const len = 6.5 + intensity * 9.5;
+    const slant = 1.4 + intensity * 5.0;
+    const strokeW = (0.9 + intensity * 0.65).toFixed(2);
+    const dropOp = (0.45 + intensity * 0.35).toFixed(2);
     const dropCol = rMm >= 10.0 ? '#0369a1' : (rMm >= 2.5 ? '#0284c7' : '#38bdf8');
     let drops = '';
     for (let i = 0; i < nDrops; i++) {
-      // Deterministic Halton-like spread across sky width (18..258) and height (28..96)
-      const x = 18 + ((i * 73 + 19) % 240);
-      const y = 26 + ((i * 37 + 11) % 68);
+      // Deterministic quasi-random spread across full scene width (14..266) and sky-to-ground height (24..102)
+      const x = 14 + ((i * 67 + 19) % 252);
+      const y = 24 + ((i * 41 + 13) % 76);
       drops += `<line x1="${x}" y1="${y}" x2="${(x - slant).toFixed(1)}" y2="${(y + len).toFixed(1)}" stroke="${dropCol}" stroke-width="${strokeW}" stroke-linecap="round" opacity="${dropOp}"/>`;
     }
+    rainOverlaySvg = `<g pointer-events="none">${drops}</g>`;
     if (rMm >= 25.0) {
       wxLabel = 'Thunderstorm';
       skyTop = '#94a3b8'; skyBot = '#cbd5e1';
@@ -3031,7 +3039,6 @@ function buildLandImpactCrossSectionSvg({
           <path d="M 116,22 C 116,16 121,12 127,12 C 130,8 137,7 142,10 C 147,7 155,9 157,15 C 162,15 166,19 166,23 C 166,27 163,30 158,30 L 122,30 C 118,30 116,26 116,22 Z" fill="#475569"/>
           <path d="M 188,24 C 188,19 192,15 197,15 C 200,11 207,11 211,14 C 216,12 222,15 224,19 C 228,19 231,22 231,25 C 231,28 228,31 224,31 L 193,31 C 190,31 188,28 188,24 Z" fill="#64748b"/>
           <polygon points="143,28 136,42 142,42 138,54 150,38 144,38" fill="#facc15" stroke="#ca8a04" stroke-width="0.6"/>
-          ${drops}
         </g>`;
     } else if (rMm >= 10.0) {
       wxLabel = 'Heavy Rain';
@@ -3040,16 +3047,14 @@ function buildLandImpactCrossSectionSvg({
         <g>
           <path d="M 122,23 C 122,17 127,13 133,13 C 136,9 143,8 148,11 C 153,8 161,10 163,16 C 168,16 172,20 172,24 C 172,28 169,31 164,31 L 128,31 C 124,31 122,27 122,23 Z" fill="#64748b"/>
           <path d="M 196,24 C 196,19 200,16 205,16 C 208,12 214,12 218,15 C 222,13 228,16 230,20 C 234,20 237,23 237,26 C 237,29 234,31 230,31 L 201,31 C 198,31 196,28 196,24 Z" fill="#94a3b8"/>
-          ${drops}
         </g>`;
     } else if (rMm >= 2.5) {
       wxLabel = 'Moderate Rain';
       skyTop = '#dbeafe'; skyBot = '#f1f5f9';
       weatherSvg = `
         <g>
-          <path d="M 134,24 C 134,19 138,15 144,15 C 147,11 153,10 158,13 C 162,11 169,13 171,18 C 175,18 178,21 178,25 C 178,28 175,31 171,31 L 139,31 C 136,31 134,28 134,24 Z" fill="#94a3b8" opacity="0.82"/>
-          <path d="M 198,25 C 198,21 201,18 206,18 C 208,15 214,15 217,17 C 221,16 226,18 227,21 C 231,21 233,24 233,26 C 233,29 231,31 227,31 L 202,31 C 199,31 198,28 198,25 Z" fill="#cbd5e1" opacity="0.9"/>
-          ${drops}
+          <path d="M 134,24 C 134,19 138,15 144,15 C 147,11 153,10 158,13 C 162,11 169,13 171,18 C 175,18 178,21 178,25 C 178,28 175,31 171,31 L 139,31 C 136,31 134,28 134,24 Z" fill="#94a3b8" opacity="0.88"/>
+          <path d="M 198,25 C 198,21 201,18 206,18 C 208,15 214,15 217,17 C 221,16 226,18 227,21 C 231,21 233,24 233,26 C 233,29 231,31 227,31 L 202,31 C 199,31 198,28 198,25 Z" fill="#cbd5e1" opacity="0.92"/>
         </g>`;
     } else {
       wxLabel = 'Light Rain';
@@ -3058,7 +3063,6 @@ function buildLandImpactCrossSectionSvg({
         <g>
           <path d="M 142,25 C 142,20 146,16 151,16 C 154,12 160,12 164,15 C 169,13 175,15 177,19 C 181,19 184,22 184,26 C 184,29 181,31 177,31 L 147,31 C 144,31 142,28 142,25 Z" fill="#cbd5e1" opacity="0.9"/>
           <path d="M 198,26 C 198,22 201,19 205,19 C 208,16 213,16 216,18 C 220,17 224,19 225,22 C 228,22 230,24 230,27 C 230,29 228,31 225,31 L 202,31 C 200,31 198,29 198,26 Z" fill="#e2e8f0" opacity="0.95"/>
-          ${drops}
         </g>`;
     }
   } else {
@@ -3253,6 +3257,7 @@ function buildLandImpactCrossSectionSvg({
       ${houseSvg}
       ${carSvg}
       ${personSvg}
+      ${rainOverlaySvg}
       ${waterSvg}
       ${peakLineSvg}
       ${unsafeLineSvg}
@@ -3288,6 +3293,162 @@ function getOrFetchRiverCrossSection(lon, lat, riverName = '') {
   return null;
 }
 
+function getOrFetchWaterbody(lon, lat) {
+  if (!overlayState.waterbodyCache) overlayState.waterbodyCache = new Map();
+  const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
+  if (overlayState.waterbodyCache.has(key)) {
+    return overlayState.waterbodyCache.get(key);
+  }
+  overlayState.waterbodyCache.set(key, null);
+  const qs = `lat=${encodeURIComponent(lat.toFixed(5))}&lon=${encodeURIComponent(lon.toFixed(5))}`;
+  fetch(apiUrl(`api/v1/live/waterbody?${qs}`))
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      overlayState.waterbodyCache.set(key, data && data.found ? data : { found: false });
+      if (state.verdictTarget && Math.abs(state.verdictTarget.lat - lat) < 1e-4 && Math.abs(state.verdictTarget.lon - lon) < 1e-4) {
+        renderSiteVerdict(true);
+      }
+    })
+    .catch(() => {});
+  return null;
+}
+
+function buildWaterbodyCrossSectionSvg({ name, kind, areaHa, areaKm2, perimeterM, wseM, depthM, rainMmHr, obsRain }) {
+  const kindLabels = {
+    lake: 'Lake',
+    reservoir: 'Reservoir',
+    retention_pond: 'Retention Pond',
+    pond: 'Pond',
+    lagoon: 'Lagoon',
+    oxbow: 'Oxbow Lake',
+    mining_lake: 'Mining Lake',
+    waterbody: 'Waterbody',
+  };
+  const kindLabel = kindLabels[kind] || 'Waterbody';
+  const title = name ? `${name} · ${kindLabel}` : kindLabel;
+  const areaStr = areaKm2 !== null && areaKm2 >= 1.0
+    ? `${areaKm2.toFixed(2)} km²`
+    : (areaHa !== null ? `${areaHa.toFixed(areaHa >= 10 ? 1 : 2)} ha` : '—');
+  const perimStr = perimeterM !== null
+    ? (perimeterM >= 1000 ? `${(perimeterM / 1000).toFixed(2)} km` : `${Math.round(perimeterM)} m`)
+    : null;
+  const rainTxt = `${obsRain !== null ? 'Obs ' : ''}Rain ${fmtRain(Number(rainMmHr) || 0, 1)}`;
+  const depthPill = depthM !== null
+    ? `Depth ${depthM.toFixed(1)} m`
+    : (wseM !== null ? `Surface ${wseM.toFixed(1)} m MSL` : 'Permanent Water');
+  const W = 332, H = 128;
+  const bankY = 50, waterY = 56, bedY = 104;
+  return `
+    <div class="sv-xs-head">
+      <span class="sv-xs-title">${_escShelter(title)}</span>
+      <span class="sv-xs-status" style="color:#0d9488">Permanent ${kindLabel}</span>
+    </div>
+    <svg class="sv-xs-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${_escShelter(title)}">
+      <defs>
+        <linearGradient id="svWbSky" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#e0f2fe"/>
+          <stop offset="100%" stop-color="#f8fafc"/>
+        </linearGradient>
+        <linearGradient id="svWbWater" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.72"/>
+          <stop offset="100%" stop-color="#0369a1" stop-opacity="0.88"/>
+        </linearGradient>
+      </defs>
+      <rect x="0" y="0" width="${W}" height="${H}" fill="url(#svWbSky)"/>
+      <polygon points="0,${bankY} 44,${bankY} 88,${bedY} 244,${bedY} 288,${bankY} ${W},${bankY} ${W},${H} 0,${H}" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1"/>
+      <line x1="0" y1="${bankY}" x2="44" y2="${bankY}" stroke="#16a34a" stroke-width="2.2"/>
+      <line x1="288" y1="${bankY}" x2="${W}" y2="${bankY}" stroke="#16a34a" stroke-width="2.2"/>
+      <polygon points="49,${waterY} 283,${waterY} 244,${bedY} 88,${bedY}" fill="url(#svWbWater)"/>
+      <line x1="49" y1="${waterY}" x2="283" y2="${waterY}" stroke="#0284c7" stroke-width="1.8"/>
+      <line x1="88" y1="${waterY + 12}" x2="148" y2="${waterY + 12}" stroke="#bae6fd" stroke-width="1" opacity="0.65"/>
+      <line x1="186" y1="${waterY + 18}" x2="242" y2="${waterY + 18}" stroke="#bae6fd" stroke-width="1" opacity="0.55"/>
+      ${areaHa !== null ? `
+        <line x1="56" y1="36" x2="276" y2="36" stroke="#0f766e" stroke-width="1" stroke-dasharray="3,2"/>
+        <line x1="56" y1="32" x2="56" y2="40" stroke="#0f766e" stroke-width="1.2"/>
+        <line x1="276" y1="32" x2="276" y2="40" stroke="#0f766e" stroke-width="1.2"/>
+        <rect x="128" y="25" width="76" height="16" rx="8" fill="#ffffff" stroke="#0f766e" stroke-width="1"/>
+        <text x="166" y="36" text-anchor="middle" fill="#0f766e" font-size="9.2" font-weight="700">${areaStr}</text>
+      ` : ''}
+      <rect x="108" y="72" width="116" height="17" rx="8.5" fill="#0c4a6e" opacity="0.88"/>
+      <text x="166" y="83.6" text-anchor="middle" fill="#ffffff" font-size="9" font-weight="700">${_escShelter(depthPill)}</text>
+      <text x="166" y="119" text-anchor="middle" fill="#64748b" font-size="8.2" font-weight="600">Basin Floor${depthM === null ? ' (bathymetry unmeasured)' : ''}</text>
+    </svg>
+    <div class="sv-xs-foot">
+      <span class="sv-xs-meta">${areaHa !== null ? `Area ${areaStr}` : 'Permanent Water'}${perimStr ? ` · Perimeter ${perimStr}` : ''} · ${rainTxt}</span>
+    </div>
+  `;
+}
+
+async function ensureRiverChannelsLayer() {
+  if (!map || !map.isStyleLoaded()) return;
+  const visible = Boolean(overlayState.showRiverChannels);
+  const z = map.getZoom();
+  if (z < 10.5) {
+    if (map.getLayer('arus-river-channels-fill')) {
+      try {
+        map.setPaintProperty('arus-river-channels-fill', 'fill-opacity', 0.0);
+        map.setLayoutProperty('arus-river-channels-outline', 'visibility', 'none');
+      } catch (_) {}
+    }
+    return;
+  }
+  const b = map.getBounds();
+  const bboxKey = `${b.getWest().toFixed(2)},${b.getSouth().toFixed(2)},${b.getEast().toFixed(2)},${b.getNorth().toFixed(2)}`;
+  if (overlayState.riverChannelsBboxKey !== bboxKey && !overlayState.riverChannelsLoading) {
+    overlayState.riverChannelsLoading = true;
+    try {
+      const resp = await fetch(apiUrl(`api/v1/live/river-channels?bbox=${encodeURIComponent(bboxKey)}`));
+      if (resp.ok) {
+        overlayState.riverChannelsData = await resp.json();
+        overlayState.riverChannelsBboxKey = bboxKey;
+      }
+    } catch (_) {}
+    overlayState.riverChannelsLoading = false;
+  }
+  const fc = overlayState.riverChannelsData;
+  if (!fc || !Array.isArray(fc.features)) return;
+  if (!map.getSource('arus-river-channels')) {
+    const beforeId = map.getLayer('arus-river-halo') ? 'arus-river-halo' : undefined;
+    try {
+      map.addSource('arus-river-channels', { type: 'geojson', data: fc });
+      map.addLayer(
+        {
+          id: 'arus-river-channels-fill',
+          type: 'fill',
+          source: 'arus-river-channels',
+          paint: {
+            'fill-color': '#0284c7',
+            'fill-opacity': visible ? 0.24 : 0.0,
+          },
+        },
+        beforeId
+      );
+      map.addLayer(
+        {
+          id: 'arus-river-channels-outline',
+          type: 'line',
+          source: 'arus-river-channels',
+          layout: { visibility: visible ? 'visible' : 'none' },
+          paint: {
+            'line-color': '#0369a1',
+            'line-width': 1.25,
+            'line-dasharray': [3, 2],
+            'line-opacity': 0.8,
+          },
+        },
+        beforeId
+      );
+    } catch (_) {}
+  } else {
+    try {
+      const src = map.getSource('arus-river-channels');
+      if (src && typeof src.setData === 'function') src.setData(fc);
+      map.setPaintProperty('arus-river-channels-fill', 'fill-opacity', visible ? 0.24 : 0.0);
+      map.setLayoutProperty('arus-river-channels-outline', 'visibility', visible ? 'visible' : 'none');
+    } catch (_) {}
+  }
+}
+
 function buildRiverCrossSectionSvg({ wwName, nearGauge, riverXs = null, overbankM, rainMmHr, obsRain }) {
   const W = 324, H = 166;
   const bankLeft = 8, leftRimX = 34, leftToeX = 62, rightToeX = 164, rightRimX = 192, bankRight = 218;
@@ -3318,22 +3479,33 @@ function buildRiverCrossSectionSvg({ wwName, nearGauge, riverXs = null, overbank
     const upd = nearGauge.updated_myt ? ` · ${nearGauge.updated_myt}` : '';
     footLeft = `${_escShelter(nearGauge.name)} (${nearGauge.distKm.toFixed(1)} km${upd})`;
   } else {
-    const bf = 1.80;
-    normVal = 0.65;
-    alertVal = 1.35;
-    warnVal = 1.60;
+    const hasXsGeom = Boolean(riverXs && riverXs.found && Number.isFinite(riverXs.z_bed_m) && Number.isFinite(riverXs.z_wse_m));
+    const bf = hasXsGeom
+      ? Math.max(1.2, Math.min(10.0, Math.min(riverXs.z_bank_left_m, riverXs.z_bank_right_m) - riverXs.z_bed_m))
+      : 1.80;
+    const baseDepth = hasXsGeom
+      ? Math.max(0.35, Math.min(bf * 0.65, riverXs.z_wse_m - riverXs.z_bed_m))
+      : 0.65;
+    normVal = baseDepth;
+    alertVal = normVal + (bf - normVal) * 0.50;
+    warnVal = normVal + (bf - normVal) * 0.78;
     dangerVal = bf;
-    curVal = overbankM >= 0.05 ? bf + overbankM : 0.70;
+    const rainLift = Math.min((bf - normVal) * 0.45, Math.max(0, Number(rainMmHr) || 0) * 0.025);
+    curVal = overbankM >= 0.05 ? bf + overbankM : Math.min(bf - 0.05, normVal + rainLift);
     unitSuffix = ' m';
     if (overbankM >= 0.50) {
       stLabel = 'Danger'; stColor = '#dc2626'; waterTopCol = 'rgba(239,68,68,0.72)'; waterBotCol = 'rgba(185,28,28,0.88)';
     } else if (overbankM >= 0.15) {
       stLabel = 'Warning'; stColor = '#ea580c'; waterTopCol = 'rgba(249,115,22,0.68)'; waterBotCol = 'rgba(194,65,12,0.86)';
+    } else if (curVal >= alertVal) {
+      stLabel = 'Alert'; stColor = '#ca8a04'; waterTopCol = 'rgba(234,179,8,0.62)'; waterBotCol = 'rgba(161,98,7,0.84)';
     } else {
       stLabel = 'Normal'; stColor = '#0284c7'; waterTopCol = 'rgba(56,189,248,0.62)'; waterBotCol = 'rgba(2,132,199,0.85)';
     }
-    headroomTxt = overbankM >= 0.05 ? `+${overbankM.toFixed(2)} m overbank` : 'Within banks (ungauged)';
-    footLeft = `${_escShelter(wwName)} · Modelled reach`;
+    headroomTxt = overbankM >= 0.05
+      ? `+${overbankM.toFixed(2)} m overbank`
+      : `${Math.max(0, bf - curVal).toFixed(2)} m below bankfull`;
+    footLeft = `${_escShelter(wwName)} · Modelled cross-section (ungauged)`;
   }
 
   // Use only measured/extracted river cross-section widths (never invent widths from gauge headroom)
@@ -3406,7 +3578,10 @@ function buildRiverCrossSectionSvg({ wwName, nearGauge, riverXs = null, overbank
     `;
   }).join('');
 
-  const curLabel = nearGauge ? `${curVal.toFixed(2)}${unitSuffix}` : (overbankM >= 0.05 ? `+${overbankM.toFixed(2)}m` : 'In-channel');
+  const curLabel = nearGauge ? `${curVal.toFixed(2)}${unitSuffix}` : (overbankM >= 0.05 ? `+${overbankM.toFixed(2)}m` : `${curVal.toFixed(2)} m`);
+  const frameMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : Date.now();
+  const isNearNow = Math.abs(frameMs - Date.now()) <= 90 * 60_000;
+  const pillPrefix = nearGauge ? (isNearNow ? 'NOW' : 'LIVE') : 'EST';
   const pillW = 96;
   const pillY = Math.max(topY + 2, Math.min(bedY - 20, yCur - 19));
   const rainTxt = `${obsRain !== null ? 'Obs ' : ''}Rain ${fmtRain(rainMmHr, 1)}`;
@@ -3444,7 +3619,7 @@ function buildRiverCrossSectionSvg({ wwName, nearGauge, riverXs = null, overbank
       ${thrSvg}
       <line x1="${wlX.toFixed(1)}" y1="${yCur.toFixed(1)}" x2="${wrX.toFixed(1)}" y2="${yCur.toFixed(1)}" stroke="${stColor}" stroke-width="2.2"/>
       <rect x="${(midX - pillW / 2).toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW}" height="17" rx="8.5" fill="${stColor}"/>
-      <text x="${midX}" y="${(pillY + 11.8).toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="9.2" font-weight="700">NOW ${curLabel}</text>
+      <text x="${midX}" y="${(pillY + 11.8).toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="9.2" font-weight="700">${pillPrefix} ${curLabel}</text>
     </svg>
     <div class="sv-xs-foot">
       <span class="sv-xs-gauge">${footLeft}</span>
@@ -3453,10 +3628,10 @@ function buildRiverCrossSectionSvg({ wwName, nearGauge, riverXs = null, overbank
   `;
 }
 
-function findNearestRiverGauge(lon, lat, maxKm = 15.0, riverName = '') {
+function findNearestRiverGauge(lon, lat, maxKm = 8.0, riverName = '') {
   const liveList = Array.isArray(overlayState.waterLevels?.stations) ? overlayState.waterLevels.stations : [];
   const spots = liveList.length ? liveList : (Array.isArray(state.outlookHotspots) ? state.outlookHotspots : []);
-  const normR = String(riverName || '').toLowerCase().replace(/^sungai\s+|^sg\.?\s+/, '').trim();
+  const normR = String(riverName || '').toLowerCase().replace(/^sungai\s+|^sg\.?\s+|^batang\s+|^btg\.?\s+/, '').trim();
   let best = null;
   let bestScore = Infinity;
   const cosL = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
@@ -3464,13 +3639,14 @@ function findNearestRiverGauge(lon, lat, maxKm = 15.0, riverName = '') {
     if (!Number.isFinite(s.lat) || !Number.isFinite(s.lon) || s.kind === 'tide') continue;
     const d = Math.hypot((s.lat - lat) * 111.32, (s.lon - lon) * 111.32 * cosL);
     if (d > maxKm) continue;
-    const sTxt = `${s.river || ''} ${s.basin || ''} ${s.name || ''}`.toLowerCase();
-    const sameRiver = normR.length >= 3 && sTxt.includes(normR);
-    // Prefer a gauge on the same river (even if slightly farther) over a gauge on an adjacent stream
+    const sRiverTxt = `${s.river || ''} ${s.name || ''}`.toLowerCase();
+    const sameRiver = normR.length >= 3 && sRiverTxt.includes(normR);
+    // Strict match: only bind a gauge on the same river (<= maxKm) or directly on-site (<= 1.5 km)
+    if (!sameRiver && d > 1.5) continue;
     const score = sameRiver ? d * 0.25 : d;
     if (score < bestScore) {
       bestScore = score;
-      best = { ...s, distKm: d };
+      best = { ...s, distKm: d, sameRiver };
     }
   }
   return best;
@@ -3490,8 +3666,8 @@ function classifyPinLocationContext(lon, lat) {
       const sl = String(f.sourceLayer || '').toLowerCase();
       const cls = String(f.properties?.class || '').toLowerCase();
       const nm = String(f.properties?.name || f.properties?.name_en || '').trim();
-      if (lid === 'arus-river-line' || lid === 'arus-river-halo') {
-        return { kind: 'river', featureName: nm };
+      if (lid === 'arus-river-line' || lid === 'arus-river-halo' || lid === 'arus-river-channels-fill') {
+        return { kind: 'river', featureName: String(f.properties?.river || nm || '') };
       }
       if (sl === 'waterway') {
         if (cls === 'river' || cls === 'canal') {
@@ -3521,8 +3697,8 @@ function classifyPinLocationContext(lon, lat) {
       const sl = String(f.sourceLayer || '').toLowerCase();
       const cls = String(f.properties?.class || '').toLowerCase();
       const nm = String(f.properties?.name || f.properties?.name_en || '').trim();
-      if (lid === 'arus-river-line' || lid === 'arus-river-halo') {
-        return { kind: 'river', featureName: nm };
+      if (lid === 'arus-river-line' || lid === 'arus-river-halo' || lid === 'arus-river-channels-fill') {
+        return { kind: 'river', featureName: String(f.properties?.river || nm || '') };
       }
       if (sl === 'waterway' && (cls === 'river' || cls === 'canal')) {
         return { kind: 'river', featureName: nm };
@@ -10426,7 +10602,21 @@ function initOverlayControls() {
   const cbSh = $('ov-shelters');
   const cbFfr = $('ov-flash-flood');
   const cbWx = $('ov-weather');
+  const cbCh = $('ov-river-channels');
   const wxLeg = $('weather-legend');
+  if (cbCh) {
+    cbCh.checked = Boolean(overlayState.showRiverChannels);
+    cbCh.addEventListener('change', () => {
+      overlayState.showRiverChannels = !!cbCh.checked;
+      ensureRiverChannelsLayer();
+    });
+  }
+  // Load viewport river channel polygons quietly on pan/zoom for bank-to-bank pin hit-testing
+  if (map) {
+    if (map.isStyleLoaded()) ensureRiverChannelsLayer();
+    else map.once('load', () => ensureRiverChannelsLayer());
+    map.on('moveend', () => ensureRiverChannelsLayer());
+  }
   if (cbSh) {
     cbSh.checked = overlayState.showShelters;
     cbSh.addEventListener('change', () => {
@@ -10949,7 +11139,8 @@ function sampleFlashFloodIndex(lon, lat) {
   const p3h = (texPrev && texNext)
     ? sampleOne(texPrev) + p0 + sampleOne(texNext)
     : p1h * 3.0;
-  return Math.max(p1h, 0.55 * p3h) / 8.5;
+  // Tropical flash-flood index: Watch >= 1.0 (15 mm/hr or 35 mm/3hr), Warning >= 1.5 (22.5 mm/hr or 52.5 mm/3hr)
+  return Math.max(p1h / 15.0, p3h / 35.0);
 }
 
 function clearFlashFloodMarkers() {
@@ -11298,7 +11489,8 @@ function ensureGlobalProjCache(gw, gh, w, h, tw, th) {
         const c0 = Math.floor(lonNorm) % tw;
         c0Arr[gx] = c0;
         c1Arr[gx] = (c0 + 1) % tw;
-        txArr[gx] = lonNorm - Math.floor(lonNorm);
+        const txRaw = lonNorm - Math.floor(lonNorm);
+        txArr[gx] = txRaw * txRaw * (3 - 2 * txRaw);
       }
       for (let gy = 0; gy < gh; gy++) {
         const my = mercTop + ((gy + 0.5) / gh) * mercSpan;
@@ -11311,7 +11503,8 @@ function ensureGlobalProjCache(gw, gh, w, h, tw, th) {
         const latNorm = ((90.0 - lat) / 180.0) * (th - 1);
         const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
         const r1 = Math.min(th - 1, r0 + 1);
-        const ty = latNorm - r0;
+        const tyRaw = latNorm - r0;
+        const ty = tyRaw * tyRaw * (3 - 2 * tyRaw);
         const omy = 1 - ty;
         const r0Off = r0 * tw;
         const r1Off = r1 * tw;
@@ -11352,7 +11545,8 @@ function ensureGlobalProjCache(gw, gh, w, h, tw, th) {
           const r0 = Math.min(th - 1, Math.max(0, Math.floor(latNorm)));
           const r1 = Math.min(th - 1, r0 + 1);
           const tx = lonNorm - Math.floor(lonNorm);
-          const ty = latNorm - r0;
+          const tyRaw = latNorm - r0;
+        const ty = tyRaw * tyRaw * (3 - 2 * tyRaw);
           i00[gi] = (r0 * tw + c0) * 4;
           i10[gi] = (r0 * tw + c1) * 4;
           i01[gi] = (r1 * tw + c0) * 4;
@@ -11747,15 +11941,16 @@ function sampleObservedRainAt(lon, lat, targetMs) {
   if (targetMs > getClockNowMs() + 1800_000) return null;
   const kCur = fmtUtcHourKey(targetMs);
   const cosLat = Math.max(0.2, Math.cos(lat * Math.PI / 180));
-  let bestDist = 15.0;
+  // Only snap direct gauge obs within 5 km, and include dry (0 mm) gauges so a distant wet gauge never paints dry towns
+  let bestDist = 5.0;
   let bestVal = null;
   for (const p of pts) {
     const hu = p.hourly_utc;
-    if (!hu || !(kCur in hu)) continue;
+    if (!hu) continue;
     const dKm = Math.hypot((Number(p.lat) - lat) * 111.32, (Number(p.lon) - lon) * 111.32 * cosLat);
     if (dKm < bestDist) {
       bestDist = dKm;
-      bestVal = Number(hu[kCur]);
+      bestVal = (kCur in hu) ? Number(hu[kCur]) : 0.0;
     }
   }
   return bestVal;
@@ -12179,9 +12374,9 @@ function renderWeatherOverlay(force) {
       out[pi + 1] = rgba[1];
       out[pi + 2] = rgba[2];
       out[pi + 3] = rgba[3];
-      if (mmHr >= 2.5) {
+      if (mmHr >= 8.0) {
         hasStorm = true;
-        const intensity = Math.min(1.0, (mmHr - 2.5) / 5.5);
+        const intensity = Math.min(1.0, (mmHr - 8.0) / 12.0);
         stormOut[pi] = 255;
         stormOut[pi + 1] = 255;
         stormOut[pi + 2] = 235;

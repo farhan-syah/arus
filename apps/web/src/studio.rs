@@ -482,6 +482,11 @@ fn StudioShell() -> Element {
                     span { class: "weather-swatch" }
                     span { "Rain & Wind" }
                 }
+                label { class: "ov-toggle",
+                    input { id: "ov-river-channels", r#type: "checkbox" }
+                    span { class: "ch-swatch" }
+                    span { "Channel Widths" }
+                }
                 div { id: "weather-legend", class: "weather-legend hidden",
                     div { class: "weather-bar" }
                     div { class: "legend-ticks",

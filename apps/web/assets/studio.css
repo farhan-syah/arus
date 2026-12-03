@@ -2856,6 +2856,14 @@ body.pin-drop-mode .maplibregl-canvas-container {
   background: linear-gradient(135deg, #38bdf8, #22c55e 50%, #f59e0b);
   flex-shrink: 0;
 }
+.ch-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  background: rgba(2, 132, 199, 0.25);
+  border: 1.5px dashed #0369a1;
+  flex-shrink: 0;
+}
 .weather-legend {
   margin-top: 4px;
   padding-top: 6px;

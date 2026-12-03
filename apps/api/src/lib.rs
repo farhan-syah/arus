@@ -379,6 +379,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/live/rain-obs", get(get_live_rain_obs))
         .route("/api/v1/live/waterlevels", get(get_live_waterlevels))
         .route("/api/v1/live/cross-section", get(get_live_cross_section))
+        .route("/api/v1/live/waterbody", get(get_live_waterbody))
+        .route("/api/v1/live/river-channels", get(get_live_river_channels))
         .route("/api/v1/live/ff1", get(get_live_ff1))
         .route("/api/v1/weather/global/meta", get(get_weather_global_meta))
         .route("/api/v1/weather/global/{step}", get(get_weather_global_step))
@@ -1630,6 +1632,62 @@ struct CrossSectionQuery {
     max_dist_m: Option<f64>,
 }
 
+struct CachedSpatialIndex {
+    mtime: std::time::SystemTime,
+    items: Vec<serde_json::Value>,
+    grid: std::collections::HashMap<(i32, i32), Vec<usize>>,
+}
+
+static XS_INDEX_CACHE: std::sync::OnceLock<std::sync::RwLock<Option<CachedSpatialIndex>>> =
+    std::sync::OnceLock::new();
+static WB_INDEX_CACHE: std::sync::OnceLock<std::sync::RwLock<Option<CachedSpatialIndex>>> =
+    std::sync::OnceLock::new();
+static CH_INDEX_CACHE: std::sync::OnceLock<std::sync::RwLock<Option<CachedSpatialIndex>>> =
+    std::sync::OnceLock::new();
+
+fn load_cached_point_index(
+    cache: &'static std::sync::OnceLock<std::sync::RwLock<Option<CachedSpatialIndex>>>,
+    path: &std::path::Path,
+    array_key: &str,
+) -> Option<()> {
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    let lock = cache.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(guard) = lock.read()
+        && let Some(c) = guard.as_ref()
+        && c.mtime == mtime
+    {
+        return Some(());
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let root: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let arr = root.get(array_key)?.as_array()?.clone();
+    let mut grid: std::collections::HashMap<(i32, i32), Vec<usize>> = std::collections::HashMap::new();
+    for (idx, item) in arr.iter().enumerate() {
+        if let Some(b) = item.get("bbox").and_then(|v| v.as_array()).filter(|b| b.len() == 4) {
+            let w = b[0].as_f64().unwrap_or(0.0);
+            let s = b[1].as_f64().unwrap_or(0.0);
+            let e = b[2].as_f64().unwrap_or(0.0);
+            let n = b[3].as_f64().unwrap_or(0.0);
+            for gx in (w * 10.0).floor() as i32..=(e * 10.0).floor() as i32 {
+                for gy in (s * 10.0).floor() as i32..=(n * 10.0).floor() as i32 {
+                    grid.entry((gx, gy)).or_default().push(idx);
+                }
+            }
+        } else if let (Some(la), Some(lo)) = (
+            item.get("lat").and_then(|v| v.as_f64()),
+            item.get("lon").and_then(|v| v.as_f64()),
+        ) {
+            grid.entry(((lo * 10.0).floor() as i32, (la * 10.0).floor() as i32))
+                .or_default()
+                .push(idx);
+        }
+    }
+    if let Ok(mut wguard) = lock.write() {
+        *wguard = Some(CachedSpatialIndex { mtime, items: arr, grid });
+    }
+    Some(())
+}
+
 async fn get_live_cross_section(
     State(state): State<ApiState>,
     Query(q): Query<CrossSectionQuery>,
@@ -1651,32 +1709,34 @@ async fn get_live_cross_section(
         .to_string();
 
     let found = tokio::task::spawn_blocking(move || -> Option<serde_json::Value> {
-        let cand = dir.join("t1-xs-index.json");
-        let path = if cand.is_file() {
-            cand
-        } else if let Some(parent) = dir.parent() {
-            let sib = parent.join("data").join("t1-xs-index.json");
-            if sib.is_file() { sib } else { return None; }
-        } else {
-            return None;
-        };
-        let bytes = std::fs::read(&path).ok()?;
-        let root: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        let arr = root.get("transects")?.as_array()?;
+        let path = resolve_data_file(&dir, "t1-xs-index.json")?;
+        load_cached_point_index(&XS_INDEX_CACHE, &path, "transects")?;
+        let guard = XS_INDEX_CACHE.get()?.read().ok()?;
+        let cached = guard.as_ref()?;
+        let gx0 = (lon * 10.0).floor() as i32;
+        let gy0 = (lat * 10.0).floor() as i32;
         let cos_l = lat.to_radians().cos().max(0.2);
         let mut best: Option<(f64, f64, &serde_json::Value)> = None;
-        for t in arr {
-            let tlat = t.get("lat")?.as_f64()?;
-            let tlon = t.get("lon")?.as_f64()?;
-            let d_m = ((tlat - lat) * 111_320.0).hypot((tlon - lon) * 111_320.0 * cos_l);
-            if d_m > max_dist_m {
-                continue;
-            }
-            let rname = t.get("river").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-            let same = river_hint.len() >= 3 && rname.contains(&river_hint);
-            let score = if same { d_m * 0.25 } else { d_m };
-            if best.map(|(bs, _, _)| score < bs).unwrap_or(true) {
-                best = Some((score, d_m, t));
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(idxs) = cached.grid.get(&(gx0 + dx, gy0 + dy)) else {
+                    continue;
+                };
+                for &idx in idxs {
+                    let t = &cached.items[idx];
+                    let Some(tlat) = t.get("lat").and_then(|v| v.as_f64()) else { continue; };
+                    let Some(tlon) = t.get("lon").and_then(|v| v.as_f64()) else { continue; };
+                    let d_m = ((tlat - lat) * 111_320.0).hypot((tlon - lon) * 111_320.0 * cos_l);
+                    if d_m > max_dist_m {
+                        continue;
+                    }
+                    let rname = t.get("river").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                    let same = river_hint.len() >= 3 && rname.contains(&river_hint);
+                    let score = if same { d_m * 0.25 } else { d_m };
+                    if best.map(|(bs, _, _)| score < bs).unwrap_or(true) {
+                        best = Some((score, d_m, t));
+                    }
+                }
             }
         }
         best.map(|(_, d_m, t)| {
@@ -1698,6 +1758,217 @@ async fn get_live_cross_section(
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "public, max-age=300")
         .body(Body::from(payload.to_string()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Deserialize)]
+struct WaterbodyQuery {
+    lat: f64,
+    lon: f64,
+}
+
+fn resolve_data_file(dir: &std::path::Path, fname: &str) -> Option<std::path::PathBuf> {
+    let cand = dir.join(fname);
+    if cand.is_file() {
+        return Some(cand);
+    }
+    if let Some(parent) = dir.parent() {
+        let sib = parent.join("data").join(fname);
+        if sib.is_file() {
+            return Some(sib);
+        }
+    }
+    None
+}
+
+fn point_in_lonlat_ring(lon: f64, lat: f64, ring: &[serde_json::Value]) -> bool {
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let xi = ring[i].get(0).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let yi = ring[i].get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let xj = ring[j].get(0).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let yj = ring[j].get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let intersect = ((yi > lat) != (yj > lat))
+            && (lon < (xj - xi) * (lat - yi) / ((yj - yi) + 1e-12) + xi);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+async fn get_live_waterbody(
+    State(state): State<ApiState>,
+    Query(q): Query<WaterbodyQuery>,
+) -> Response {
+    let Some(dir) = state.context_dir.clone() else {
+        return Json(serde_json::json!({ "found": false })).into_response();
+    };
+    let lat = q.lat;
+    let lon = q.lon;
+    let found = tokio::task::spawn_blocking(move || -> Option<serde_json::Value> {
+        let path = resolve_data_file(&dir, "waterbodies-index.json")?;
+        load_cached_point_index(&WB_INDEX_CACHE, &path, "waterbodies")?;
+        let guard = WB_INDEX_CACHE.get()?.read().ok()?;
+        let cached = guard.as_ref()?;
+        let gx0 = (lon * 10.0).floor() as i32;
+        let gy0 = (lat * 10.0).floor() as i32;
+        let pad = 0.00035; // ~35 m shoreline tolerance
+        let mut seen = std::collections::HashSet::new();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(idxs) = cached.grid.get(&(gx0 + dx, gy0 + dy)) else { continue; };
+                for &idx in idxs {
+                    if !seen.insert(idx) { continue; }
+                    let wb = &cached.items[idx];
+                    let Some(b) = wb.get("bbox").and_then(|v| v.as_array()).filter(|b| b.len() == 4) else { continue; };
+                    let (min_lon, min_lat, max_lon, max_lat) = (
+                        b[0].as_f64().unwrap_or(0.0),
+                        b[1].as_f64().unwrap_or(0.0),
+                        b[2].as_f64().unwrap_or(0.0),
+                        b[3].as_f64().unwrap_or(0.0),
+                    );
+                    if lon < min_lon - pad || lon > max_lon + pad || lat < min_lat - pad || lat > max_lat + pad {
+                        continue;
+                    }
+                    let Some(ring) = wb.get("ring").and_then(|v| v.as_array()) else { continue; };
+                    if point_in_lonlat_ring(lon, lat, ring) {
+                        let mut obj = wb.clone();
+                        if let Some(m) = obj.as_object_mut() {
+                            m.remove("ring");
+                            m.insert("found".to_string(), serde_json::json!(true));
+                        }
+                        return Some(obj);
+                    }
+                }
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let payload = found.unwrap_or_else(|| serde_json::json!({ "found": false }));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .body(Body::from(payload.to_string()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Deserialize)]
+struct RiverChannelsQuery {
+    bbox: Option<String>,
+}
+
+async fn get_live_river_channels(
+    State(state): State<ApiState>,
+    Query(q): Query<RiverChannelsQuery>,
+) -> Response {
+    let Some(dir) = state.context_dir.clone() else {
+        return Json(serde_json::json!({ "type": "FeatureCollection", "features": [] })).into_response();
+    };
+    let bbox_filter: Option<[f64; 4]> = q.bbox.as_deref().and_then(|s| {
+        let parts: Vec<f64> = s.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).collect();
+        if parts.len() == 4 {
+            Some([parts[0], parts[1], parts[2], parts[3]])
+        } else {
+            None
+        }
+    });
+
+    let body = tokio::task::spawn_blocking(move || -> Option<String> {
+        let path = resolve_data_file(&dir, "river-channels.geojson")?;
+        let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
+        let lock = CH_INDEX_CACHE.get_or_init(|| std::sync::RwLock::new(None));
+        let needs_load = lock
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.mtime != mtime))
+            .unwrap_or(true);
+        if needs_load {
+            let bytes = std::fs::read(&path).ok()?;
+            let root: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            let feats = root.get("features")?.as_array()?.clone();
+            let mut grid: std::collections::HashMap<(i32, i32), Vec<usize>> = std::collections::HashMap::new();
+            for (idx, f) in feats.iter().enumerate() {
+                if let Some(b) = f.get("properties").and_then(|p| p.get("bbox")).and_then(|v| v.as_array()).filter(|b| b.len() == 4) {
+                    let (bw, bs, be, bn) = (
+                        b[0].as_f64().unwrap_or(0.0),
+                        b[1].as_f64().unwrap_or(0.0),
+                        b[2].as_f64().unwrap_or(0.0),
+                        b[3].as_f64().unwrap_or(0.0),
+                    );
+                    for gx in (bw * 10.0).floor() as i32..=(be * 10.0).floor() as i32 {
+                        for gy in (bs * 10.0).floor() as i32..=(bn * 10.0).floor() as i32 {
+                            grid.entry((gx, gy)).or_default().push(idx);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut wg) = lock.write() {
+                *wg = Some(CachedSpatialIndex { mtime, items: feats, grid });
+            }
+        }
+        let guard = lock.read().ok()?;
+        let cached = guard.as_ref()?;
+        let Some([w, s, e, n]) = bbox_filter else {
+            return serde_json::to_string(&serde_json::json!({
+                "type": "FeatureCollection",
+                "count": cached.items.len(),
+                "features": cached.items
+            }))
+            .ok();
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut kept: Vec<&serde_json::Value> = Vec::new();
+        let gx0 = (w * 10.0).floor() as i32;
+        let gx1 = (e * 10.0).floor() as i32;
+        let gy0 = (s * 10.0).floor() as i32;
+        let gy1 = (n * 10.0).floor() as i32;
+        for gx in gx0..=gx1 {
+            for gy in gy0..=gy1 {
+                let Some(idxs) = cached.grid.get(&(gx, gy)) else { continue; };
+                for &idx in idxs {
+                    if !seen.insert(idx) { continue; }
+                    let f = &cached.items[idx];
+                    if let Some(b) = f.get("properties").and_then(|p| p.get("bbox")).and_then(|v| v.as_array()).filter(|b| b.len() == 4) {
+                        let bw = b[0].as_f64().unwrap_or(-180.0);
+                        let bs = b[1].as_f64().unwrap_or(-90.0);
+                        let be = b[2].as_f64().unwrap_or(180.0);
+                        let bn = b[3].as_f64().unwrap_or(90.0);
+                        if be >= w && bw <= e && bn >= s && bs <= n {
+                            kept.push(f);
+                        }
+                    }
+                }
+            }
+        }
+        serde_json::to_string(&serde_json::json!({
+            "type": "FeatureCollection",
+            "count": kept.len(),
+            "features": kept
+        }))
+        .ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| r#"{"type":"FeatureCollection","features":[]}"#.to_string());
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .body(Body::from(body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
