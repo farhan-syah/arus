@@ -377,6 +377,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/live/basins", get(list_live_basins))
         .route("/api/v1/live/shelters", get(get_live_shelters))
         .route("/api/v1/live/rain-obs", get(get_live_rain_obs))
+        .route("/api/v1/live/waterlevels", get(get_live_waterlevels))
         .route("/api/v1/live/ff1", get(get_live_ff1))
         .route("/api/v1/weather/global/meta", get(get_weather_global_meta))
         .route("/api/v1/weather/global/{step}", get(get_weather_global_step))
@@ -1583,6 +1584,35 @@ async fn get_live_ff1(State(state): State<ApiState>) -> Response {
     .ok()
     .flatten();
     let body = bytes.unwrap_or_else(|| br#"{"patches":[]}"#.to_vec());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "public, max-age=120")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn get_live_waterlevels(State(state): State<ApiState>) -> Response {
+    let Some(dir) = state.context_dir.clone() else {
+        return Json(serde_json::json!({ "stations": [] })).into_response();
+    };
+    let bytes = tokio::task::spawn_blocking(move || {
+        let direct = dir.join("waterlevels-live.json");
+        if direct.is_file() {
+            return std::fs::read(&direct).ok();
+        }
+        if let Some(parent) = dir.parent() {
+            let sibling = parent.join("data").join("waterlevels-live.json");
+            if sibling.is_file() {
+                return std::fs::read(&sibling).ok();
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let body = bytes.unwrap_or_else(|| br#"{"stations":[]}"#.to_vec());
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")

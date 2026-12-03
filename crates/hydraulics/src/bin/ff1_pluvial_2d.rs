@@ -77,6 +77,17 @@ enum HydraulicStructure {
         #[serde(default = "default_inflow_end")]
         end_s: f32,
     },
+    /// Head-driven broad-crested overbank weir with Villemonte (1947) submergence between 1D river stage and 2D floodplain.
+    OverbankWeir {
+        cells: Vec<usize>,
+        river_wse_m: f32,
+        crest_z_m: f32,
+        length_m: f32,
+        #[serde(default)]
+        start_s: f32,
+        #[serde(default = "default_inflow_end")]
+        end_s: f32,
+    },
 }
 
 const fn default_inflow_end() -> f32 {
@@ -111,6 +122,10 @@ struct Ff1Spec {
     /// Optional per-cell static waterbody/detention-pond mask (`1` = lake/basin/pond, excluded from street flood output).
     #[serde(default)]
     water_mask: Option<Vec<u8>>,
+    /// Optional per-cell sub-grid channel mask (`0` = land, `1` = stream/drain, `2` = river/canal).
+    /// Enables Neal et al. (2012) sub-grid channel conveyance and strict overbank-only flood depth reporting.
+    #[serde(default)]
+    channel_mask: Option<Vec<u8>>,
     #[serde(default = "default_duration")]
     duration_s: f32,
     #[serde(default = "default_threshold")]
@@ -381,7 +396,7 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
         Some(g) if g.len() == n => g.iter().map(|&v| v.max(0.0) * MM_HR_TO_M_S).collect(),
         _ => vec![spec.drain_mm_hr.max(0.0) * s1_scale * MM_HR_TO_M_S; n],
     };
-    let n2_grid: Vec<f32> = match &spec.manning_n_grid {
+    let mut n2_grid: Vec<f32> = match &spec.manning_n_grid {
         Some(g) if g.len() == n => g.iter().map(|&v| { let nv = v.max(0.015); nv * nv }).collect(),
         _ => vec![spec.manning_n * spec.manning_n; n],
     };
@@ -395,6 +410,57 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
             for i in 0..n {
                 if wm[i] != 0 {
                     pond_mask[i] = 1;
+                    drain_grid[i] = 0.0;
+                }
+            }
+        }
+    }
+
+    // Sub-Grid Channel (SGC, Neal et al. 2012): separate in-channel bed z_bed from riverbank crest z_bank.
+    // On river/canal/stream cells, water is conveyed smoothly along z_bed (n = 0.030) and spills onto adjacent
+    // floodplain soil ONLY when water surface elevation (z_bed + h) exceeds z_bank.
+    let mut z_bank = z_vec.clone();
+    let mut channel_bankfull = vec![0.0_f32; n];
+    let mut is_channel = vec![false; n];
+    if let Some(cm) = &spec.channel_mask {
+        if cm.len() == n {
+            let z_orig = z_vec.clone();
+            for r in 0..rows {
+                for c in 0..cols {
+                    let i = r * cols + c;
+                    let cls = cm[i];
+                    if cls == 0 || pond_mask[i] != 0 {
+                        continue;
+                    }
+                    is_channel[i] = true;
+                    // Find lowest adjacent non-channel land bank rim within +/-3 cells (90 m)
+                    let r0 = r.saturating_sub(3);
+                    let r1 = (r + 3).min(rows - 1);
+                    let c0 = c.saturating_sub(3);
+                    let c1 = (c + 3).min(cols - 1);
+                    let mut bank_min = f32::INFINITY;
+                    for rr in r0..=r1 {
+                        let roff = rr * cols;
+                        for cc in c0..=c1 {
+                            let j = roff + cc;
+                            if cm[j] == 0 && pond_mask[j] == 0 && z_orig[j] < bank_min {
+                                bank_min = z_orig[j];
+                            }
+                        }
+                    }
+                    // Bank crest is at least the FABDEM water surface elevation (and up to the local rim if incised)
+                    let rim_elev = if bank_min.is_finite() {
+                        z_orig[i].max(bank_min.min(z_orig[i] + 3.0))
+                    } else {
+                        z_orig[i]
+                    };
+                    // Minimum hydraulic bankfull capacity below FABDEM WSE (1.8 m rivers/canals, 0.8 m streams/drains)
+                    let min_bf = if cls >= 2 { 1.8_f32 } else { 0.8_f32 };
+                    let bf = (rim_elev - z_orig[i]).max(min_bf).min(4.0);
+                    z_bank[i] = rim_elev;
+                    channel_bankfull[i] = bf;
+                    z_vec[i] = rim_elev - bf;
+                    n2_grid[i] = 0.030_f32 * 0.030_f32;
                     drain_grid[i] = 0.0;
                 }
             }
@@ -550,7 +616,11 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                 let zr = z[ir];
                 let etal = zl + hl;
                 let etar = zr + hr;
-                let z_barrier = zl.max(zr).max(levee_x[qi]);
+                let z_barrier = if is_channel[il] != is_channel[ir] {
+                    z_bank[il].max(z_bank[ir]).max(levee_x[qi])
+                } else {
+                    zl.max(zr).max(levee_x[qi])
+                };
                 let h_flow = etal.max(etar) - z_barrier;
                 if h_flow <= H_DRY {
                     qx[qi] = 0.0;
@@ -589,7 +659,11 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                 let zb = z[ib];
                 let etat = zt + ht;
                 let etab = zb + hb;
-                let z_barrier = zt.max(zb).max(levee_y[qi]);
+                let z_barrier = if is_channel[it] != is_channel[ib] {
+                    z_bank[it].max(z_bank[ib]).max(levee_y[qi])
+                } else {
+                    zt.max(zb).max(levee_y[qi])
+                };
                 let h_flow = etat.max(etab) - z_barrier;
                 if h_flow <= H_DRY {
                     qy[qi] = 0.0;
@@ -840,6 +914,54 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                             }
                         }
                     }
+                    HydraulicStructure::OverbankWeir {
+                        cells,
+                        river_wse_m,
+                        crest_z_m,
+                        length_m,
+                        start_s,
+                        end_s,
+                    } => {
+                        let river_wse_m = *river_wse_m;
+                        let crest_z_m = *crest_z_m;
+                        let length_m = *length_m;
+                        let start_s = *start_s;
+                        let end_s = *end_s;
+                        if length_m <= 0.0 || cells.is_empty() || t < start_s || t >= end_s {
+                            continue;
+                        }
+                        let valid_cnt = cells.iter().filter(|&&idx| idx < n).count();
+                        if valid_cnt == 0 {
+                            continue;
+                        }
+                        let len_each = length_m / (valid_cnt as f32);
+                        for &idx in cells {
+                            if idx >= n {
+                                continue;
+                            }
+                            let eta_2d = z[idx] + h[idx];
+                            let eff_crest = crest_z_m.max(z_bank[idx]);
+                            let h_up = (river_wse_m.max(eta_2d) - eff_crest).max(0.0);
+                            if h_up <= H_DRY {
+                                continue;
+                            }
+                            let h_dn = (river_wse_m.min(eta_2d) - eff_crest).max(0.0);
+                            let sub_ratio = (h_dn / h_up).clamp(0.0, 1.0);
+                            // Villemonte (1947) submergence factor for broad-crested weir
+                            let sub_fac = (1.0 - sub_ratio.powf(1.5)).max(0.0).powf(0.385);
+                            let q_weir = 1.70 * len_each * h_up.powf(1.5) * sub_fac;
+                            let head_diff = (river_wse_m - eta_2d).abs();
+                            let dh = (q_weir * dt * inv_area).min(0.5 * head_diff);
+                            if river_wse_m > eta_2d {
+                                h[idx] += dh;
+                                step_in += dh as f64;
+                            } else {
+                                let out_dh = dh.min(h[idx]);
+                                h[idx] -= out_dh;
+                                step_out += out_dh as f64;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -863,7 +985,11 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                 let mut sp_cnt = 0_usize;
                 let mut sp_q = Vec::with_capacity(n);
                 for i in 0..n {
-                    let df = if pond_mask[i] != 0 { 0.0 } else { h[i] };
+                    let df = if pond_mask[i] != 0 {
+                        0.0
+                    } else {
+                        (h[i] - channel_bankfull[i]).max(0.0)
+                    };
                     if df > sp_peak {
                         sp_peak = df;
                     }
@@ -893,8 +1019,16 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
 
     for i in 0..n {
         mass_stored_m3 += (h[i] as f64) * cell_area;
-        let d = if pond_mask[i] != 0 { 0.0 } else { h_max_cell[i] };
-        let df = if pond_mask[i] != 0 { 0.0 } else { h[i] };
+        let d = if pond_mask[i] != 0 {
+            0.0
+        } else {
+            (h_max_cell[i] - channel_bankfull[i]).max(0.0)
+        };
+        let df = if pond_mask[i] != 0 {
+            0.0
+        } else {
+            (h[i] - channel_bankfull[i]).max(0.0)
+        };
         if d > peak_depth_m {
             peak_depth_m = d;
         }
@@ -1005,6 +1139,7 @@ mod tests {
             drain_mm_hr_grid: None,
             manning_n_grid: None,
             water_mask: None,
+            channel_mask: None,
             duration_s: 1800.0,
             threshold_m: 0.10,
             clean_isolated_pits: false,
@@ -1050,6 +1185,7 @@ mod tests {
             drain_mm_hr_grid: None,
             manning_n_grid: None,
             water_mask: None,
+            channel_mask: None,
             duration_s: 1200.0,
             threshold_m: 0.15,
             clean_isolated_pits: true,
@@ -1084,6 +1220,7 @@ mod tests {
             drain_mm_hr_grid: None,
             manning_n_grid: None,
             water_mask: None,
+            channel_mask: None,
             duration_s: 1800.0,
             threshold_m: 0.01,
             clean_isolated_pits: true,
@@ -1149,6 +1286,7 @@ mod tests {
             drain_mm_hr_grid: None,
             manning_n_grid: None,
             water_mask: None,
+            channel_mask: None,
             duration_s: 3600.0,
             threshold_m: 0.15,
             clean_isolated_pits: false,
@@ -1196,6 +1334,7 @@ mod tests {
             drain_mm_hr_grid: None,
             manning_n_grid: None,
             water_mask: None,
+            channel_mask: None,
             duration_s: 1200.0,
             threshold_m: 0.05,
             clean_isolated_pits: false,
@@ -1260,6 +1399,7 @@ mod tests {
             drain_mm_hr_grid: None,
             manning_n_grid: None,
             water_mask: None,
+            channel_mask: None,
             duration_s: 1200.0,
             threshold_m: 0.05,
             clean_isolated_pits: false,
@@ -1307,6 +1447,7 @@ mod tests {
             drain_mm_hr_grid: None,
             manning_n_grid: None,
             water_mask: None,
+            channel_mask: None,
             duration_s: 1800.0,
             threshold_m: 0.05,
             clean_isolated_pits: false,
@@ -1360,6 +1501,7 @@ mod tests {
             drain_mm_hr_grid: None,
             manning_n_grid: None,
             water_mask: None,
+            channel_mask: None,
             duration_s: 3600.0,
             threshold_m: 0.15,
             clean_isolated_pits: false,
@@ -1406,6 +1548,7 @@ mod tests {
             drain_mm_hr_grid: None,
             manning_n_grid: None,
             water_mask: None,
+            channel_mask: None,
             duration_s: 1800.0,
             threshold_m: 0.15,
             clean_isolated_pits: false,
@@ -1435,6 +1578,7 @@ mod tests {
             drain_mm_hr_grid: None,
             manning_n_grid: None,
             water_mask: None,
+            channel_mask: None,
             duration_s: 4.0 * 86400.0, // 4 days: 3.5 sunny days then Day 4 rain
             threshold_m: 0.01,
             clean_isolated_pits: false,
@@ -1479,6 +1623,7 @@ mod tests {
             drain_mm_hr_grid: None,
             manning_n_grid: None,
             water_mask: None,
+            channel_mask: None,
             duration_s: 600.0,
             threshold_m: 0.01,
             clean_isolated_pits: false,
@@ -1500,5 +1645,135 @@ mod tests {
         assert!(out.mass_residual_rel < 1e-4, "spatial QPF must conserve mass");
         // West side (col 1) receives heavy rain while east side (col 8) stays much drier
         assert!(out.depth_2cm[5 * cols + 1] > out.depth_2cm[5 * cols + 8]);
+    }
+
+    #[test]
+    fn test_sgc_channel_bankfull_overbank_separation() {
+        // 9x9 closed basin with a north-south river channel down col 4 (z_bank = 10.0 m, bankfull = 1.8 m -> z_bed = 8.2 m).
+        let cols = 9;
+        let rows = 9;
+        let mut z = vec![10.0_f32; cols * rows];
+        let mut ch = vec![0_u8; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                if r == 0 || r + 1 == rows || c == 0 || c + 1 == cols {
+                    z[r * cols + c] = 20.0;
+                } else if c == 4 {
+                    ch[r * cols + c] = 2; // river channel (min_bf = 1.8 m)
+                }
+            }
+        }
+        // Case A: 1.4 m of water injected into channel (below 1.8 m bankfull) -> 0.0 m overbank flood reported
+        let chan_cells: Vec<usize> = (1..rows - 1).map(|r| r * cols + 4).collect();
+        let vol_in_channel = 1.4_f32 * (chan_cells.len() as f32) * 900.0;
+        let spec_a = Ff1Spec {
+            cols,
+            rows,
+            dx_m: 30.0,
+            manning_n: 0.05,
+            drain_mm_hr: 0.0,
+            s1_saturation: 1.0,
+            drain_mm_hr_grid: None,
+            manning_n_grid: None,
+            water_mask: None,
+            channel_mask: Some(ch.clone()),
+            duration_s: 300.0,
+            threshold_m: 0.05,
+            clean_isolated_pits: false,
+            tailwater_stops: vec![],
+            structures: vec![HydraulicStructure::Inflow {
+                cells: chan_cells.clone(),
+                q_m3_s: vol_in_channel / 100.0,
+                start_s: 0.0,
+                end_s: 100.0,
+            }],
+            snapshot_interval_s: None,
+            outfall_invert_z_m: None,
+            dynamic_s1: false,
+            mask_ocean: false,
+            z_m: z.clone(),
+            stops: vec![],
+        };
+        let out_a = solve_bates_local_inertial(&spec_a).unwrap();
+        assert!(out_a.mass_residual_rel < 1e-4);
+        assert!(
+            out_a.final_peak_depth_m < 0.02,
+            "in-channel water below 1.8 m bankfull must report 0 m flood, got {}",
+            out_a.final_peak_depth_m
+        );
+
+        // Case B: 2.0 m total depth across channel + 0.2 m across interior floodplain -> ~0.2 m overbank everywhere
+        let interior_cells = (rows - 2) * (cols - 2);
+        let vol_overbank = (1.8_f32 * (chan_cells.len() as f32) + 0.20_f32 * (interior_cells as f32)) * 900.0;
+        let spec_b = Ff1Spec {
+            structures: vec![HydraulicStructure::Inflow {
+                cells: chan_cells,
+                q_m3_s: vol_overbank / 100.0,
+                start_s: 0.0,
+                end_s: 100.0,
+            }],
+            duration_s: 600.0,
+            ..spec_a
+        };
+        let out_b = solve_bates_local_inertial(&spec_b).unwrap();
+        assert!(out_b.mass_residual_rel < 1e-4);
+        let ch_ob = (out_b.final_depth_2cm[4 * cols + 4] as f32) * 0.02;
+        let soil_ob = (out_b.final_depth_2cm[4 * cols + 3] as f32) * 0.02;
+        assert!(
+            (ch_ob - 0.20).abs() < 0.06 && (soil_ob - 0.20).abs() < 0.06,
+            "overbank depth on channel ({ch_ob:.2} m) and adjacent soil ({soil_ob:.2} m) must both match ~0.20 m"
+        );
+    }
+
+    #[test]
+    fn test_overbank_weir_villemonte_equilibration() {
+        let cols = 7;
+        let rows = 7;
+        let mut z = vec![10.0_f32; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                if r == 0 || r + 1 == rows || c == 0 || c + 1 == cols {
+                    z[r * cols + c] = 20.0;
+                }
+            }
+        }
+        // River WSE at 10.30 m over 10.00 m bank crest -> floodplain must equilibrate at <= 0.30 m, never pump uphill
+        let spec = Ff1Spec {
+            cols,
+            rows,
+            dx_m: 30.0,
+            manning_n: 0.05,
+            drain_mm_hr: 0.0,
+            s1_saturation: 1.0,
+            drain_mm_hr_grid: None,
+            manning_n_grid: None,
+            water_mask: None,
+            channel_mask: None,
+            duration_s: 600.0,
+            threshold_m: 0.05,
+            clean_isolated_pits: false,
+            tailwater_stops: vec![],
+            structures: vec![HydraulicStructure::OverbankWeir {
+                cells: vec![3 * cols + 3],
+                river_wse_m: 10.30,
+                crest_z_m: 10.00,
+                length_m: 30.0,
+                start_s: 0.0,
+                end_s: 600.0,
+            }],
+            snapshot_interval_s: None,
+            outfall_invert_z_m: None,
+            dynamic_s1: false,
+            mask_ocean: false,
+            z_m: z,
+            stops: vec![],
+        };
+        let out = solve_bates_local_inertial(&spec).unwrap();
+        assert!(out.mass_residual_rel < 1e-4);
+        assert!(
+            out.final_peak_depth_m > 0.20 && out.final_peak_depth_m <= 0.31,
+            "weir must equilibrate at river WSE (0.30 m), got {}",
+            out.final_peak_depth_m
+        );
     }
 }

@@ -2512,6 +2512,8 @@ function renderSiteVerdict(isFrameTick = false) {
     $('sv-badge').textContent = 'NO DATA';
     $('sv-summary').textContent = 'This coordinate lies outside active live flood coverage.';
     $('sv-stats').innerHTML = '';
+    if ($('sv-actions')) $('sv-actions').classList.add('hidden');
+    if ($('sv-river-gauge')) $('sv-river-gauge').classList.add('hidden');
     placePinMarker('#64748b');
     return;
   }
@@ -2554,6 +2556,8 @@ function renderSiteVerdict(isFrameTick = false) {
   // Unified CF1 = combined physical water (F1 river + FF1 30m pluvial)
   const cf1DepthM = Math.max(rawNowM, ff1DepthM);
   const cf1PeakM = Math.max(rawPeakM, ff1PeakM);
+  const shownGroundM = state.envelopeMode ? cf1PeakM : cf1DepthM;
+  const shownNetM = Math.max(0, shownGroundM - ffeM);
   const cf1NetM = Math.max(0, cf1PeakM - ffeM);
   const contributors = [];
   const riverW = (state.envelopeMode ? rawPeakM : rawNowM) >= cut ? (state.envelopeMode ? rawPeakM : rawNowM) : (rawPeakM >= cut ? rawPeakM : 0);
@@ -2571,25 +2575,61 @@ function renderSiteVerdict(isFrameTick = false) {
   if (activeFfr && ff1DepthM < cut) contributors.push(`Flash Flood ${activeFfr.tier === 'warning' ? 'Warning' : 'Watch'}`);
   const contribText = contributors.length ? contributors.join(' · ') : 'None (Clear)';
 
+  const isWaterChannel = locCtx.kind === 'waterway' || locCtx.kind === 'river';
+  const isWaterbody = locCtx.kind === 'waterbody';
+  const isCoastal = locCtx.kind === 'coastal';
+  const nearGauge = isWaterChannel ? findNearestRiverGauge(lon, lat, 8.0) : null;
+  const peakNote = (!state.envelopeMode && cf1PeakM > shownGroundM + 0.03)
+    ? ` (5d peak ${fmtDepth(cf1PeakM, 2)})`
+    : '';
+  const hasLiveGauge = Boolean(nearGauge && Number.isFinite(nearGauge.level_m));
+
   let label = 'NO FLOODING';
   let msg = `Below ${Math.round(cut * 100)} cm flood cutoff for your ${fmtDepth(ffeM, 1)} floor. No flooding modelled within the forecast period — check official local warnings and ground conditions.`;
-  if (locCtx.kind === 'waterway' || locCtx.kind === 'river') {
-    const wwTitle = locCtx.featureName || (locCtx.kind === 'river' ? 'River Channel' : 'Waterway / Drain');
-    lvl = cf1PeakM >= 0.30 ? 'danger' : (cf1PeakM >= cut || activeFfr ? 'moderate' : 'low');
-    label = locCtx.kind === 'river' ? 'RIVER CHANNEL' : 'WATERWAY';
-    msg = `${wwTitle}: modelled overbank depth ${cf1PeakM >= cut ? fmtDepth(cf1PeakM, 2) : '< 15 cm'}${pointRain >= 2.0 ? ` under ${fmtRain(pointRain, 1)} rainfall` : ''}. Monitor river level and stay clear of banks.`;
-  } else if (cf1NetM >= 0.30) {
+  if (isWaterChannel) {
+    const wwTitle = locCtx.featureName || (nearGauge?.river || nearGauge?.name) || (locCtx.kind === 'river' ? 'River Channel' : 'Waterway / Drain');
+    if (hasLiveGauge) {
+      const gSt = String(nearGauge.status || 'Normal');
+      const gLo = gSt.toLowerCase();
+      lvl = gLo === 'danger' || gLo === 'warning' ? 'danger' : (gLo === 'alert' ? 'moderate' : 'low');
+      label = `${locCtx.kind === 'river' ? 'RIVER' : 'WATERWAY'} · ${gSt.toUpperCase()}`;
+      const normTxt = Number.isFinite(nearGauge.normal_m) ? ` vs ${nearGauge.normal_m.toFixed(2)} m normal` : '';
+      msg = `${wwTitle}: live gauge ${nearGauge.name} (${nearGauge.distKm.toFixed(1)} km) reads ${nearGauge.level_m.toFixed(2)} m${normTxt} (${gSt}). Stay clear of riverbanks.`;
+    } else {
+      const chDepth = Math.max(0, shownGroundM);
+      const chStatus = chDepth >= 1.0 ? 'Danger' : (chDepth >= 0.5 ? 'Warning' : (chDepth >= 0.15 ? 'Alert' : 'Normal'));
+      lvl = chDepth >= 0.50 ? 'danger' : (chDepth >= 0.15 || activeFfr ? 'moderate' : 'low');
+      label = locCtx.kind === 'river' ? 'RIVER CHANNEL' : 'WATERWAY';
+      const levelDesc = chDepth >= 0.05 ? `+${fmtDepth(chDepth, 2)} above bankfull` : 'within normal banks';
+      msg = `${wwTitle}: channel level is ${chStatus} (${levelDesc})${pointRain >= 2.0 ? ` under ${fmtRain(pointRain, 1)} rainfall` : ''}. Monitor river level and stay clear of banks.`;
+    }
+  } else if (isWaterbody) {
+    const wbTitle = locCtx.featureName || 'Permanent Waterbody';
+    lvl = 'low';
+    label = 'WATERBODY';
+    msg = `${wbTitle}: permanent lake, reservoir, or detention pond. Water levels fluctuate with storm inflow.`;
+  } else if (isCoastal) {
+    const cTitle = locCtx.featureName || 'Coastal / Tidal Water';
+    lvl = 'low';
+    label = 'TIDAL WATER';
+    msg = `${cTitle}: coastal or estuarine water. Levels vary with astronomical tide and storm surge.`;
+  } else if (shownNetM >= 0.30 || (state.envelopeMode && cf1NetM >= 0.30)) {
     lvl = 'danger';
-    label = (rawPeakM >= cut && ff1DepthM >= cut) ? 'COMPOUND FLOOD' : (ff1DepthM >= cut ? 'FLASH FLOOD' : 'FLOOD EXPECTED');
-    msg = `Floodwater reaches ${fmtDepth(cf1NetM, 2)} above floor (${fmtDepth(cf1PeakM, 2)} ground). Move cars to high ground and do not drive through floodwater.`;
-  } else if (cf1NetM >= 0.15) {
+    const hasRiver = (state.envelopeMode ? rawPeakM : rawNowM) >= cut;
+    const hasFlash = (state.envelopeMode ? ff1PeakM : ff1DepthM) >= cut;
+    label = (hasRiver && hasFlash) ? 'COMPOUND FLOOD' : (hasFlash ? 'FLASH FLOOD' : 'RIVER FLOOD');
+    msg = `Floodwater reaches ${fmtDepth(shownNetM, 2)} above floor (${fmtDepth(shownGroundM, 2)} ground)${peakNote}. Move cars to high ground and do not drive through floodwater.`;
+  } else if (shownNetM >= 0.15 || (state.envelopeMode && cf1NetM >= 0.15)) {
     lvl = 'moderate';
-    label = ff1DepthM >= cut ? 'FLASH PONDING' : 'WATCH · MOVE CARS';
-    msg = `Floodwater reaches ${fmtDepth(cf1NetM, 2)} above floor (${fmtDepth(cf1PeakM, 2)} ground — car floor height). Move parked vehicles and monitor official alerts.`;
-  } else if (cf1NetM >= cut) {
+    const hasFlash = (state.envelopeMode ? ff1PeakM : ff1DepthM) >= cut;
+    label = hasFlash ? 'FLASH PONDING' : 'WATCH · MOVE CARS';
+    msg = `Floodwater reaches ${fmtDepth(shownNetM, 2)} above floor (${fmtDepth(shownGroundM, 2)} ground — car floor height)${peakNote}. Move parked vehicles and monitor official alerts.`;
+  } else if (shownNetM >= cut || cf1NetM >= cut) {
     lvl = 'moderate';
     label = 'WATCH';
-    msg = `Shallow ponding up to ${fmtDepth(cf1NetM, 2)} above floor (${fmtDepth(cf1PeakM, 2)} ground). Avoid low driveways and monitor official alerts.`;
+    msg = shownNetM >= cut
+      ? `Shallow ponding up to ${fmtDepth(shownNetM, 2)} above floor (${fmtDepth(shownGroundM, 2)} ground)${peakNote}. Avoid low driveways and monitor official alerts.`
+      : `Currently clear (${fmtDepth(shownGroundM, 2)} ground), with forecast peak up to ${fmtDepth(cf1NetM, 2)} above floor (${fmtDepth(cf1PeakM, 2)} ground). Monitor official alerts.`;
   } else if (activeFfr && activeFfr.tier === 'warning') {
     lvl = 'danger';
     label = 'FLASH FLOOD WARNING';
@@ -2646,14 +2686,41 @@ function renderSiteVerdict(isFrameTick = false) {
   const isFfrOnly = !isFlooded && ff1DepthM < cut && Boolean(activeFfr || (pointFfi !== null && pointFfi >= 0.8));
   const svActionsEl = $('sv-actions');
   const svRiverGaugeEl = $('sv-river-gauge');
-  if (locCtx.kind === 'waterway' || locCtx.kind === 'river') {
+  if (isWaterChannel) {
     const wwType = locCtx.kind === 'river' ? 'River' : 'Waterway';
-    const wwName = locCtx.featureName || wwType;
+    const wwName = locCtx.featureName || (nearGauge?.river || nearGauge?.name) || wwType;
     if (svActionsEl) svActionsEl.classList.add('hidden');
-    if (svRiverGaugeEl) {
-      // Map modelled overbank depth (0..1.5 m) across 4 zones: Normal (0..0.15), Alert (0.15..0.50), Warning (0.50..1.00), Danger (1.00..1.50+)
-      const d = Math.max(0, cf1DepthM);
-      let pct, stLabel, stColor;
+    let pct, stLabel, stColor, curStageDisp, normStageDisp, thrDisp;
+    if (hasLiveGauge) {
+      const lv = nearGauge.level_m;
+      const nM = Number.isFinite(nearGauge.normal_m) ? nearGauge.normal_m : (lv - 1.0);
+      const aM = Number.isFinite(nearGauge.alert_m) ? nearGauge.alert_m : (nM + 1.0);
+      const wM = Number.isFinite(nearGauge.warning_m) ? nearGauge.warning_m : (aM + 0.5);
+      const dM = Number.isFinite(nearGauge.danger_m) ? nearGauge.danger_m : (wM + 0.5);
+      if (lv < aM) {
+        pct = Math.max(4, Math.min(24, 4 + ((lv - nM) / Math.max(0.1, aM - nM)) * 21));
+        stLabel = 'Normal';
+        stColor = '#16a34a';
+      } else if (lv < wM) {
+        pct = 25 + ((lv - aM) / Math.max(0.1, wM - aM)) * 25;
+        stLabel = 'Alert';
+        stColor = '#ca8a04';
+      } else if (lv < dM) {
+        pct = 50 + ((lv - wM) / Math.max(0.1, dM - wM)) * 25;
+        stLabel = 'Warning';
+        stColor = '#ea580c';
+      } else {
+        pct = Math.min(97, 75 + ((lv - dM) / Math.max(0.5, dM - wM)) * 22);
+        stLabel = 'Danger';
+        stColor = '#dc2626';
+      }
+      curStageDisp = `${lv.toFixed(2)} m`;
+      normStageDisp = Number.isFinite(nearGauge.normal_m) ? `${nearGauge.normal_m.toFixed(2)} m` : '—';
+      thrDisp = (Number.isFinite(nearGauge.alert_m) && Number.isFinite(nearGauge.danger_m))
+        ? `${nearGauge.alert_m.toFixed(1)} / ${nearGauge.danger_m.toFixed(1)} m`
+        : `${_escShelter(wwName)}`;
+    } else {
+      const d = Math.max(0, shownGroundM);
       if (d < 0.15) {
         pct = 4 + (d / 0.15) * 21;
         stLabel = 'Normal';
@@ -2671,18 +2738,22 @@ function renderSiteVerdict(isFrameTick = false) {
         stLabel = 'Danger';
         stColor = '#dc2626';
       }
-      const lvlTxt = d >= 0.01 ? `${fmtDepth(d, 2)} overbank` : 'In-channel';
+      curStageDisp = d >= 0.05 ? `+${fmtDepth(d, 2)} overbank` : 'In-channel';
+      normStageDisp = 'Bankfull (0.00 m)';
+      thrDisp = _escShelter(wwName);
+    }
+    if (svRiverGaugeEl) {
       svRiverGaugeEl.innerHTML = `
         <div class="sv-rg-head">
-          <span class="sv-rg-label">Channel Level</span>
-          <span class="sv-rg-now" style="color:${stColor}">${stLabel} · ${lvlTxt}</span>
+          <span class="sv-rg-label">${hasLiveGauge ? 'Live River Gauge' : 'Channel Level'}</span>
+          <span class="sv-rg-now" style="color:${stColor}">${stLabel} · ${curStageDisp}</span>
         </div>
         <div class="sv-rg-track" aria-label="River level gauge: ${stLabel}">
           <span class="sv-rg-seg"></span>
           <span class="sv-rg-seg"></span>
           <span class="sv-rg-seg"></span>
           <span class="sv-rg-seg"></span>
-          <span class="sv-rg-ptr" style="left:${pct.toFixed(1)}%" title="Current: ${stLabel} (${lvlTxt})"></span>
+          <span class="sv-rg-ptr" style="left:${pct.toFixed(1)}%" title="Current: ${stLabel} (${curStageDisp})"></span>
         </div>
         <div class="sv-rg-ticks">
           <span>Normal</span>
@@ -2694,24 +2765,43 @@ function renderSiteVerdict(isFrameTick = false) {
       svRiverGaugeEl.classList.remove('hidden');
     }
     $('sv-stats').innerHTML = `
-      <div class="mini-stat"><div class="mini-k">Feature</div><div class="mini-v">${_escShelter(wwName)}</div></div>
-      <div class="mini-stat"><div class="mini-k">Flood Depth</div><div class="mini-v">${cf1DepthM >= cut ? fmtDepth(cf1DepthM, 2) : '< 15 cm'}</div></div>
-      <div class="mini-stat"><div class="mini-k">Peak (5d)</div><div class="mini-v">${cf1PeakM >= cut ? fmtDepth(cf1PeakM, 2) : '< 15 cm'}</div></div>
+      <div class="mini-stat"><div class="mini-k">Current Level</div><div class="mini-v" style="color:${stColor}">${curStageDisp}</div></div>
+      <div class="mini-stat"><div class="mini-k">Normal Level</div><div class="mini-v">${normStageDisp}</div></div>
+      <div class="mini-stat"><div class="mini-k">${hasLiveGauge ? 'Alert / Danger' : 'Channel'}</div><div class="mini-v">${thrDisp}</div></div>
       <div class="mini-stat"><div class="mini-k">${obsRain !== null ? 'Observed Rain' : 'Rainfall'}</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
-      <div class="mini-stat mini-stat-wide"><div class="mini-k">Drivers</div><div class="mini-v">${_escShelter(contribText)}</div></div>
+      <div class="mini-stat mini-stat-wide"><div class="mini-k">${hasLiveGauge ? 'Nearest Gauge' : 'Drivers'}</div><div class="mini-v">${hasLiveGauge ? `${_escShelter(nearGauge.name)} (${nearGauge.distKm.toFixed(1)} km${nearGauge.updated_myt ? ` · ${nearGauge.updated_myt}` : ''})` : _escShelter(contribText)}</div></div>
+    `;
+  } else if (isWaterbody) {
+    if (svActionsEl) svActionsEl.classList.add('hidden');
+    if (svRiverGaugeEl) svRiverGaugeEl.classList.add('hidden');
+    $('sv-stats').innerHTML = `
+      <div class="mini-stat"><div class="mini-k">Feature</div><div class="mini-v">${_escShelter(locCtx.featureName || 'Waterbody')}</div></div>
+      <div class="mini-stat"><div class="mini-k">Status</div><div class="mini-v">Permanent Water</div></div>
+      <div class="mini-stat"><div class="mini-k">${obsRain !== null ? 'Observed Rain' : 'Rainfall'}</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
+      <div class="mini-stat"><div class="mini-k">Role</div><div class="mini-v">Storage / Retention</div></div>
+    `;
+  } else if (isCoastal) {
+    if (svActionsEl) svActionsEl.classList.add('hidden');
+    if (svRiverGaugeEl) svRiverGaugeEl.classList.add('hidden');
+    $('sv-stats').innerHTML = `
+      <div class="mini-stat"><div class="mini-k">Feature</div><div class="mini-v">${_escShelter(locCtx.featureName || 'Coastal Water')}</div></div>
+      <div class="mini-stat"><div class="mini-k">Status</div><div class="mini-v">Tidal / Estuarine</div></div>
+      <div class="mini-stat"><div class="mini-k">${obsRain !== null ? 'Observed Rain' : 'Rainfall'}</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
+      <div class="mini-stat"><div class="mini-k">Advisory</div><div class="mini-v">Monitor tide & surge</div></div>
     `;
   } else {
     if (svActionsEl) svActionsEl.classList.remove('hidden');
     if (svRiverGaugeEl) svRiverGaugeEl.classList.add('hidden');
   }
-  if (locCtx.kind === 'waterway' || locCtx.kind === 'river') {
+  if (isWaterChannel || isWaterbody || isCoastal) {
     // stats already rendered above
   } else if (cf1PeakM >= cut) {
-    const cf1Disp = cf1DepthM >= 0.01 ? fmtDepth(cf1DepthM, 2) : fmtDepth(cf1PeakM, 2);
+    const depthLabel = state.envelopeMode ? 'Peak Depth (5d)' : 'Flood Depth';
+    const cf1Disp = shownGroundM >= 0.01 ? fmtDepth(shownGroundM, 2) : '< 1 cm';
     const s1Txt = (ff1Hit && Number.isFinite(ff1Hit.s1Sat)) ? `${Math.round(ff1Hit.s1Sat * 100)}% (API ${Math.round(ff1Hit.s1ApiMm || 0)} mm)` : statusDisp;
     $('sv-stats').innerHTML = `
-      <div class="mini-stat"><div class="mini-k">Flood Depth</div><div class="mini-v" style="color:${lvl === 'danger' ? '#dc2626' : '#d97706'}">${cf1Disp}</div></div>
-      <div class="mini-stat"><div class="mini-k">Above Floor</div><div class="mini-v">${fmtDepth(cf1NetM, 2)}</div></div>
+      <div class="mini-stat"><div class="mini-k">${depthLabel}</div><div class="mini-v" style="color:${lvl === 'danger' ? '#dc2626' : '#d97706'}">${cf1Disp}</div></div>
+      <div class="mini-stat"><div class="mini-k">Above Floor</div><div class="mini-v">${fmtDepth(shownNetM, 2)}</div></div>
       <div class="mini-stat"><div class="mini-k">${obsRain !== null ? 'Observed Rain' : 'Rainfall'}</div><div class="mini-v">${fmtRain(pointRain, 1)}</div></div>
       <div class="mini-stat"><div class="mini-k">${ff1Hit ? 'Soil Moisture' : 'Status'}</div><div class="mini-v">${s1Txt}</div></div>
       <div class="mini-stat mini-stat-wide"><div class="mini-k">Drivers</div><div class="mini-v">${_escShelter(contribText)}</div></div>
@@ -2739,22 +2829,62 @@ function renderSiteVerdict(isFrameTick = false) {
   }
 }
 
+function findNearestRiverGauge(lon, lat, maxKm = 8.0) {
+  const liveList = Array.isArray(overlayState.waterLevels?.stations) ? overlayState.waterLevels.stations : [];
+  const spots = liveList.length ? liveList : (Array.isArray(state.outlookHotspots) ? state.outlookHotspots : []);
+  let best = null;
+  let bestD = maxKm;
+  const cosL = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  for (const s of spots) {
+    if (!Number.isFinite(s.lat) || !Number.isFinite(s.lon) || s.kind === 'tide') continue;
+    const d = Math.hypot((s.lat - lat) * 111.32, (s.lon - lon) * 111.32 * cosL);
+    if (d <= bestD) {
+      bestD = d;
+      best = { ...s, distKm: d };
+    }
+  }
+  return best;
+}
+
 function classifyPinLocationContext(lon, lat) {
   if (!map) return { kind: 'land', featureName: '' };
   try {
     const pt = map.project([lon, lat]);
-    const feats = map.queryRenderedFeatures([[pt.x - 6, pt.y - 6], [pt.x + 6, pt.y + 6]]);
+    // Scale hit box gently with zoom so low-zoom taps do not grab rivers >1 km away
+    const z = map.getZoom();
+    const rad = z >= 12 ? 14 : (z >= 9.5 ? 9 : 5);
+    const feats = map.queryRenderedFeatures([[pt.x - rad, pt.y - rad], [pt.x + rad, pt.y + rad]]);
+    let waterwayFallback = null;
+    let waterbodyFallback = null;
+    let coastalFallback = null;
     for (const f of feats) {
+      const lid = String(f.layer?.id || '').toLowerCase();
       const sl = String(f.sourceLayer || '').toLowerCase();
       const cls = String(f.properties?.class || '').toLowerCase();
       const nm = String(f.properties?.name || f.properties?.name_en || '').trim();
-      if (sl === 'waterway') {
-        return { kind: cls === 'river' ? 'river' : 'waterway', featureName: nm };
+      if (lid === 'arus-river-line' || lid === 'arus-river-halo') {
+        return { kind: 'river', featureName: nm };
       }
-      if (sl === 'water' && (cls === 'river' || cls === 'canal' || cls === 'stream')) {
-        return { kind: cls === 'river' ? 'river' : 'waterway', featureName: nm };
+      if (sl === 'waterway') {
+        if (cls === 'river' || cls === 'canal') {
+          return { kind: 'river', featureName: nm };
+        }
+        if (!waterwayFallback) waterwayFallback = { kind: 'waterway', featureName: nm };
+      }
+      if (sl === 'water') {
+        if (cls === 'river' || cls === 'canal' || cls === 'stream') {
+          return { kind: 'river', featureName: nm };
+        }
+        if (cls === 'ocean' || cls === 'sea' || cls === 'bay' || cls === 'estuary' || cls === 'tidalflat') {
+          if (!coastalFallback) coastalFallback = { kind: 'coastal', featureName: nm };
+        } else if (cls === 'lake' || cls === 'pond' || cls === 'reservoir' || cls === 'basin') {
+          if (!waterbodyFallback) waterbodyFallback = { kind: 'waterbody', featureName: nm };
+        }
       }
     }
+    if (waterwayFallback) return waterwayFallback;
+    if (waterbodyFallback) return waterbodyFallback;
+    if (coastalFallback) return coastalFallback;
   } catch (_) {}
   return { kind: 'land', featureName: '' };
 }
@@ -10634,27 +10764,13 @@ function paintFf1Canvas(cv, depth2cm, cols, rows, scale = 1.0) {
         }
         if (cnt >= 4) v = (s / cnt) * 0.72;
       }
-      if (v < 0.14) continue;
+      if (v < (state.displayPrefs.depthCutoffM || 0.15)) continue;
       const pi = i * 4;
-      if (v < 0.35) {
-        const t = Math.max(0, (v - 0.14) / 0.21);
-        out[pi] = Math.round(56 - t * 42);
-        out[pi + 1] = Math.round(189 - t * 24);
-        out[pi + 2] = Math.round(248 - t * 15);
-        out[pi + 3] = Math.round(125 + t * 65);
-      } else if (v < 0.80) {
-        const t = (v - 0.35) / 0.45;
-        out[pi] = Math.round(14 + t * 23);
-        out[pi + 1] = Math.round(165 - t * 66);
-        out[pi + 2] = Math.round(233 + t * 2);
-        out[pi + 3] = Math.round(190 + t * 35);
-      } else {
-        const t = Math.min(1.0, (v - 0.80) / 0.80);
-        out[pi] = Math.round(37 + t * 42);
-        out[pi + 1] = Math.round(99 - t * 29);
-        out[pi + 2] = Math.round(235 - t * 6);
-        out[pi + 3] = 228;
-      }
+      const [cr, cg, cb, ca] = colorForDepth(v);
+      out[pi] = cr;
+      out[pi + 1] = cg;
+      out[pi + 2] = cb;
+      out[pi + 3] = Math.round(ca * 0.92);
     }
   }
   ctx.putImageData(img, 0, 0);
@@ -10668,6 +10784,7 @@ function scheduleFf1LazyRedraw() {
     if (overlayState.showFlashFlood) renderFlashFloodOverlay(true);
     if (typeof updateLiveMetrics === 'function') updateLiveMetrics();
     if (typeof refreshAlertsAndBeacons === 'function') refreshAlertsAndBeacons();
+    if (state.verdictTarget && typeof renderSiteVerdict === 'function') renderSiteVerdict(true);
   }, 60);
 }
 
@@ -10914,7 +11031,27 @@ function syncFf1MapLayers(targetMs) {
   }
 }
 
+async function ensureWaterLevelsData() {
+  if (overlayState.waterLevels || overlayState.waterLevelsLoading) return overlayState.waterLevels;
+  overlayState.waterLevelsLoading = true;
+  try {
+    const resp = await fetch(apiUrl('api/v1/live/waterlevels'));
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data && Array.isArray(data.stations)) {
+        overlayState.waterLevels = data;
+      }
+    }
+  } catch (_) {}
+  overlayState.waterLevelsLoading = false;
+  if (overlayState.waterLevels && state.verdictTarget && typeof renderSiteVerdict === 'function') {
+    renderSiteVerdict(true);
+  }
+  return overlayState.waterLevels;
+}
+
 async function ensureRainObsData() {
+  ensureWaterLevelsData();
   if (overlayState.rainObsData || overlayState.rainObsLoading) return overlayState.rainObsData;
   overlayState.rainObsLoading = true;
   try {
