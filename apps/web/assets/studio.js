@@ -1507,15 +1507,17 @@ function colorForDepth(h) {
   return null;
 }
 
-function colorForVelocity(v) {
-  if (v < 0.04) return null;
+function colorForVelocity(v, depthFade = 1.0) {
+  if (v < 0.04 || depthFade <= 0.001) return null;
+  const vFade = Math.min(1, (v - 0.04) / 0.12);
+  const fade = vFade * depthFade;
   const t = Math.min(1, v / 1.4);
   if (t < 0.5) {
     const k = t / 0.5;
-    return [45 - k * 43, 212 - k * 80, 191 + k * 8, 155 + k * 55];
+    return [45 - k * 43, 212 - k * 80, 191 + k * 8, (155 + k * 55) * fade];
   }
   const k = (t - 0.5) / 0.5;
-  return [2 + k * 77, 132 - k * 62, 199 + k * 30, 210 + k * 30];
+  return [2 + k * 77, 132 - k * 62, 199 + k * 30, (210 + k * 30) * fade];
 }
 
 // DEFRA FD2320 Flood Hazard: HR = h * (v + 0.5)
@@ -1605,25 +1607,35 @@ function updateSmoothWaterImage(meta, env, frame) {
       }
 
       let rgba = null;
+      const depthSrc = state.envelopeMode ? env.max_depth_m : frame.depth;
+      const minD = Math.max(0.02, state.displayPrefs.depthCutoffM || 0.08);
       if (state.layer === 'depth') {
-        const src = state.envelopeMode ? env.max_depth_m : frame.depth;
-        const h = sampleBilinear(src, meta.active_mask, cols, rows, fx, fy);
+        const h = sampleBilinear(depthSrc, meta.active_mask, cols, rows, fx, fy);
         if (h !== null) rgba = colorForDepth(h);
       } else if (state.layer === 'velocity') {
-        const src = state.envelopeMode ? env.max_speed_m_s : speedArr;
-        const sp = sampleBilinear(src, meta.active_mask, cols, rows, fx, fy);
-        if (sp !== null) rgba = colorForVelocity(sp);
+        const h = sampleBilinear(depthSrc, meta.active_mask, cols, rows, fx, fy);
+        if (h !== null && h >= minD) {
+          const depthFade = Math.min(1, (h - minD) / Math.max(0.06, minD * 0.6));
+          const src = state.envelopeMode ? env.max_speed_m_s : speedArr;
+          const sp = sampleBilinear(src, meta.active_mask, cols, rows, fx, fy);
+          if (sp !== null) rgba = colorForVelocity(sp, depthFade);
+        }
       } else if (state.layer === 'hazard') {
-        const h = sampleBilinear(frame.depth, meta.active_mask, cols, rows, fx, fy);
-        const sp = sampleBilinear(speedArr, meta.active_mask, cols, rows, fx, fy);
-        const hr = state.envelopeMode
-          ? sampleBilinear(env.max_hazard_m2_s, meta.active_mask, cols, rows, fx, fy)
-          : (h !== null && sp !== null ? h * (sp + 0.5) : null);
-        if (hr !== null) rgba = colorForHazard(hr);
+        const h = sampleBilinear(depthSrc, meta.active_mask, cols, rows, fx, fy);
+        if (h !== null && h >= minD) {
+          const sp = sampleBilinear(speedArr, meta.active_mask, cols, rows, fx, fy);
+          const hr = state.envelopeMode
+            ? sampleBilinear(env.max_hazard_m2_s, meta.active_mask, cols, rows, fx, fy)
+            : (sp !== null ? h * (sp + 0.5) : null);
+          if (hr !== null) rgba = colorForHazard(hr);
+        }
       } else if (state.layer === 'arrival') {
-        const onset = env.onset_time_s[rNearest * cols + cNearest];
-        const maxT = state.frames.length ? (state.frames[state.frames.length - 1].time_s || 360) : 360;
-        rgba = colorForArrival(onset, maxT);
+        const hPeak = sampleBilinear(env.max_depth_m, meta.active_mask, cols, rows, fx, fy);
+        if (hPeak !== null && hPeak >= minD) {
+          const onset = env.onset_time_s[rNearest * cols + cNearest];
+          const maxT = state.frames.length ? (state.frames[state.frames.length - 1].time_s || 360) : 360;
+          rgba = colorForArrival(onset, maxT);
+        }
       } else if (state.layer === 'diff' && state.diffData) {
         const d = sampleBilinear(state.diffData.delta_max_depth_m, meta.active_mask, cols, rows, fx, fy);
         if (d !== null) rgba = colorForDiff(d);
@@ -1752,25 +1764,35 @@ function renderSecondaryLiveOverlays(forceRaster) {
             const cN = Math.min(cols - 1, Math.max(0, Math.round(fx)));
             if (!meta.active_mask[rN * cols + cN]) continue;
             let rgba = null;
+            const depthSrc = state.envelopeMode ? env.max_depth_m : frame.depth;
+            const minD = Math.max(0.02, state.displayPrefs.depthCutoffM || 0.08);
             if (state.layer === 'depth') {
-              const src = state.envelopeMode ? env.max_depth_m : frame.depth;
-              const h = sampleBilinear(src, meta.active_mask, cols, rows, fx, fy);
+              const h = sampleBilinear(depthSrc, meta.active_mask, cols, rows, fx, fy);
               if (h !== null) rgba = colorForDepth(h);
             } else if (state.layer === 'velocity') {
-              const src = state.envelopeMode ? env.max_speed_m_s : speedArr;
-              const sp = sampleBilinear(src, meta.active_mask, cols, rows, fx, fy);
-              if (sp !== null) rgba = colorForVelocity(sp);
+              const h = sampleBilinear(depthSrc, meta.active_mask, cols, rows, fx, fy);
+              if (h !== null && h >= minD) {
+                const depthFade = Math.min(1, (h - minD) / Math.max(0.06, minD * 0.6));
+                const src = state.envelopeMode ? env.max_speed_m_s : speedArr;
+                const sp = sampleBilinear(src, meta.active_mask, cols, rows, fx, fy);
+                if (sp !== null) rgba = colorForVelocity(sp, depthFade);
+              }
             } else if (state.layer === 'hazard') {
-              const h = sampleBilinear(frame.depth, meta.active_mask, cols, rows, fx, fy);
-              const sp = sampleBilinear(speedArr, meta.active_mask, cols, rows, fx, fy);
-              const hr = state.envelopeMode
-                ? sampleBilinear(env.max_hazard_m2_s, meta.active_mask, cols, rows, fx, fy)
-                : (h !== null && sp !== null ? h * (sp + 0.5) : null);
-              if (hr !== null) rgba = colorForHazard(hr);
+              const h = sampleBilinear(depthSrc, meta.active_mask, cols, rows, fx, fy);
+              if (h !== null && h >= minD) {
+                const sp = sampleBilinear(speedArr, meta.active_mask, cols, rows, fx, fy);
+                const hr = state.envelopeMode
+                  ? sampleBilinear(env.max_hazard_m2_s, meta.active_mask, cols, rows, fx, fy)
+                  : (sp !== null ? h * (sp + 0.5) : null);
+                if (hr !== null) rgba = colorForHazard(hr);
+              }
             } else if (state.layer === 'arrival') {
-              const onset = env.onset_time_s[rN * cols + cN];
-              const maxT = ov.frames.length ? (ov.frames[ov.frames.length - 1].time_s || 360) : 360;
-              rgba = colorForArrival(onset, maxT);
+              const hPeak = sampleBilinear(env.max_depth_m, meta.active_mask, cols, rows, fx, fy);
+              if (hPeak !== null && hPeak >= minD) {
+                const onset = env.onset_time_s[rN * cols + cN];
+                const maxT = ov.frames.length ? (ov.frames[ov.frames.length - 1].time_s || 360) : 360;
+                rgba = colorForArrival(onset, maxT);
+              }
             }
             if (rgba) {
               const out = (py * W + px) * 4;
@@ -3211,15 +3233,49 @@ function buildLandImpactCrossSectionSvg({
     ? `<rect x="10" y="${groundY}" width="260" height="8" rx="2" fill="#334155"/><line x1="20" y1="${groundY + 4}" x2="260" y2="${groundY + 4}" stroke="#f8fafc" stroke-width="1.3" stroke-dasharray="10,8"/>`
     : `<rect x="10" y="${groundY}" width="260" height="7" rx="2" fill="#cbd5e1" stroke="#94a3b8" stroke-width="0.8"/>`;
 
+  const buildFloodParticles = (yTopW, yBotW, strokeCol, dotCol, opScale = 1.0) => {
+    const hW = Math.max(0, yBotW - yTopW);
+    if (hW < 4) return '';
+    const rows = Math.max(1, Math.min(4, Math.floor(hW / 14) + 1));
+    let out = '';
+    for (let r = 0; r < rows; r++) {
+      const py = yTopW + ((r + 0.5) / rows) * (hW - 2) + 1;
+      const nSeg = 3 + (r % 2);
+      for (let k = 0; k < nSeg; k++) {
+        const px0 = 20 + ((r * 47 + k * 68) % 210);
+        const segLen = 12 + ((r * 13 + k * 7) % 14);
+        out += `<line x1="${px0}" y1="${py.toFixed(1)}" x2="${Math.min(264, px0 + segLen)}" y2="${py.toFixed(1)}" stroke="${strokeCol}" stroke-width="1.15" stroke-linecap="round" opacity="${(0.55 * opScale).toFixed(2)}"/>`;
+        if (k % 2 === 0 && hW >= 10) {
+          const dx = Math.min(262, px0 + segLen + 5);
+          out += `<circle cx="${dx}" cy="${(py + 0.5).toFixed(1)}" r="1.05" fill="${dotCol}" opacity="${(0.45 * opScale).toFixed(2)}"/>`;
+        }
+      }
+    }
+    return out;
+  };
+
   const waterSvg = isWet
     ? `
       <rect x="10" y="${yWater.toFixed(1)}" width="260" height="${(groundY - yWater).toFixed(1)}" fill="url(#svLandWater)"/>
-      <line x1="10" y1="${yWater.toFixed(1)}" x2="270" y2="${yWater.toFixed(1)}" stroke="${stColor}" stroke-width="2"/>
+      ${buildFloodParticles(yWater + 2, groundY - 1, '#ffffff', stColor, 0.95)}
+      <line x1="10" y1="${(yWater + 1.5).toFixed(1)}" x2="270" y2="${(yWater + 1.5).toFixed(1)}" stroke="#ffffff" stroke-width="1" opacity="0.65"/>
+      <line x1="10" y1="${yWater.toFixed(1)}" x2="270" y2="${yWater.toFixed(1)}" stroke="${stColor}" stroke-width="2.2"/>
     `
     : '';
 
-  const peakLineSvg = (!envelopeMode && dPeak > Math.max(dNow, cut) + 0.05)
-    ? `<line x1="10" y1="${yPeak.toFixed(1)}" x2="270" y2="${yPeak.toFixed(1)}" stroke="#dc2626" stroke-width="1" stroke-dasharray="3,2.5" opacity="0.75"/>`
+  const showPeakLine = !envelopeMode && dPeak > Math.max(dNow, cut) + 0.05;
+  const peakWashSvg = (showPeakLine && !isWet)
+    ? `<rect x="10" y="${yPeak.toFixed(1)}" width="260" height="${(groundY - yPeak).toFixed(1)}" fill="rgba(239,68,68,0.13)"/>
+       ${buildFloodParticles(yPeak + 2, groundY - 1, '#ef4444', '#dc2626', 0.55)}`
+    : '';
+  const peakPillW = 72;
+  const peakPillX = isWet ? 18 : 132;
+  const peakPillY = Math.max(topY + 2, Math.min(groundY - 19, yPeak - 18));
+  const peakLineSvg = showPeakLine
+    ? `${peakWashSvg}
+       <line x1="10" y1="${yPeak.toFixed(1)}" x2="270" y2="${yPeak.toFixed(1)}" stroke="#dc2626" stroke-width="1.7" stroke-dasharray="4.5,3" opacity="0.92"/>
+       <rect x="${peakPillX}" y="${peakPillY.toFixed(1)}" width="${peakPillW}" height="15" rx="7.5" fill="#ffffff" stroke="#dc2626" stroke-width="1.1"/>
+       <text x="${(peakPillX + peakPillW * 0.5).toFixed(1)}" y="${(peakPillY + 10.6).toFixed(1)}" text-anchor="middle" fill="#dc2626" font-size="8.4" font-weight="700">Peak ${fmtDepth(dPeak, 2)}</text>`
     : '';
 
   const unsafeLineSvg = (isRoad && isWet)

@@ -150,12 +150,14 @@ vec4 colorDepth(float h, float cut) {
 
 vec4 colorVelocity(float v) {
   if (v < 0.04) discard;
+  float fade = smoothstep(0.04, 0.16, v);
   float t = clamp(v / 1.4, 0.0, 1.0);
   vec4 c0 = vec4(45.0 / 255.0, 212.0 / 255.0, 191.0 / 255.0, 155.0 / 255.0);
   vec4 c1 = vec4( 2.0 / 255.0, 132.0 / 255.0, 199.0 / 255.0, 210.0 / 255.0);
   vec4 c2 = vec4(79.0 / 255.0,  70.0 / 255.0, 229.0 / 255.0, 240.0 / 255.0);
-  if (t < 0.5) return mix(c0, c1, t * 2.0);
-  return mix(c1, c2, (t - 0.5) * 2.0);
+  vec4 outC = t < 0.5 ? mix(c0, c1, t * 2.0) : mix(c1, c2, (t - 0.5) * 2.0);
+  outC.a *= fade;
+  return outC;
 }
 
 vec4 colorHazard(float hr) {

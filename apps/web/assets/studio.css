@@ -2273,8 +2273,19 @@ input:focus-visible {
   .mob-dot.high { background: #f97316; }
   .mob-dot.danger { background: #dc2626; }
   .focus-chip {
-    top: 98px;
+    top: 60px;
+    padding: 4px 8px;
     font-size: 11px;
+    gap: 4px;
+    max-width: calc(100vw - 210px);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .focus-chip button {
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0 3px;
   }
   .left-stack {
     display: none;
@@ -2296,8 +2307,13 @@ input:focus-visible {
     top: 98px;
     right: 8px;
     left: auto;
-    width: min(260px, calc(100vw - 16px));
+    width: min(224px, calc(100vw - 16px));
+    padding: 10px 11px;
     z-index: 30;
+  }
+  .layer-panel .layer-tabs,
+  .layer-panel .layer-toggles {
+    display: none;
   }
   body.mob-layers-open .layer-panel {
     display: block;
@@ -2347,17 +2363,46 @@ input:focus-visible {
     max-width: none;
   }
   #site-verdict {
-    max-height: 42vh;
+    padding: 10px 12px;
+    max-height: calc(100dvh - 178px);
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
     z-index: 32;
   }
   body.has-forecast-bar #site-verdict {
-    bottom: 132px;
+    bottom: 86px;
+  }
+  #site-verdict .sv-head {
+    margin-bottom: 1px;
+  }
+  #site-verdict .sv-coords {
+    margin-bottom: 4px;
+    font-size: 10.5px;
+  }
+  #site-verdict .sv-xs-head {
+    margin-bottom: 3px;
+  }
+  #site-verdict .sv-xs-svg {
+    max-height: 118px;
+  }
+  #site-verdict .sv-rain-outlook {
+    margin-top: 5px;
+    padding-top: 5px;
+  }
+  #site-verdict .sv-ro-head {
+    margin-bottom: 3px;
+  }
+  #site-verdict .sv-ro-svg {
+    max-height: 54px;
+  }
+  #site-verdict .sv-actions,
+  #site-verdict .sv-ffe {
+    margin-top: 5px;
+    padding-top: 5px;
   }
   #btn-sv-close {
-    min-width: 36px;
-    min-height: 36px;
+    min-width: 30px;
+    min-height: 30px;
   }
   .time-readout {
     min-width: 96px;
