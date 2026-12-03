@@ -11373,7 +11373,111 @@ function classifyFlashFloodLand(lon, lat) {
   return { allowed: false, ffg: 14.0 };
 }
 
+// Unified SOTA tropical Flash Flood Guidance (FFG) tier evaluator.
+// Applies Areal Reduction Factor (ARF = 0.65) for coarse 0.25-deg global NWP vs 1.0 for 5.5 km radar / point gauges.
+function evaluateFlashFloodTier(p1h, p3h, lon, lat, isCoarseGlobal = false) {
+  const land = classifyFlashFloodLand(lon, lat);
+  if (!land.allowed) return null;
+  const arf = isCoarseGlobal ? 0.65 : 1.0;
+  // Terrain multiplier: urban/lowland 1.0x, rural/foothills 1.2x
+  const tMult = land.ffg >= 10.0 ? 1.2 : 1.0;
+  const watch1h = 18.0 * arf * tMult;
+  const watch3h = 40.0 * arf * tMult;
+  const warn1h = 30.0 * arf * tMult;
+  const warn3h = 60.0 * arf * tMult;
+  const ffi = Math.max(p1h / watch1h, p3h / watch3h);
+  if (ffi < 1.0) return null;
+  const isWarn = p1h >= warn1h || p3h >= warn3h;
+  return { ffi, tier: isWarn ? 'warning' : 'watch' };
+}
+
+function detectRegionalRadarAlerts() {
+  const meta = wxAnim.regMeta;
+  if (!map || !meta || !Array.isArray(meta.bounds) || meta.bounds.length !== 4) return null;
+  const br = pickRegionalStepBracket(meta);
+  if (!br || br.tw < 0.25) return null;
+  const tex0 = wxAnim.regStepCache?.get(br.s0);
+  const tex1 = br.s1 !== br.s0 ? wxAnim.regStepCache?.get(br.s1) : tex0;
+  const texA = tex0 || tex1;
+  if (!texA) return null;
+
+  const [rw, rs, re, rn] = meta.bounds;
+  const tw = texA.width, th = texA.height;
+  const maxMm = Number(meta.max_mm_hr || 60.0);
+  const b = map.getBounds();
+  const minLat = Math.max(rs, b.getSouth() - 0.25);
+  const maxLat = Math.min(rn, b.getNorth() + 0.25);
+  const minLon = Math.max(rw, b.getWest() - 0.25);
+  const maxLon = Math.min(re, b.getEast() + 0.25);
+  if (minLat >= maxLat || minLon >= maxLon) return [];
+
+  const rStart = Math.max(0, Math.floor(((rn - maxLat) / (rn - rs)) * th));
+  const rEnd = Math.min(th - 1, Math.ceil(((rn - minLat) / (rn - rs)) * th));
+  const cStart = Math.max(0, Math.floor(((minLon - rw) / (re - rw)) * tw));
+  const cEnd = Math.min(tw - 1, Math.ceil(((maxLon - rw) / (re - rw)) * tw));
+  const blend = Boolean(tex0 && tex1 && tex0 !== tex1 && br.alpha > 0.001);
+
+  const hits = [];
+  // Stride 2 (~11 km) keeps scan < 1 ms while catching every >= 10 km convective storm cell
+  for (let r = rStart; r <= rEnd; r += 2) {
+    const lat = rn - ((r + 0.5) / th) * (rn - rs);
+    for (let c = cStart; c <= cEnd; c += 2) {
+      const pi = (r * tw + c) * 4;
+      const f0 = texA.data[pi] / 255.0;
+      let p1h = f0 * f0 * maxMm;
+      if (blend) {
+        const fa = tex0.data[pi] / 255.0;
+        const fb = tex1.data[pi] / 255.0;
+        p1h = (fa * fa * (1 - br.alpha) + fb * fb * br.alpha) * maxMm;
+      }
+      if (p1h < 16.0) continue;
+      const lon = rw + ((c + 0.5) / tw) * (re - rw);
+      const ev = evaluateFlashFloodTier(p1h, p1h * 1.8, lon, lat, false);
+      if (!ev) continue;
+      hits.push({ lat, lon, p1h, p3h: p1h * 1.8, ffi: ev.ffi, tier: ev.tier });
+    }
+  }
+  if (!hits.length) return [];
+  hits.sort((a, b) => b.ffi - a.ffi);
+  const used = new Uint8Array(hits.length);
+  const alerts = [];
+  for (let i = 0; i < hits.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const seed = hits[i];
+    const cosLat = Math.max(0.2, Math.cos(seed.lat * Math.PI / 180));
+    let cnt = 1, maxDistKm = 0, peakFfi = seed.ffi, peakMmHr = seed.p1h, peakP3h = seed.p3h, tier = seed.tier;
+    for (let j = i + 1; j < hits.length; j++) {
+      if (used[j]) continue;
+      const dKm = Math.hypot((hits[j].lat - seed.lat) * 111.32, (hits[j].lon - seed.lon) * 111.32 * cosLat);
+      if (dKm <= 18.0) {
+        used[j] = 1;
+        cnt++;
+        if (dKm > maxDistKm) maxDistKm = dKm;
+        if (hits[j].ffi > peakFfi) peakFfi = hits[j].ffi;
+        if (hits[j].p1h > peakMmHr) peakMmHr = hits[j].p1h;
+        if (hits[j].p3h > peakP3h) peakP3h = hits[j].p3h;
+        if (hits[j].tier === 'warning') tier = 'warning';
+      }
+    }
+    if (cnt < 2 && peakMmHr < 26.0) continue;
+    alerts.push({
+      lat: seed.lat,
+      lon: seed.lon,
+      source: 'radar-5km',
+      peakFfi,
+      peakMmHr,
+      peakP3h,
+      radiusKm: Math.max(10, Math.min(28, maxDistKm + 9)),
+      tier,
+    });
+  }
+  return alerts.slice(0, 12);
+}
+
 function detectFlashFloodAlerts(tex, tex1, texPrev, texNext, alpha, tpMax) {
+  const regAlerts = detectRegionalRadarAlerts();
+  if (regAlerts !== null) return regAlerts;
   if (!map || !tex) return [];
   const tw = tex.width;
   const th = tex.height;
@@ -11422,18 +11526,15 @@ function detectFlashFloodAlerts(tex, tex1, texPrev, texNext, alpha, tpMax) {
         const fn = tdNext[bi] / 255.0;
         p3h = ((fp * fp + fn * fn) * tpMax) / 3.0 + p0;
       }
-      const rawFfi = Math.max(p1h, 0.55 * p3h) / 8.0;
-      if (rawFfi >= 0.8) {
+      if (p1h >= 10.0 || p3h >= 22.0) {
         const lat = 90.0 - (r / (th - 1)) * 180.0;
         let lon = (c / tw) * 360.0 - 180.0;
         while (lon < minLon - 180) lon += 360;
         while (lon > maxLon + 180) lon -= 360;
-        const land = classifyFlashFloodLand(lon, lat);
-        if (!land.allowed) continue;
-        const ffi = Math.max(p1h, 0.55 * p3h) / land.ffg;
-        if (ffi >= 0.8) {
+        const ev = evaluateFlashFloodTier(p1h, p3h, lon, lat, true);
+        if (ev) {
           const gi = gRow + dc;
-          ffiGrid[gi] = ffi;
+          ffiGrid[gi] = ev.ffi;
           p1Grid[gi] = p1h;
           p3Grid[gi] = p3h;
           active[gi] = 1;
@@ -12117,17 +12218,17 @@ function detectObservedFlashFloodAlerts(targetMs) {
     if (lat < minLat || lat > maxLat || lon < minLon || lon > maxLon) continue;
     const p1h = Number(hu[kCur] || 0);
     const p3h = Number(hu[kPrev2] || 0) + Number(hu[kPrev] || 0) + p1h;
-    if (p1h < 15.0 && p3h < 35.0) continue;
-    const ffi = Math.max(p1h / 25.0, p3h / 45.0);
-    if (ffi < 0.6) continue;
+    if (p1h < 18.0 && p3h < 40.0) continue;
+    const ev = evaluateFlashFloodTier(p1h, p3h, lon, lat, false);
+    if (!ev) continue;
     hits.push({
       lat,
       lon,
       name: String(p.name || '').trim(),
       p1h,
       p3h,
-      ffi,
-      tier: (p1h >= 30.0 || p3h >= 55.0 || ffi >= 1.2) ? 'warning' : 'watch',
+      ffi: ev.ffi,
+      tier: ev.tier,
     });
   }
   if (!anyHourMatch) return null;
