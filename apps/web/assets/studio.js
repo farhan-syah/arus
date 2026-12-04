@@ -7775,6 +7775,9 @@ function wireUi() {
       }
     };
     let dragging = false;
+    let segPointerDown = false;
+    let segStartX = 0;
+    let suppressNextSegClick = false;
     const startDrag = (e) => {
       e.preventDefault();
       dragging = true;
@@ -7782,22 +7785,47 @@ function wireUi() {
       scrubForecast(e);
     };
     const moveDrag = (e) => {
+      if (segPointerDown && !dragging && Math.abs(e.clientX - segStartX) >= 6) {
+        dragging = true;
+        suppressNextSegClick = true;
+      }
       if (!dragging) return;
       e.preventDefault();
       scrubForecast(e);
     };
-    const endDrag = () => { dragging = false; };
+    const endDrag = () => {
+      dragging = false;
+      segPointerDown = false;
+    };
     for (const target of [$('fb-track'), $('fb-callout')].filter(Boolean)) {
       target.addEventListener('pointerdown', startDrag);
       target.addEventListener('pointermove', moveDrag);
       target.addEventListener('pointerup', endDrag);
       target.addEventListener('pointercancel', endDrag);
     }
+    if ($('fb-segments')) {
+      const segs = $('fb-segments');
+      segs.addEventListener('pointerdown', (e) => {
+        segPointerDown = true;
+        segStartX = e.clientX;
+        suppressNextSegClick = false;
+        try { segs.setPointerCapture(e.pointerId); } catch (_) {}
+      });
+      segs.addEventListener('pointermove', moveDrag);
+      segs.addEventListener('pointerup', endDrag);
+      segs.addEventListener('pointercancel', endDrag);
+    }
     window.addEventListener('pointermove', moveDrag);
     window.addEventListener('pointerup', endDrag);
+    window._fbSuppressClick = () => {
+      if (!suppressNextSegClick) return false;
+      suppressNextSegClick = false;
+      return true;
+    };
   }
   if ($('fb-segments')) {
     $('fb-segments').addEventListener('click', (e) => {
+      if (window._fbSuppressClick && window._fbSuppressClick()) return;
       const seg = e.target.closest('.fb-seg');
       if (!seg || !state.frames.length) return;
       const all = Array.from(document.querySelectorAll('#fb-segments .fb-seg'));
