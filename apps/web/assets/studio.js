@@ -12051,6 +12051,203 @@ function detectFlashFloodAlerts(tex, tex1, texPrev, texNext, alpha, tpMax) {
   return alerts.slice(0, 12);
 }
 
+function cleanFlashFloodPlaceName(raw) {
+  return String(raw || '')
+    .replace(/\s*\((?:RHN|F1|F2|F3|JPS|GSM|RF)\)\s*/gi, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+,/g, ',')
+    .trim();
+}
+
+function buildFlashFloodPopupHtml(a) {
+  const isWarn = a.tier === 'warning';
+  const accent = isWarn ? '#dc2626' : '#d97706';
+  const softBg = isWarn ? '#fef2f2' : '#fffbeb';
+  const softBdr = isWarn ? '#fecaca' : '#fde68a';
+  const title = isWarn ? 'Flash Flood Warning' : 'Flash Flood Watch';
+  const srcTag = a.source === 'obs' ? 'Observed Gauge' : (a.source === 'radar-5km' ? 'Radar Nowcast' : 'Forecast Rain');
+  const place = cleanFlashFloodPlaceName(a.label) || `${a.lat.toFixed(3)}°, ${a.lon.toFixed(3)}°`;
+  const activeMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : Date.now();
+  const fmtClock = (ms) => {
+    const d = new Date(ms);
+    let h = d.getHours();
+    const m = d.getMinutes();
+    const ap = h >= 12 ? 'PM' : 'AM';
+    h = h % 12 || 12;
+    return m === 0 ? `${h} ${ap}` : `${h}:${String(m).padStart(2, '0')} ${ap}`;
+  };
+  const validShort = fmtClock(activeMs);
+
+  // 1. Intensity gauge (0..55 mm/h scale with Watch @ 18, Warning @ 30)
+  const peakMm = Number(a.peakMmHr || 0);
+  const pct = Math.max(4, Math.min(97, (peakMm / 55.0) * 100));
+  const intensityLabel = peakMm >= 45 ? 'Extreme Cloudburst' : (peakMm >= 30 ? 'Severe Downpour' : (peakMm >= 18 ? 'Heavy Convective Rain' : 'Sustained Rain'));
+
+  // 2. Build 7-hour storm timeline (-1h .. +5h around active frame) from serverAlerts + loaded caches
+  const slots = [];
+  const cosLat = Math.max(0.2, Math.cos(a.lat * Math.PI / 180));
+  const matchKm = Math.max(28, (a.radiusKm || 16) * 1.6);
+  const srvFrames = overlayState.serverAlerts?.frames || [];
+  const regMeta = wxAnim.regMeta;
+  const regIssuedMs = regMeta?.issued_utc ? Date.parse(regMeta.issued_utc) : NaN;
+  const regBounds = Array.isArray(regMeta?.bounds) && regMeta.bounds.length === 4 ? regMeta.bounds : null;
+  const regMaxMm = Number(regMeta?.max_mm_hr || 60.0);
+
+  const sampleRegStepAt = (stepMin) => {
+    const tex = wxAnim.regStepCache?.get(stepMin);
+    if (!tex || !regBounds) return null;
+    const [rw, rs, re, rn] = regBounds;
+    if (a.lon < rw || a.lon > re || a.lat < rs || a.lat > rn) return null;
+    const c = Math.max(0, Math.min(tex.width - 1, Math.floor(((a.lon - rw) / (re - rw)) * tex.width)));
+    const r = Math.max(0, Math.min(tex.height - 1, Math.floor(((rn - a.lat) / (rn - rs)) * tex.height)));
+    // Local 3x3 max around storm centroid (~16 km)
+    let mx = 0;
+    for (let dr = -1; dr <= 1; dr++) {
+      const rr = Math.max(0, Math.min(tex.height - 1, r + dr));
+      for (let dc = -1; dc <= 1; dc++) {
+        const cc = Math.max(0, Math.min(tex.width - 1, c + dc));
+        const b = tex.data[(rr * tex.width + cc) * 4];
+        if (b > mx) mx = b;
+      }
+    }
+    const f = mx / 255.0;
+    return f * f * regMaxMm;
+  };
+
+  for (let off = -1; off <= 5; off++) {
+    const tMs = activeMs + off * 3600_000;
+    let mm = off === 0 ? peakMm : 0;
+    // Match nearest server alert frame within 35 min
+    if (off !== 0 && srvFrames.length) {
+      let bestFr = null, bestDt = 35 * 60_000;
+      for (const fr of srvFrames) {
+        const dt = Math.abs((fr.valid_ms || 0) - tMs);
+        if (dt < bestDt) { bestDt = dt; bestFr = fr; }
+      }
+      if (bestFr && Array.isArray(bestFr.alerts)) {
+        for (const al of bestFr.alerts) {
+          const dKm = Math.hypot((al.lat - a.lat) * 111.32, (al.lon - a.lon) * 111.32 * cosLat);
+          if (dKm <= matchKm && Number(al.peak_mm_hr || 0) > mm) {
+            mm = Number(al.peak_mm_hr || 0);
+          }
+        }
+      }
+    }
+    // Also check cached regional radar textures for sub-threshold rain rates
+    if (off !== 0 && Number.isFinite(regIssuedMs) && Array.isArray(regMeta?.steps_min)) {
+      const wantMin = (tMs - regIssuedMs) / 60_000;
+      let bestSm = null, bestDiff = 35;
+      for (const sm of regMeta.steps_min) {
+        const diff = Math.abs(sm - wantMin);
+        if (diff < bestDiff) { bestDiff = diff; bestSm = sm; }
+      }
+      if (bestSm !== null) {
+        const rMm = sampleRegStepAt(bestSm);
+        if (rMm !== null && rMm > mm) mm = rMm;
+      }
+    }
+    slots.push({ off, tMs, mm });
+  }
+
+  // Trend summary from slots
+  const curMm = slots[1].mm;
+  const futurePeak = slots.slice(2).reduce((best, s) => (s.mm > best.mm ? s : best), { off: 0, tMs: activeMs, mm: 0 });
+  let trendText = 'Easing';
+  let trendColor = '#0284c7';
+  if (futurePeak.mm > curMm * 1.12 && futurePeak.mm >= 18) {
+    trendText = `Peaks ${fmtClock(futurePeak.tMs)}`;
+    trendColor = '#dc2626';
+  } else if (futurePeak.mm >= curMm * 0.80 && futurePeak.mm >= 18) {
+    trendText = 'Sustained';
+    trendColor = '#d97706';
+  } else if (curMm >= 18) {
+    trendText = `Peaks ${validShort}`;
+    trendColor = accent;
+  }
+
+  // Inline SVG 7-bar storm histogram
+  const W = 264, H = 68, padL = 6, padR = 6, topY = 12, baseY = 50, chartH = baseY - topY;
+  const maxScale = Math.max(36, ...slots.map((s) => s.mm * 1.15));
+  const slotW = (W - padL - padR) / slots.length;
+  const barW = Math.min(24, slotW * 0.62);
+  const yWatch = baseY - Math.min(chartH, (18 / maxScale) * chartH);
+  const yWarn = baseY - Math.min(chartH, (30 / maxScale) * chartH);
+  const barFill = (mm) => (mm >= 30 ? '#dc2626' : (mm >= 18 ? '#f59e0b' : (mm >= 6 ? '#0284c7' : '#94a3b8')));
+
+  let barsSvg = '';
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    const x = padL + i * slotW + (slotW - barW) * 0.5;
+    const bh = s.mm >= 0.5 ? Math.max(3, (s.mm / maxScale) * chartH) : 2;
+    const y = baseY - bh;
+    const op = s.off < 0 ? ' opacity="0.55"' : '';
+    const activeRing = s.off === 0 ? ' stroke="#0f172a" stroke-width="1.2"' : '';
+    const cx = x + barW * 0.5;
+    barsSvg += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${barFill(s.mm)}"${op}${activeRing}><title>${fmtClock(s.tMs)}: ${s.mm.toFixed(1)} mm/hr</title></rect>`;
+    if (s.mm >= 10 || s.off === 0) {
+      const ly = Math.max(9.5, y - 2.5);
+      barsSvg += `<text x="${cx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" font-size="8.5" font-weight="${s.off === 0 ? '700' : '600'}" fill="${s.off === 0 ? '#0f172a' : '#475569'}">${Math.round(s.mm)}</text>`;
+    }
+    const tick = s.off === 0 ? 'NOW' : (s.off < 0 ? `${s.off}h` : `+${s.off}h`);
+    barsSvg += `<text x="${cx.toFixed(1)}" y="${H - 3}" text-anchor="middle" font-size="8.5" font-weight="${s.off === 0 ? '700' : '500'}" fill="${s.off === 0 ? '#0f172a' : '#64748b'}">${tick}</text>`;
+  }
+
+  return `
+    <div style="font-family:Inter,system-ui,sans-serif;width:276px;color:#0f172a;margin:-4px -2px -2px;">
+      <div style="height:3px;background:${accent};border-radius:3px 3px 0 0;margin:-8px -10px 8px;"></div>
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:4px;">
+        <div style="min-width:0;">
+          <div style="display:flex;align-items:center;gap:5px;">
+            <span style="font-size:13px;font-weight:700;color:${accent};letter-spacing:-0.01em;">⚡ ${title}</span>
+          </div>
+          <div style="font-size:11px;color:#475569;margin-top:2px;line-height:1.35;">${_escShelter(place)} · ~${Math.round(a.radiusKm)} km zone</div>
+        </div>
+        <span style="flex-shrink:0;font-size:9.5px;font-weight:600;color:#334155;background:#f1f5f9;border:1px solid #e2e8f0;padding:2px 7px;border-radius:999px;white-space:nowrap;">${srcTag}</span>
+      </div>
+
+      <div style="background:${softBg};border:1px solid ${softBdr};border-radius:8px;padding:7px 9px;margin:8px 0;">
+        <div style="display:flex;align-items:center;justify-content:space-between;font-size:10.5px;margin-bottom:5px;">
+          <span style="font-weight:600;color:#1e293b;">${intensityLabel}</span>
+          <span style="font-size:9.5px;font-weight:600;color:#64748b;background:#ffffff;border:1px solid #e2e8f0;padding:0.5px 5px;border-radius:999px;">FFI ${a.peakFfi.toFixed(2)}</span>
+        </div>
+        <div style="position:relative;height:7px;border-radius:999px;background:linear-gradient(90deg,#38bdf8 0%,#0284c7 30%,#f59e0b 33%,#f59e0b 54%,#dc2626 55%,#7f1d1d 100%);">
+          <div style="position:absolute;top:50%;left:${pct.toFixed(1)}%;transform:translate(-50%,-50%);width:11px;height:11px;border-radius:50%;background:#ffffff;border:2.5px solid ${accent};box-shadow:0 1px 3px rgba(15,23,42,0.35);"></div>
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:8.5px;color:#64748b;margin-top:3px;">
+          <span>0</span><span>Watch 18</span><span>Warn 30</span><span>55+ mm/h</span>
+        </div>
+      </div>
+
+      <div style="border:1px solid #e2e8f0;border-radius:8px;padding:6px 6px 2px;background:#ffffff;margin-bottom:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:0 2px 3px;">
+          <span style="font-size:10px;font-weight:600;color:#334155;">Storm Intensity Timeline (mm/hr)</span>
+          <span style="font-size:9.5px;font-weight:600;color:${trendColor};">${trendText}</span>
+        </div>
+        <svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" style="display:block;" role="img" aria-label="6-hour storm intensity histogram">
+          <line x1="${padL}" y1="${yWatch.toFixed(1)}" x2="${W - padR}" y2="${yWatch.toFixed(1)}" stroke="#f59e0b" stroke-width="0.9" stroke-dasharray="3 2.5" opacity="0.65"/>
+          <line x1="${padL}" y1="${yWarn.toFixed(1)}" x2="${W - padR}" y2="${yWarn.toFixed(1)}" stroke="#dc2626" stroke-width="0.9" stroke-dasharray="3 2.5" opacity="0.55"/>
+          <line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="#cbd5e1" stroke-width="1"/>
+          ${barsSvg}
+        </svg>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;">
+        <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:7px;padding:5px 6px;text-align:center;">
+          <div style="font-size:9px;color:#64748b;text-transform:uppercase;letter-spacing:0.03em;">Peak Rate</div>
+          <div style="font-size:12px;font-weight:700;color:#0f172a;white-space:nowrap;">${fmtRain(a.peakMmHr, 1)}</div>
+        </div>
+        <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:7px;padding:5px 6px;text-align:center;">
+          <div style="font-size:9px;color:#64748b;text-transform:uppercase;letter-spacing:0.03em;">3h Total</div>
+          <div style="font-size:12px;font-weight:700;color:#0f172a;white-space:nowrap;">${a.peakP3h.toFixed(0)} mm</div>
+        </div>
+        <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:7px;padding:5px 6px;text-align:center;">
+          <div style="font-size:9px;color:#64748b;text-transform:uppercase;letter-spacing:0.03em;">Valid</div>
+          <div style="font-size:12px;font-weight:700;color:#0f172a;white-space:nowrap;">${_escShelter(validShort)}</div>
+        </div>
+      </div>
+    </div>`;
+}
+
 function renderFlashFloodMarkers(alerts) {
   const sig = alerts.map((a) => `${a.tier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}:${a.peakFfi.toFixed(1)}`).join('|');
   if (sig === overlayState.ffrMarkerKey) return;
@@ -12071,33 +12268,9 @@ function renderFlashFloodMarkers(alerts) {
       if (overlayState.activeFfrPopup) {
         try { overlayState.activeFfrPopup.remove(); } catch (_) {}
       }
-      const validText = $('fb-callout')?.textContent?.trim() || $('time-readout')?.textContent?.trim() || 'Current';
-      const color = a.tier === 'warning' ? '#dc2626' : '#d97706';
-      const title = a.tier === 'warning' ? 'Flash Flood Warning' : 'Flash Flood Watch';
-      const srcTag = a.source === 'obs' ? 'Observed Gauge' : (a.source === 'radar-5km' ? 'Radar Nowcast' : 'Forecast Rain');
-      const locLine = a.label
-        ? `${_escShelter(a.label)} · ~${Math.round(a.radiusKm)} km radius`
-        : `${a.lat.toFixed(3)}°, ${a.lon.toFixed(3)}° · ~${Math.round(a.radiusKm)} km radius`;
-      const html = `
-        <div style="font-family:Inter,sans-serif;font-size:12px;line-height:1.45;min-width:215px;max-width:270px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:3px;">
-            <span style="font-weight:700;color:${color};">⚡ ${title}</span>
-            <span style="font-size:10px;font-weight:600;color:#475569;background:#f1f5f9;padding:1px 6px;border-radius:999px;">${srcTag}</span>
-          </div>
-          <div style="font-size:11px;color:#475569;margin-bottom:6px;">${locLine}</div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;font-size:11.5px;">
-            <div><span style="color:#64748b;">Peak Rate:</span> <strong>${fmtRain(a.peakMmHr, 1)}</strong></div>
-            <div><span style="color:#64748b;">3h Total:</span> <strong>${a.peakP3h.toFixed(0)} mm</strong></div>
-            <div><span style="color:#64748b;">FFI:</span> <strong>${a.peakFfi.toFixed(2)}</strong></div>
-            <div><span style="color:#64748b;">Valid:</span> <strong>${_escShelter(validText)}</strong></div>
-          </div>
-          <div style="margin-top:6px;padding-top:5px;border-top:1px solid #e2e8f0;font-size:10.5px;color:#64748b;">
-            Convective flash-flood risk. Avoid underpasses, low-lying roads, and drainage channels.
-          </div>
-        </div>`;
-      overlayState.activeFfrPopup = new maplibregl.Popup({ offset: 14, closeButton: true, maxWidth: '280px' })
+      overlayState.activeFfrPopup = new maplibregl.Popup({ offset: 14, closeButton: true, maxWidth: '310px' })
         .setLngLat([a.lon, a.lat])
-        .setHTML(html)
+        .setHTML(buildFlashFloodPopupHtml(a))
         .addTo(map);
     });
 
