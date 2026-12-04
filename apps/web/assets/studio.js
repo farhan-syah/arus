@@ -3531,6 +3531,10 @@ function buildRainOutlook24hHtml(lon, lat, frameEpochMs, currentRainMmHr) {
     regPts.sort((a, b) => a.ms - b.ms);
   }
   const sampleAtEpoch = (epochMs) => {
+    if (typeof sampleObservedRainAt === 'function' && epochMs <= getClockNowMs() + 1800_000) {
+      const obs = sampleObservedRainAt(lon, lat, epochMs);
+      if (obs !== null && Number.isFinite(obs)) return Math.max(0, obs);
+    }
     const leadH = Math.round((epochMs - runMs) / 3600_000);
     const hasGlobal = stepKeys.length && leadH >= stepKeys[0] && leadH <= stepKeys[stepKeys.length - 1];
     const gMm = hasGlobal ? sampleGlobal(leadH) : null;
@@ -3552,10 +3556,6 @@ function buildRainOutlook24hHtml(lon, lat, frameEpochMs, currentRainMmHr) {
         }
       }
     }
-    if (typeof sampleObservedRainAt === 'function' && epochMs <= getClockNowMs()) {
-      const obs = sampleObservedRainAt(lon, lat, epochMs);
-      if (obs !== null && Number.isFinite(obs)) return Math.max(0, obs);
-    }
     return gMm !== null ? gMm : 0;
   };
 
@@ -3564,10 +3564,7 @@ function buildRainOutlook24hHtml(lon, lat, frameEpochMs, currentRainMmHr) {
   const bars = [];
   for (let off = -12; off <= 12; off++) {
     const epochMs = t0Ms + off * 3600_000;
-    let mm = sampleAtEpoch(epochMs);
-    if (off === 0 && Number.isFinite(currentRainMmHr) && currentRainMmHr >= 0) {
-      mm = currentRainMmHr;
-    }
+    const mm = sampleAtEpoch(epochMs);
     bars.push({ idx: off + 12, off, epochMs, mm });
   }
 
