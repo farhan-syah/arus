@@ -383,6 +383,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/live/waterbody", get(get_live_waterbody))
         .route("/api/v1/live/river-channels", get(get_live_river_channels))
         .route("/api/v1/live/ff1", get(get_live_ff1))
+        .route("/api/v1/live/alerts", get(get_live_alerts))
         .route("/api/v1/weather/global/meta", get(get_weather_global_meta))
         .route("/api/v1/weather/global/{step}", get(get_weather_global_step))
         .route("/api/v1/weather/regional/meta", get(get_weather_regional_meta))
@@ -1423,6 +1424,25 @@ async fn get_boundaries(State(state): State<ApiState>) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn live_f1_basin_allowed(basin: &str) -> bool {
+    if !env_flag_enabled("ARUS_HIDE_LIVE_F1") {
+        return true;
+    }
+    if let Ok(allow) = std::env::var("ARUS_LIVE_F1_ALLOWLIST") {
+        return allow
+            .split(',')
+            .map(str::trim)
+            .any(|item| !item.is_empty() && item == basin);
+    }
+    false
+}
+
 async fn list_live_basins(State(state): State<ApiState>) -> Response {
     let Some(dir) = state.context_dir.clone() else {
         return Json(serde_json::json!({ "basins": [], "meta": [] })).into_response();
@@ -1435,6 +1455,7 @@ async fn list_live_basins(State(state): State<ApiState>) -> Response {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str()
                     && context::validate_basin_id(name).is_ok()
+                    && live_f1_basin_allowed(name)
                     && entry.path().join("grid.json").is_file()
                     && entry.path().join("frames.bin").is_file()
                 {
@@ -1570,6 +1591,9 @@ async fn get_live_rain_obs(State(state): State<ApiState>) -> Response {
 }
 
 async fn get_live_ff1(State(state): State<ApiState>) -> Response {
+    if env_flag_enabled("ARUS_HIDE_LIVE_FF1") {
+        return Json(serde_json::json!({ "patches": [] })).into_response();
+    }
     let Some(dir) = state.context_dir.clone() else {
         return Json(serde_json::json!({ "patches": [] })).into_response();
     };
@@ -1594,6 +1618,63 @@ async fn get_live_ff1(State(state): State<ApiState>) -> Response {
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "public, max-age=120")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn get_live_alerts(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let Some(dir) = state.context_dir.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let found = tokio::task::spawn_blocking(move || {
+        let mut path = dir.join("alerts-live.json");
+        if !path.is_file() {
+            if let Some(parent) = dir.parent() {
+                path = parent.join("data").join("alerts-live.json");
+            }
+        }
+        if !path.is_file() {
+            return None;
+        }
+        let meta = std::fs::metadata(&path).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        let etag = format!("W/\"{:x}-{:x}-{:x}\"", meta.len(), mtime.0, mtime.1);
+        let bytes = std::fs::read(&path).ok()?;
+        Some((etag, bytes))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((etag, body)) = found else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
+        if inm == etag {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, etag)
+                .header(header::CACHE_CONTROL, "public, max-age=60")
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+        }
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "public, max-age=60")
         .body(Body::from(body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -2389,6 +2470,9 @@ async fn get_live_basin_grid(
     Path(basin): Path<String>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     crate::context::validate_basin_id(&basin).map_err(|e| map_sim_error((400, e)))?;
+    if !live_f1_basin_allowed(&basin) {
+        return Err(not_found(format!("live grid for basin {basin} is disabled")));
+    }
     let Some(dir) = state.context_dir.clone() else {
         return Err(not_found("no live context directory configured".to_owned()));
     };
@@ -2409,6 +2493,9 @@ async fn get_live_basin_frames_bin(
     Path(basin): Path<String>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     crate::context::validate_basin_id(&basin).map_err(|e| map_sim_error((400, e)))?;
+    if !live_f1_basin_allowed(&basin) {
+        return Err(not_found(format!("live frames for basin {basin} are disabled")));
+    }
     let Some(dir) = state.context_dir.clone() else {
         return Err(not_found("no live context directory configured".to_owned()));
     };
