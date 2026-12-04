@@ -3545,8 +3545,9 @@ function buildRainOutlook24hHtml(lon, lat, frameEpochMs, currentRainMmHr) {
           if (d < bestD) { bestD = d; best = regPts[i]; }
         }
         if (bestD <= 3600_000) {
-          // Full regional weight for past/now (<= 0m), smooth blend to global by +180m
-          const wReg = best.sm <= 0 ? 1.0 : Math.max(0, Math.min(1, 1 - best.sm / 180));
+          // Full regional weight for past/now (<= 0m), smooth blend to global across actual regional horizon
+          const maxRegMin = Math.max(180, regPts[regPts.length - 1].sm || 180);
+          const wReg = best.sm <= 0 ? 1.0 : Math.max(0, Math.min(1, 1 - best.sm / maxRegMin));
           return best.mm * wReg + (gMm !== null ? gMm : 0) * (1 - wReg);
         }
       }
@@ -11420,20 +11421,29 @@ function startWindLoop() {
   wxAnim.rafId = requestAnimationFrame(step);
 }
 
-async function ensureRegionalWeatherMeta() {
-  if (wxAnim.regMeta !== undefined || wxAnim.regMetaLoading) return wxAnim.regMeta;
+async function ensureRegionalWeatherMeta(forceRefresh = false) {
+  if (wxAnim.regMetaLoading) return wxAnim.regMeta;
+  const ageMs = Date.now() - (wxAnim.regMetaFetchedMs || 0);
+  if (!forceRefresh && wxAnim.regMeta !== undefined && ageMs < 300_000) return wxAnim.regMeta;
   wxAnim.regMetaLoading = true;
   if (!wxAnim.regStepCache) wxAnim.regStepCache = new Map();
   if (!wxAnim.regStepLoading) wxAnim.regStepLoading = new Set();
   try {
     const resp = await fetch(apiUrl('api/v1/weather/regional/meta'));
     if (resp.ok) {
-      wxAnim.regMeta = await resp.json();
-    } else {
+      const nextMeta = await resp.json();
+      const prevIssued = wxAnim.regMeta?.issued_utc || '';
+      wxAnim.regMeta = nextMeta;
+      wxAnim.regMetaFetchedMs = Date.now();
+      if (prevIssued && nextMeta?.issued_utc && nextMeta.issued_utc !== prevIssued) {
+        wxAnim.regStepCache.clear();
+        wxAnim.regStepLoading.clear();
+      }
+    } else if (wxAnim.regMeta === undefined) {
       wxAnim.regMeta = null;
     }
   } catch (_) {
-    wxAnim.regMeta = null;
+    if (wxAnim.regMeta === undefined) wxAnim.regMeta = null;
   }
   wxAnim.regMetaLoading = false;
   if (wxAnim.regMeta) {
@@ -11443,6 +11453,7 @@ async function ensureRegionalWeatherMeta() {
       if (br.s1 !== br.s0 && !wxAnim.regStepCache.has(br.s1)) ensureRegionalWeatherStep(br.s1);
     }
     if (overlayState.showWeather) renderWeatherOverlay(true);
+    else if (overlayState.showFlashFlood) renderFlashFloodOverlay(true);
     if (state.verdictTarget && typeof renderSiteVerdict === 'function') renderSiteVerdict(true);
   }
   return wxAnim.regMeta;
@@ -12052,9 +12063,8 @@ function renderFlashFloodMarkers(alerts) {
   for (const a of alerts) {
     const el = document.createElement('div');
     el.className = `ffr-pin ${a.tier === 'warning' ? 'ffr-warning' : 'ffr-watch'}`;
-    const codePrefix = a.code ? `${a.code} · ` : '';
-    el.title = `${codePrefix}Flash Flood ${a.tier === 'warning' ? 'Warning' : 'Watch'} · ${fmtRain(a.peakMmHr, 1)}`;
-    el.innerHTML = `${boltSvg}<span>${codePrefix}${a.tier === 'warning' ? 'Warning' : 'Watch'}</span>`;
+    el.title = `Flash Flood ${a.tier === 'warning' ? 'Warning' : 'Watch'} · ${fmtRain(a.peakMmHr, 1)}`;
+    el.innerHTML = `${boltSvg}<span>${a.tier === 'warning' ? 'Warning' : 'Watch'}</span>`;
 
     el.addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -12063,7 +12073,7 @@ function renderFlashFloodMarkers(alerts) {
       }
       const validText = $('fb-callout')?.textContent?.trim() || $('time-readout')?.textContent?.trim() || 'Current';
       const color = a.tier === 'warning' ? '#dc2626' : '#d97706';
-      const title = `${codePrefix}${a.tier === 'warning' ? 'Flash Flood Warning' : 'Flash Flood Watch'}`;
+      const title = a.tier === 'warning' ? 'Flash Flood Warning' : 'Flash Flood Watch';
       const srcTag = a.source === 'obs' ? 'Observed Gauge' : (a.source === 'radar-5km' ? 'Radar Nowcast' : 'Forecast Rain');
       const locLine = a.label
         ? `${_escShelter(a.label)} · ~${Math.round(a.radiusKm)} km radius`
@@ -12604,7 +12614,7 @@ function pickServerAlertsFrame(targetMs) {
     else if (fr.source === 'global-nwp' && dt < bestGlobalDt) { bestGlobalDt = dt; bestGlobal = fr; }
   }
   let chosen = null;
-  if (bestRadar && bestRadarDt <= 15 * 60_000) chosen = bestRadar;
+  if (bestRadar && bestRadarDt <= 35 * 60_000) chosen = bestRadar;
   else if (bestObs && bestObsDt <= 45 * 60_000) chosen = bestObs;
   else if (bestGlobal && bestGlobalDt <= 90 * 60_000) chosen = bestGlobal;
   if (!chosen) return null;
