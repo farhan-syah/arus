@@ -417,6 +417,7 @@ function setPinDropMode(on) {
 }
 
 function initMap() {
+  const rawDpr = window.devicePixelRatio || 1;
   map = new maplibregl.Map({
     container: 'map',
     style: getBasemapStyle(state.basemap),
@@ -426,8 +427,9 @@ function initMap() {
     maxZoom: state.profile === 'public' ? 15.5 : 17.5,
     pitch: state.initPitch,
     bearing: state.initBearing,
-    antialias: true,
-    preserveDrawingBuffer: true,
+    pixelRatio: Math.min(rawDpr, 2),
+    antialias: rawDpr < 2,
+    preserveDrawingBuffer: false,
   });
 
 class PinDropControl {
@@ -518,8 +520,63 @@ class PinDropControl {
   }
 }
 
+class LocateMeControl {
+  onAdd(mapInstance) {
+    this._map = mapInstance;
+    const container = document.createElement('div');
+    container.className = 'maplibregl-ctrl maplibregl-ctrl-group arus-locate-ctrl';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'arus-locate-btn';
+    btn.title = 'Snap to my current location';
+    btn.setAttribute('aria-label', 'Snap to my current location');
+    btn.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>`;
+
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!navigator.geolocation) {
+        if (typeof showToast === 'function') showToast('Geolocation is not supported by this browser.');
+        return;
+      }
+      btn.classList.add('locating');
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          btn.classList.remove('locating');
+          const lat = pos.coords.latitude;
+          const lon = pos.coords.longitude;
+          if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+          const targetZoom = Math.max(this._map.getZoom(), 13.5);
+          this._map.flyTo({ center: [lon, lat], zoom: targetZoom, duration: 900 });
+          dropLivePinAt(lon, lat);
+        },
+        (err) => {
+          btn.classList.remove('locating');
+          const msg = err && err.code === 1
+            ? 'Location permission denied. Enable location access to snap to your position.'
+            : 'Unable to determine your current location.';
+          if (typeof showToast === 'function') showToast(msg);
+        },
+        { enableHighAccuracy: true, timeout: 12000, maximumAge: 30000 },
+      );
+    });
+
+    container.appendChild(btn);
+    this._container = container;
+    return container;
+  }
+
+  onRemove() {
+    if (this._container && this._container.parentNode) {
+      this._container.parentNode.removeChild(this._container);
+    }
+    this._map = null;
+  }
+}
+
   map.addControl(new maplibregl.ScaleControl({ maxWidth: 110, unit: 'metric' }), 'bottom-left');
   map.addControl(new PinDropControl(), 'top-right');
+  map.addControl(new LocateMeControl(), 'top-right');
   map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
   // Prefetch relief-center shelters immediately in parallel with basemap tile load.
   loadAndRenderShelters();
@@ -536,7 +593,7 @@ class PinDropControl {
     layersReady = false;
     lastRasterKey = '';
     ensureMapLayers();
-    if (state.profile === 'researcher' && webglFlood.isSupported()) {
+    if (webglFlood.isSupported()) {
       const anchor = map.getLayer('arus-river-halo')
         ? 'arus-river-halo'
         : (findFloodInsertBeforeId() || (map.getLayer('arus-particles-line') ? 'arus-particles-line' : undefined));
@@ -1721,12 +1778,22 @@ function renderSecondaryLiveOverlays(forceRaster) {
     if (dxB !== dxA) return dxB - dxA;
     return a[0].localeCompare(b[0]);
   });
+  const useWebGLSecondary = webglFlood.isSupported() && !state.boundaryGeoJson && state.layer !== 'diff';
+  if (useWebGLSecondary) {
+    webglFlood.ensureAttached(map, anchor);
+    webglFlood.setMode(state.layer);
+    webglFlood.setMinDepth(state.displayPrefs.depthCutoffM || 0.08);
+    webglFlood.setOpacity(state.displayPrefs.floodOpacity);
+    webglFlood.setVisible(state.displayPrefs.showFlood);
+  }
   let addedAnyLayer = false;
   for (const [basinId, ov] of sortedOverlays) {
     const srcId = `arus-live-img-${basinId}`;
     const layerId = `arus-live-layer-${basinId}`;
+    const glSlotId = `live:${basinId}`;
     if (!showSecondary || basinId === state.liveBasinId) {
       if (map.getLayer(layerId)) map.setLayoutProperty(layerId, 'visibility', 'none');
+      if (useWebGLSecondary) webglFlood.removeSlot(glSlotId);
       continue;
     }
     const meta = ov.grid.metadata;
@@ -1740,6 +1807,54 @@ function renderSecondaryLiveOverlays(forceRaster) {
     const frame = ov.frames[fIdx];
     const bTag = state.boundaryGeoJson ? (state.activeBoundaryName || 'b') : '';
     const key = `sec:${basinId}:${ov.grid.run_id || ''}:${fIdx}:${state.layer}:${state.envelopeMode}:${state.displayPrefs.depthCutoffM}:${bTag}`;
+    if (useWebGLSecondary) {
+      if (map.getLayer(layerId)) map.setLayoutProperty(layerId, 'visibility', 'none');
+      if (forceRaster || ov.lastKey !== key) {
+        ov.lastKey = key;
+        const cols = meta.cols;
+        const rows = meta.rows;
+        const n = cols * rows;
+        let field = null;
+        if (state.layer === 'depth') {
+          field = state.envelopeMode ? env.max_depth_m : frame.depth;
+        } else if (state.layer === 'velocity') {
+          if (state.envelopeMode) {
+            field = env.max_speed_m_s;
+          } else {
+            if (!ov._fieldScratch || ov._fieldScratch.length !== n) ov._fieldScratch = new Float32Array(n);
+            for (let i = 0; i < n; i++) ov._fieldScratch[i] = Math.hypot(frame.vx[i], frame.vy[i]);
+            field = ov._fieldScratch;
+          }
+        } else if (state.layer === 'hazard') {
+          if (state.envelopeMode) {
+            field = env.max_hazard_m2_s;
+          } else {
+            if (!ov._fieldScratch || ov._fieldScratch.length !== n) ov._fieldScratch = new Float32Array(n);
+            for (let i = 0; i < n; i++) ov._fieldScratch[i] = frame.depth[i] * (Math.hypot(frame.vx[i], frame.vy[i]) + 0.5);
+            field = ov._fieldScratch;
+          }
+        } else if (state.layer === 'arrival') {
+          field = env.onset_time_s;
+        }
+        if (field && field.length === n) {
+          if (!ov._maskU8 || ov._maskU8.length !== n) {
+            ov._maskU8 = new Uint8Array(n);
+            for (let i = 0; i < n; i++) ov._maskU8[i] = meta.active_mask[i] ? 255 : 0;
+          }
+          webglFlood.setSlot(glSlotId, {
+            cols,
+            rows,
+            bounds: meta.wgs84_bounds,
+            field: field instanceof Float32Array ? field : Float32Array.from(field),
+            mask: ov._maskU8,
+            dxM: meta.dx_m,
+            rowOrientation: 'south-up',
+            visible: true,
+          });
+        }
+      }
+      continue;
+    }
     if (forceRaster || ov.lastKey !== key || !map.getSource(srcId)) {
       ov.lastKey = key;
       let url = state.frameRasterCache.get(key);
@@ -1882,7 +1997,7 @@ function clearWebGLFloodSimulate() {
 }
 
 function syncWebGLFloodSimulateFrame(meta, env, frame) {
-  if (!map || state.profile !== 'researcher' || !webglFlood.isSupported()) {
+  if (!map || !webglFlood.isSupported()) {
     return false;
   }
   const anchor = map.getLayer('arus-river-halo')
@@ -1972,7 +2087,6 @@ function renderFloodCanvas(forceRaster) {
   if (!state.grid || !state.frames.length || !layersReady) return;
   renderSecondaryLiveOverlays(forceRaster);
   if (state.profile === 'public') {
-    clearWebGLFloodSimulate();
     refreshAlertsAndBeacons();
   }
   const meta = state.grid.metadata;
@@ -1987,7 +2101,7 @@ function renderFloodCanvas(forceRaster) {
   const rasterKey = `${state.profile}:${state.runId}:${state.boundaryVersion || 0}:${state.frameIdx}:${state.layer}:${state.envelopeMode}:${state.displayPrefs.depthCutoffM}`;
   if (forceRaster || rasterKey !== lastRasterKey) {
     lastRasterKey = rasterKey;
-    if (state.profile === 'researcher' && syncWebGLFloodSimulateFrame(meta, env, frame)) {
+    if (syncWebGLFloodSimulateFrame(meta, env, frame)) {
       // Rendered directly via MapLibre v5 WebGL2 custom layer (no rasterCanvas.toDataURL).
     } else {
       const cachedUrl = state.frameRasterCache.get(rasterKey);
@@ -2213,10 +2327,6 @@ function handleMapClick(lon, lat, evt = null, mobileCtl = null) {
   if (state.pinDropMode) {
     setPinDropMode(false);
     dropLivePinAt(lon, lat);
-    return;
-  }
-  if (state.profile === 'public' && state.hoveredBoundary) {
-    activateCatalogBoundary(state.hoveredBoundary);
     return;
   }
   if (state.pickingStressSite) {
@@ -3806,7 +3916,10 @@ async function ensureRiverChannelsLayer() {
   } else {
     try {
       const src = map.getSource('arus-river-channels');
-      if (src && typeof src.setData === 'function') src.setData(fc);
+      if (src && typeof src.setData === 'function' && overlayState._riverChannelsUploadedKey !== overlayState.riverChannelsBboxKey) {
+        src.setData(fc);
+        overlayState._riverChannelsUploadedKey = overlayState.riverChannelsBboxKey;
+      }
       map.setPaintProperty('arus-river-channels-fill', 'fill-opacity', visible ? 0.24 : 0.0);
       map.setLayoutProperty('arus-river-channels-outline', 'visibility', visible ? 'visible' : 'none');
     } catch (_) {}
@@ -4854,16 +4967,28 @@ async function loadVisibleLiveBasins() {
   if (!meta.length || !map) return;
   const vb = map.getBounds();
   const w = vb.getWest(), e = vb.getEast(), s = vb.getSouth(), n = vb.getNorth();
-  const visible = [];
+  const zoom = typeof map.getZoom === 'function' ? map.getZoom() : 7;
+  const center = typeof map.getCenter === 'function' ? map.getCenter() : { lng: 0.5 * (w + e), lat: 0.5 * (s + n) };
+  const isMobile = window.innerWidth <= 768 || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+  const candidates = [];
   for (const item of meta) {
     if (!item || !item.id || state.liveOverlays.has(item.id) || liveBasinLoading.has(item.id)) continue;
+    // Skip completely dry basins at overview zoom so mobile does not download 300+ MB of empty frames.
+    const pk = Number(item.peak_depth_m);
+    if (Number.isFinite(pk) && pk < 0.12 && zoom < 9.5) continue;
     const b = item.wgs84_bounds;
     if (!Array.isArray(b) || b.length !== 4 || !(b[2] < w || b[0] > e || b[3] < s || b[1] > n)) {
-      visible.push(item.id);
+      const cx = Array.isArray(b) && b.length === 4 ? 0.5 * (b[0] + b[2]) : center.lng;
+      const cy = Array.isArray(b) && b.length === 4 ? 0.5 * (b[1] + b[3]) : center.lat;
+      candidates.push({ id: item.id, dist2: (cx - center.lng) ** 2 + (cy - center.lat) ** 2 });
     }
   }
-  if (!visible.length) return;
-  const batchSize = 6;
+  if (!candidates.length) return;
+  candidates.sort((a, b) => a.dist2 - b.dist2);
+  const maxActive = isMobile ? 8 : 34;
+  const budget = Math.max(0, maxActive - state.liveOverlays.size);
+  const visible = candidates.slice(0, isMobile ? Math.max(1, budget) : candidates.length).map((c) => c.id);
+  const batchSize = isMobile ? 3 : 6;
   let loadedAny = false;
   for (let i = 0; i < visible.length; i += batchSize) {
     const chunk = visible.slice(i, i + batchSize);
@@ -8722,8 +8847,12 @@ function computeAllLiveFloodClusters() {
       }
       const enclosing = state.catalogBoundaries.length ? findEnclosingCatalogBoundary(peakLon, peakLat) : null;
       if (state.catalogBoundaries.length && !enclosing) continue;
-      const cleanName = String(p.name || 'Compound Flood Zone').replace(/\s*\[[^\]]*\]\s*$/, '').trim();
-      const resolvedState = enclosing ? enclosing.name : cleanName;
+      const rawName = String(p.name || 'Compound Flood Zone').replace(/\s*\[[^\]]*\]\s*$/, '').trim();
+      const isInternalTile = /^(?:QPFv\d+|F1|FF1)\s+Tile\b/i.test(rawName);
+      const resolvedState = enclosing ? enclosing.name : (isInternalTile ? 'Flash Flood Zone' : rawName);
+      const cleanName = isInternalTile
+        ? (enclosing ? `${enclosing.name} (${peakLat.toFixed(2)}°, ${peakLon.toFixed(2)}°)` : `${peakLat.toFixed(2)}°, ${peakLon.toFixed(2)}°`)
+        : rawName;
       clusters.push({
         basinId: p.id,
         stateName: resolvedState,
@@ -11364,20 +11493,31 @@ function stopWindLoop() {
 
 function startWindLoop() {
   if (wxAnim.rafId) return;
-  const step = () => {
+  const isMobile = window.innerWidth <= 768 || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+  const minFrameMs = isMobile ? 33 : 25;
+  let lastDrawMs = 0;
+  const step = (now) => {
     if (!overlayState.showWeather || !wxAnim.field || !wxAnim.windCanvas) {
       wxAnim.rafId = null;
       return;
     }
-    if (wxAnim.moving) {
+    if (document.hidden || wxAnim.moving) {
+      lastDrawMs = now;
       wxAnim.rafId = requestAnimationFrame(step);
       return;
     }
+    const elapsed = lastDrawMs ? (now - lastDrawMs) : minFrameMs;
+    if (elapsed < minFrameMs) {
+      wxAnim.rafId = requestAnimationFrame(step);
+      return;
+    }
+    const dtScale = Math.min(2.5, Math.max(0.5, elapsed / 16.67));
+    lastDrawMs = now;
     const { gw, gh, u, v, w, h } = wxAnim.field;
     const ctx = wxAnim.windCanvas.getContext('2d');
     ctx.save();
     ctx.globalCompositeOperation = 'destination-in';
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.90)';
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.88)';
     ctx.fillRect(0, 0, w, h);
     ctx.restore();
 
@@ -11405,13 +11545,13 @@ function startWindLoop() {
         p.age = 35 + Math.random() * 55;
         continue;
       }
-      const nx = p.x + ux;
-      const ny = p.y + vy;
+      const nx = p.x + ux * dtScale;
+      const ny = p.y + vy * dtScale;
       ctx.moveTo(p.x, p.y);
       ctx.lineTo(nx, ny);
       p.x = nx;
       p.y = ny;
-      p.age -= 1;
+      p.age -= dtScale;
     }
     ctx.stroke();
     wxAnim.rafId = requestAnimationFrame(step);
@@ -13443,7 +13583,7 @@ function renderWeatherOverlay(force) {
   rctx.fillRect(0, 0, w, h);
   rctx.save();
   rctx.imageSmoothingEnabled = true;
-  rctx.filter = 'blur(4px)';
+  rctx.imageSmoothingQuality = 'high';
   rctx.drawImage(off, 0, 0, w, h);
   rctx.restore();
 
@@ -13483,9 +13623,7 @@ function renderWeatherOverlay(force) {
     sctx.globalCompositeOperation = 'source-over';
     sctx.clearRect(0, 0, w, h);
     sctx.imageSmoothingEnabled = true;
-    sctx.filter = 'blur(3px)';
     sctx.drawImage(stormOff, 0, 0, w, h);
-    sctx.filter = 'none';
     sctx.globalCompositeOperation = 'source-in';
     const pat = sctx.createPattern(wxAnim.boltTile, 'repeat');
     if (pat) {

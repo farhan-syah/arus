@@ -3184,3 +3184,45 @@ body.pin-drop-mode .maplibregl-canvas-container {
 .scenario-obj-badge.bund { background: #d97706; }
 .scenario-obj-badge.pond { background: #0d9488; }
 .scenario-obj-badge.pin { background: #0284c7; }
+
+/* GPS Locate Me control */
+.arus-locate-btn {
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  color: #0f172a;
+}
+.arus-locate-btn.locating {
+  color: #0284c7;
+  animation: arus-locate-pulse 1s ease-in-out infinite;
+}
+@keyframes arus-locate-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+/* Mobile GPU optimization: eliminate 60px-radius backdrop-filter blur passes over animated weather canvases */
+@media (max-width: 768px), (pointer: coarse) {
+  .hud,
+  .topbar,
+  .verdict-card,
+  .forecast-bar,
+  .timeline,
+  .modal-backdrop,
+  .maplibregl-ctrl-group {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  .hud,
+  .topbar,
+  .verdict-card,
+  .forecast-bar,
+  .timeline {
+    background: rgba(255, 255, 255, 0.95);
+  }
+  .maplibregl-marker {
+    filter: none !important;
+  }
+}

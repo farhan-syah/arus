@@ -1464,10 +1464,22 @@ async fn list_live_basins(State(state): State<ApiState>) -> Response {
                     let mut cols: Option<u32> = None;
                     let mut rows: Option<u32> = None;
                     let mut explicit_tier: Option<String> = None;
+                    let mut peak_depth_m: f64 = 0.0;
                     if let Ok(raw) = std::fs::read_to_string(entry.path().join("grid.json"))
                         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
                     {
                         explicit_tier = val.get("tier").and_then(|v| v.as_str()).map(str::to_owned);
+                        if let Some(arr) = val
+                            .get("envelope")
+                            .and_then(|e| e.get("max_depth_m"))
+                            .and_then(|d| d.as_array())
+                        {
+                            peak_depth_m = arr
+                                .iter()
+                                .filter_map(|v| v.as_f64())
+                                .filter(|v| v.is_finite())
+                                .fold(0.0_f64, f64::max);
+                        }
                         if let Some(m) = val.get("metadata") {
                             dx_m = m.get("dx_m").and_then(|v| v.as_f64());
                             cols = m
@@ -1508,6 +1520,7 @@ async fn list_live_basins(State(state): State<ApiState>) -> Response {
                         "rows": rows,
                         "tier": tier,
                         "has_context": has_context,
+                        "peak_depth_m": (peak_depth_m * 1000.0).round() / 1000.0,
                     }));
                 }
             }
