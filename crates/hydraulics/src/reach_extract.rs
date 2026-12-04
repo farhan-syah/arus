@@ -34,6 +34,8 @@ pub struct ChannelGeometryOverride {
     #[serde(default)]
     pub width_m: Option<f64>,
     #[serde(default)]
+    pub top_width_m: Option<f64>,
+    #[serde(default)]
     pub bankfull_depth_m: Option<f64>,
     #[serde(default)]
     pub bed_elevation_m: Option<f64>,
@@ -573,6 +575,7 @@ pub fn extract_mainstem_reach(
                 id: format!("r{i:03}"),
                 length_m,
                 width_m,
+                side_slope_h_per_v: 0.0,
                 bed_elevation_m: bed_m,
                 maximum_depth_m: (bankfull_d * 5.0).max(16.0),
                 manning_n: config.manning_n,
@@ -889,9 +892,16 @@ pub fn extract_river_network(
             let a_km2 = (area_m2[cell] / 1.0e6).max(1.0);
             let z_fp = raw[cell].unwrap_or(0.0);
             let ov = overrides.get(&cell).copied();
+            let emp_bf = (config.depth_coeff * a_km2.powf(config.depth_exp)).clamp(1.2, 10.0);
             let bankfull_d = ov
-                .and_then(|o| o.bankfull_depth_m)
-                .unwrap_or_else(|| (config.depth_coeff * a_km2.powf(config.depth_exp)).clamp(1.2, 10.0));
+                .and_then(|o| {
+                    o.bankfull_depth_m.map(|bf| match o.source_tier {
+                        GeometrySourceTier::SurveyedCrossSection
+                        | GeometrySourceTier::ObservedBathymetry => bf.clamp(1.2, 12.0),
+                        _ => bf.clamp(emp_bf, (emp_bf * 2.5).min(11.0)),
+                    })
+                })
+                .unwrap_or(emp_bf);
             raw_dem_beds.push(z_fp - bankfull_d);
             bankfull_ds.push(bankfull_d);
             if let Some(bed_ov) = ov.and_then(|o| o.bed_elevation_m) {
@@ -988,11 +998,31 @@ pub fn extract_river_network(
                 } else {
                     1.0
                 };
+            let est_w = (base_w * estuary_factor).max(4.0);
             let width_m = ov
-                .and_then(|o| o.width_m)
-                .unwrap_or_else(|| (base_w * estuary_factor).max(4.0));
-            let manning_n = ov.and_then(|o| o.manning_n).unwrap_or(config.manning_n);
+                .and_then(|o| {
+                    o.width_m.map(|w| match o.source_tier {
+                        GeometrySourceTier::SurveyedCrossSection
+                        | GeometrySourceTier::ObservedBathymetry => w.max(4.0),
+                        _ => w.max(est_w).clamp(4.0, (est_w * 2.5).max(25.0)),
+                    })
+                })
+                .unwrap_or(est_w);
             let bankfull_d = bankfull_ds[i];
+            let default_side_slope = 2.0;
+            let side_slope_h_per_v = ov
+                .and_then(|o| {
+                    o.top_width_m.map(|tw| {
+                        let raw_z = ((tw - width_m) / (2.0 * bankfull_d.max(0.5))).clamp(0.0, 6.0);
+                        match o.source_tier {
+                            GeometrySourceTier::SurveyedCrossSection
+                            | GeometrySourceTier::ObservedBathymetry => raw_z,
+                            _ => raw_z.max(default_side_slope),
+                        }
+                    })
+                })
+                .unwrap_or(default_side_slope);
+            let manning_n = ov.and_then(|o| o.manning_n).unwrap_or(config.manning_n);
             let bed_m = beds[i];
             let cond =
                 config.riverbed_k_m_per_s * length_m * width_m / config.riverbed_thickness_m;
@@ -1003,6 +1033,7 @@ pub fn extract_river_network(
                     id: format!("b{b_idx:02}_c{i:03}"),
                     length_m,
                     width_m,
+                    side_slope_h_per_v,
                     bed_elevation_m: bed_m,
                     maximum_depth_m: (bankfull_d * 5.0).max(16.0),
                     manning_n,
@@ -1029,6 +1060,96 @@ pub fn extract_river_network(
             confluence_cell: downstream_branch[b_idx].map(|_| 0),
             cells,
         });
+    }
+
+    // Network-wide hydraulic continuity pass:
+    // 1) Smooth non-overridden widths & enforce monotonic downstream widening along every branch.
+    for br in &mut branches {
+        let n = br.cells.len();
+        if n >= 3 {
+            for _ in 0..2 {
+                let prev_w: Vec<f64> = br.cells.iter().map(|c| c.spec.width_m).collect();
+                for i in 1..n - 1 {
+                    let is_overridden = overrides
+                        .get(&br.cells[i].grid_cell)
+                        .and_then(|o| o.width_m)
+                        .is_some();
+                    if !is_overridden {
+                        br.cells[i].spec.width_m =
+                            0.25 * prev_w[i - 1] + 0.5 * prev_w[i] + 0.25 * prev_w[i + 1];
+                    }
+                }
+            }
+        }
+        for i in 1..n {
+            if br.cells[i].spec.width_m < br.cells[i - 1].spec.width_m {
+                br.cells[i].spec.width_m = br.cells[i - 1].spec.width_m;
+            }
+        }
+    }
+
+    // 2) Cross-junction confluence continuity for width and bed elevation.
+    let n_br = branches.len();
+    for _ in 0..n_br.min(32) {
+        let mut changed = false;
+        for b_idx in 0..n_br {
+            let (Some(ds_idx), Some(ci)) = (
+                branches[b_idx].downstream_branch,
+                branches[b_idx].confluence_cell,
+            ) else {
+                continue;
+            };
+            if ds_idx >= n_br || branches[b_idx].cells.is_empty() || ci >= branches[ds_idx].cells.len() {
+                continue;
+            }
+            let trib_last = &branches[b_idx].cells[branches[b_idx].cells.len() - 1].spec;
+            let trib_w = trib_last.width_m;
+            let trib_bed = trib_last.bed_elevation_m.max(-15.0);
+
+            let ds_cells = &mut branches[ds_idx].cells;
+            if ds_cells[ci].spec.width_m < trib_w {
+                ds_cells[ci].spec.width_m = trib_w;
+                for k in (ci + 1)..ds_cells.len() {
+                    if ds_cells[k].spec.width_m < ds_cells[k - 1].spec.width_m {
+                        ds_cells[k].spec.width_m = ds_cells[k - 1].spec.width_m;
+                    }
+                }
+                changed = true;
+            }
+            let target_bed = (trib_bed - config.min_bed_drop_m).max(-15.0);
+            if ds_cells[ci].spec.bed_elevation_m > target_bed + 1e-9 {
+                ds_cells[ci].spec.bed_elevation_m = target_bed;
+                for k in (ci + 1)..ds_cells.len() {
+                    let prev_b = ds_cells[k - 1].spec.bed_elevation_m;
+                    let max_b = (prev_b - config.min_bed_drop_m).max(-15.0);
+                    if ds_cells[k].spec.bed_elevation_m > max_b + 1e-9 {
+                        ds_cells[k].spec.bed_elevation_m = max_b;
+                    }
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 3) Recompute valley-consistent bankfull_depth_m, width-consistent conductance, and safe maximum_depth_m.
+    for br in &mut branches {
+        for cell in &mut br.cells {
+            cell.spec.bed_elevation_m = cell.spec.bed_elevation_m.max(-15.0);
+            let valley_bf = (cell.floodplain_elevation_m - cell.spec.bed_elevation_m).max(1.2);
+            if cell.bankfull_depth_m < valley_bf {
+                cell.bankfull_depth_m = valley_bf.min(12.0);
+            }
+            cell.spec.conductance_m2_per_s = config.riverbed_k_m_per_s
+                * cell.spec.length_m
+                * cell.spec.width_m
+                / config.riverbed_thickness_m;
+            cell.spec.maximum_depth_m = (cell.bankfull_depth_m * 5.0)
+                .max(0.5 - cell.spec.bed_elevation_m + 20.0)
+                .max(16.0);
+        }
     }
 
     Ok(ExtractedRiverNetwork {
@@ -1157,6 +1278,7 @@ mod tests {
                     grid_cell: target_cell,
                     source_tier: GeometrySourceTier::SatelliteWidth,
                     width_m: Some(90.0),
+                    top_width_m: None,
                     bankfull_depth_m: None,
                     bed_elevation_m: None,
                     manning_n: None,
@@ -1168,6 +1290,7 @@ mod tests {
                     grid_cell: target_cell,
                     source_tier: GeometrySourceTier::SurveyedCrossSection,
                     width_m: Some(125.0),
+                    top_width_m: Some(152.0),
                     bankfull_depth_m: Some(4.5),
                     bed_elevation_m: None,
                     manning_n: Some(0.028),

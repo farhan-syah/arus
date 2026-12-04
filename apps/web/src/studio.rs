@@ -478,7 +478,7 @@ fn StudioShell() -> Element {
                     span { id: "ov-flash-flood-count", class: "ov-count", "" }
                 }
                 label { class: "ov-toggle",
-                    input { id: "ov-weather", r#type: "checkbox" }
+                    input { id: "ov-weather", r#type: "checkbox", checked: true }
                     span { class: "weather-swatch" }
                     span { "Rain & Wind" }
                 }
@@ -487,7 +487,7 @@ fn StudioShell() -> Element {
                     span { class: "ch-swatch" }
                     span { "Channel Widths" }
                 }
-                div { id: "weather-legend", class: "weather-legend hidden",
+                div { id: "weather-legend", class: "weather-legend",
                     div { class: "weather-bar" }
                     div { class: "legend-ticks",
                         span { "0" }

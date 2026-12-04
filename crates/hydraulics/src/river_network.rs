@@ -9,7 +9,7 @@ use arus_model_api::{ModelError, Result};
 use hydr::channel::{
     ChannelBoundary, ChannelConfig, ChannelForcingInterval, ChannelGeometry, ChannelInitialState,
     ChannelLateralBinding, ChannelLateralDirection, ChannelLateralInput, ChannelReach,
-    ChannelReachDefinition, RectangularChannelCell,
+    ChannelReachDefinition, RectangularChannelCell, TrapezoidalChannelCell,
 };
 use hydr::coupling::{
     RiverAquiferCoupler, RiverAquiferLink, SurfaceChannelBatch, SurfaceChannelConfig,
@@ -362,19 +362,36 @@ pub fn run_river_network_cancellable(
     let rows = grid.rows;
     for (b_idx, branch) in spec.network.branches.iter().enumerate() {
         let m = branch.cells.len();
-        let mut rect_cells = Vec::with_capacity(m);
+        let use_trapezoidal = branch
+            .cells
+            .iter()
+            .any(|ec| ec.spec.side_slope_h_per_v > 0.0);
+        let mut rect_cells = Vec::with_capacity(if use_trapezoidal { 0 } else { m });
+        let mut trap_cells = Vec::with_capacity(if use_trapezoidal { m } else { 0 });
         let mut bindings = Vec::with_capacity(2 * m);
         let mut init_vol = Vec::with_capacity(m);
         for ec in &branch.cells {
             let c = &ec.spec;
-            rect_cells.push(RectangularChannelCell {
-                id: c.id.clone(),
-                length_m: c.length_m,
-                width_m: c.width_m,
-                bed_elevation_m: c.bed_elevation_m,
-                maximum_depth_m: c.maximum_depth_m,
-                manning_n: c.manning_n,
-            });
+            if use_trapezoidal {
+                trap_cells.push(TrapezoidalChannelCell {
+                    id: c.id.clone(),
+                    length_m: c.length_m,
+                    bottom_width_m: c.width_m,
+                    side_slope_h_per_v: c.side_slope_h_per_v.max(0.0),
+                    bed_elevation_m: c.bed_elevation_m,
+                    maximum_depth_m: c.maximum_depth_m,
+                    manning_n: c.manning_n,
+                });
+            } else {
+                rect_cells.push(RectangularChannelCell {
+                    id: c.id.clone(),
+                    length_m: c.length_m,
+                    width_m: c.width_m,
+                    bed_elevation_m: c.bed_elevation_m,
+                    maximum_depth_m: c.maximum_depth_m,
+                    manning_n: c.manning_n,
+                });
+            }
             bindings.push(ChannelLateralBinding {
                 boundary_id: format!("in-{}", c.id),
                 cell_id: c.id.clone(),
@@ -387,7 +404,7 @@ pub fn run_river_network_cancellable(
                 direction: ChannelLateralDirection::Withdrawal,
                 ownership_assertion: "coupled losing-reach aquifer seepage".to_owned(),
             });
-            init_vol.push(c.initial_depth_m.max(0.0) * c.width_m * c.length_m);
+            init_vol.push(c.section_area_m2(c.initial_depth_m) * c.length_m);
         }
         let mut init_mom = vec![0.0; m];
         if let Some(ckpt) = &spec.initial_checkpoint {
@@ -408,21 +425,25 @@ pub fn run_river_network_cancellable(
                 let ci = anchor.cell_index;
                 let c0 = &branch.cells[ci].spec;
                 let target_d = (anchor.observed_stage_m - c0.bed_elevation_m).clamp(0.1, c0.maximum_depth_m * 0.95);
-                let cur_d = init_vol[ci] / (c0.width_m * c0.length_m).max(1.0);
+                let cur_d = c0.depth_from_area_m(init_vol[ci] / c0.length_m.max(1.0));
                 let delta_d = target_d - cur_d;
-                init_vol[ci] = target_d * c0.width_m * c0.length_m;
+                init_vol[ci] = c0.section_area_m2(target_d) * c0.length_m;
                 for nb_idx in [ci.checked_sub(1), if ci + 1 < m { Some(ci + 1) } else { None }].into_iter().flatten() {
                     let cn = &branch.cells[nb_idx].spec;
-                    let nd = (init_vol[nb_idx] / (cn.width_m * cn.length_m).max(1.0) + 0.5 * delta_d)
+                    let nd = (cn.depth_from_area_m(init_vol[nb_idx] / cn.length_m.max(1.0)) + 0.5 * delta_d)
                         .clamp(0.1, cn.maximum_depth_m * 0.95);
-                    init_vol[nb_idx] = nd * cn.width_m * cn.length_m;
+                    init_vol[nb_idx] = cn.section_area_m2(nd) * cn.length_m;
                 }
             }
         }
         let reach_def = ChannelReachDefinition {
             vertical_datum: spec.terrain.reference().vertical_datum.clone(),
             provenance: format!("network branch {}", branch.id),
-            geometry: ChannelGeometry::Rectangular { cells: rect_cells },
+            geometry: if use_trapezoidal {
+                ChannelGeometry::Trapezoidal { cells: trap_cells }
+            } else {
+                ChannelGeometry::Rectangular { cells: rect_cells }
+            },
             lateral_bindings: bindings,
             config: ChannelConfig {
                 max_step: 300.0,
@@ -852,7 +873,9 @@ pub fn run_river_network_cancellable(
                     } else {
                         (c.initial_depth_m / 0.45).clamp(2.2, 12.0)
                     };
-                    let bank_elev_m = (c.bed_elevation_m + bankfull_d).max(2.4);
+                    let bank_elev_m = (c.bed_elevation_m + bankfull_d)
+                        .max(branch.cells[ci].floodplain_elevation_m)
+                        .max(2.4);
                     let stage_m = c.bed_elevation_m + cs.depth_m;
                     let over = (stage_m - bank_elev_m).max(0.0) as f32;
                     if over >= 0.05 {
@@ -980,8 +1003,8 @@ pub fn run_river_network_cancellable(
                         + junction_inflow_q[b_idx][i]
                         + tr.groundwater_to_river_m3 / dt;
                     let q_out_raw = tr.river_to_groundwater_m3 / dt;
-                    let q_in = if q_in_raw > 1.0e-6 { q_in_raw } else { 0.0 };
-                    let q_out = if q_out_raw > 1.0e-6 { q_out_raw } else { 0.0 };
+                    let q_in = if q_in_raw > 1.0e-4 { q_in_raw } else { 0.0 };
+                    let q_out = if q_out_raw > 1.0e-4 { q_out_raw } else { 0.0 };
                     lateral_inputs.push(ChannelLateralInput::Inflow {
                         boundary_id: format!("in-{}", c.id),
                         amount: WaterAmount::Rate {
@@ -1002,7 +1025,7 @@ pub fn run_river_network_cancellable(
                 } else {
                     last_cell.initial_depth_m.max(0.25)
                 };
-                while reach.time() < target_s - 1e-9 {
+                while reach.time() < target_s - 1e-3 {
                     check_cancelled(cancel)?;
                     let forcing = ChannelForcingInterval {
                         start_s: reach.time(),
@@ -1016,7 +1039,16 @@ pub fn run_river_network_cancellable(
                     };
                     *reach = reach
                         .step(target_s, &forcing)
-                        .map_err(|e| ModelError::Engine(e.to_string()))?
+                        .map_err(|e| {
+                            ModelError::Engine(format!(
+                                "branch {} step {} t={}->{}s: {}",
+                                branch.id,
+                                step_idx,
+                                reach.time(),
+                                target_s,
+                                e
+                            ))
+                        })?
                         .next;
                 }
                 let cur_out = reach.ledger().boundary_out_m3;
@@ -1058,8 +1090,8 @@ pub fn run_river_network_cancellable(
                             + junction_inflow_q[b_idx][i]
                             + tr.groundwater_to_river_m3 / dt;
                         let q_out_raw = tr.river_to_groundwater_m3 / dt;
-                        let q_in = if q_in_raw > 1.0e-6 { q_in_raw } else { 0.0 };
-                        let q_out = if q_out_raw > 1.0e-6 { q_out_raw } else { 0.0 };
+                        let q_in = if q_in_raw > 1.0e-4 { q_in_raw } else { 0.0 };
+                        let q_out = if q_out_raw > 1.0e-4 { q_out_raw } else { 0.0 };
                         lateral_inputs.push(ChannelLateralInput::Inflow {
                             boundary_id: format!("in-{}", c.id),
                             amount: WaterAmount::Rate {
@@ -1091,7 +1123,7 @@ pub fn run_river_network_cancellable(
                     });
                 }
 
-                while batch.time() < target_s - 1e-9 {
+                while batch.time() < target_s - 1e-3 {
                     check_cancelled(cancel)?;
                     let forcing = SurfaceChannelForcingInterval {
                         start_s: batch.time(),

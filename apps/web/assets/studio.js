@@ -11031,7 +11031,7 @@ async function bootStudio() {
 const overlayState = {
   showShelters: true,
   showFlashFlood: true,
-  showWeather: false,
+  showWeather: true,
   shelterData: null,
   shelterMarkers: [],
   rainObsData: null,
@@ -11084,6 +11084,7 @@ function initOverlayControls() {
   }
   if (cbWx) {
     cbWx.checked = overlayState.showWeather;
+    if (wxLeg) wxLeg.classList.toggle('hidden', !overlayState.showWeather);
     cbWx.addEventListener('change', () => {
       overlayState.showWeather = !!cbWx.checked;
       if (wxLeg) wxLeg.classList.toggle('hidden', !overlayState.showWeather);

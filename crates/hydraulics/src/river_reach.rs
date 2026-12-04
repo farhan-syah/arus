@@ -36,13 +36,34 @@ use crate::surface::domain_from_terrain;
 pub struct ReachCellSpec {
     pub id: String,
     pub length_m: f64,
+    /// Clear bed bottom width in metres (`> 0`).
     pub width_m: f64,
+    /// Symmetric trapezoidal bank side slope `H / V >= 0` (`0.0` = rectangular).
+    #[serde(default)]
+    pub side_slope_h_per_v: f64,
     pub bed_elevation_m: f64,
     pub maximum_depth_m: f64,
     pub manning_n: f64,
     pub initial_depth_m: f64,
     pub aquifer_cell: usize,
     pub conductance_m2_per_s: f64,
+}
+
+impl ReachCellSpec {
+    /// Cross-sectional flow area in m² at depth `depth_m >= 0`.
+    pub fn section_area_m2(&self, depth_m: f64) -> f64 {
+        let h = depth_m.max(0.0);
+        let z = self.side_slope_h_per_v.max(0.0);
+        (self.width_m + z * h) * h
+    }
+
+    /// Exact depth in metres for flow area `area_m2 >= 0` (cancellation-free Citardauq formula).
+    pub fn depth_from_area_m(&self, area_m2: f64) -> f64 {
+        let a = area_m2.max(0.0);
+        let b = self.width_m.max(1e-6);
+        let z = self.side_slope_h_per_v.max(0.0);
+        2.0 * a / (b + (b * b + 4.0 * z * a).sqrt())
+    }
 }
 
 /// Complete specification for a coupled 1D river reach + 2D unconfined aquifer run.
@@ -691,6 +712,7 @@ mod tests {
                 id: format!("c{i}"),
                 length_m: 1_000.0,
                 width_m: 30.0,
+                side_slope_h_per_v: 0.0,
                 bed_elevation_m: 16.0 - 2.0 * i as f64,
                 maximum_depth_m: 10.0,
                 manning_n: 0.035,
@@ -778,6 +800,7 @@ mod tests {
                 id: format!("c{i}"),
                 length_m: 1_000.0,
                 width_m: 25.0,
+                side_slope_h_per_v: 0.0,
                 bed_elevation_m: 10.0 - 0.5 * i as f64,
                 maximum_depth_m: 12.0,
                 manning_n: 0.04,
