@@ -798,9 +798,9 @@ function ensureMapLayers() {
         'source-layer': 'waterway',
         filter: ['in', ['get', 'class'], ['literal', ['river', 'canal']]],
         paint: {
-          'line-color': '#10b981',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 6, 1.1, 8, 1.4, 12, 1.8, 15, 2.4],
-          'line-opacity': state.displayPrefs.riverOpacity ?? 0.78,
+          'line-color': isDark ? '#38bdf8' : '#7dd3fc',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 6, 0.9, 8, 1.2, 12, 1.6, 15, 2.2],
+          'line-opacity': Math.min(0.6, state.displayPrefs.riverOpacity ?? 0.55),
         },
         layout: { 'line-cap': 'round', 'line-join': 'round' },
       },
@@ -2798,17 +2798,38 @@ function renderSiteVerdict(isFrameTick = false) {
     const wwType = locCtx.kind === 'river' ? 'River' : 'Waterway';
     const wwName = locCtx.featureName || (nearGauge?.river || nearGauge?.name) || wwType;
     const riverXs = getOrFetchRiverCrossSection(lon, lat, wwName);
+    const hasRiverData = hasLiveGauge || Boolean(riverXs && riverXs.found);
     if (svActionsEl) svActionsEl.classList.add('hidden');
     if (svStatsEl) svStatsEl.classList.add('hidden');
     if (svRiverGaugeEl) {
-      svRiverGaugeEl.innerHTML = buildRiverCrossSectionSvg({
-        wwName,
-        nearGauge: hasLiveGauge ? nearGauge : null,
-        riverXs,
-        overbankM: Math.max(0, shownGroundM),
-        rainMmHr: pointRain,
-        obsRain,
-      });
+      if (hasRiverData) {
+        svRiverGaugeEl.innerHTML = buildRiverCrossSectionSvg({
+          wwName,
+          nearGauge: hasLiveGauge ? nearGauge : null,
+          riverXs,
+          overbankM: Math.max(0, shownGroundM),
+          rainMmHr: pointRain,
+          obsRain,
+        });
+      } else {
+        const unmonNote = riverXs === null
+          ? `<div class="sv-xs-foot"><span class="sv-xs-meta">${_escShelter(wwName)} · Checking river telemetry…</span></div>`
+          : `<div class="sv-xs-foot"><span class="sv-xs-meta">${_escShelter(wwName)} · No river level monitoring in this region</span></div>`;
+        svRiverGaugeEl.innerHTML = buildLandImpactCrossSectionSvg({
+          title: wwName,
+          depthM: shownGroundM,
+          peakM: cf1PeakM,
+          ffeM: 0,
+          isRoad: false,
+          rainMmHr: pointRain,
+          obsRain,
+          s1Sat: null,
+          s1ApiMm: null,
+          envelopeMode: state.envelopeMode,
+          cut,
+          trendRateMHr,
+        }) + unmonNote;
+      }
       svRiverGaugeEl.classList.remove('hidden');
     }
   } else if (isDrain) {
