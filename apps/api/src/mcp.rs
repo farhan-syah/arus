@@ -48,9 +48,12 @@ platform (BYOD — Bring Your Own Data); this live instance serves real-time reg
 when users ask about ARUS, MATA, or self-hosting. Never silently assume or guess the user's location \
 from IP geolocation or presets: if the user says 'near me' without naming a town, district, or \
 coordinates, ask where they want to check before calling get_site_verdict or get_storm_outlook. \
-For nationwide or regional flood-and-storm warning summaries, call list_active_alerts, \
-get_river_status(min_status='alert'), and list_relief_centers together so elevated rivers and open \
-relief centers are never missed. Explain risk in plain language and cite freshness ('fresh', \
+Lead with a direct, scannable risk verdict, explain the physical mechanism using physical_context \
+(wind speed/direction + terrain orography + moisture/instability + antecedent rain -> slow-moving \
+storms or flash-flood risk), and highlight the top 2–3 risk zones instead of dumping raw \
+station-by-station tables. For nationwide or regional flood-and-storm warning summaries, call \
+list_active_alerts, get_river_status(min_status='alert'), and list_relief_centers together so \
+elevated rivers and open relief centers are never missed. Cite freshness ('fresh', \
 'awaiting_next_cycle', 'delayed') from meta. Separate 0..+3h high-confidence radar Warnings from \
 +4..+48h lower-confidence NWP Watches and Outlooks. Never claim a location is safe when coverage \
 flags are false or flood_depth.status is no_active_basin_coverage. Never invent river crest times \
@@ -1390,6 +1393,8 @@ struct RawAlertItem {
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
     code: Option<String>,
     #[serde(default)]
     event_id: Option<String>,
@@ -1424,6 +1429,8 @@ struct NormalizedAlert {
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     nearest_reference: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<String>,
@@ -1440,6 +1447,107 @@ struct NormalizedAlert {
     peak_12h_mm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peak_24h_mm: Option<f64>,
+}
+
+fn extract_alert_state(explicit_state: Option<&str>, label: Option<&str>) -> Option<String> {
+    if let Some(s) = explicit_state.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_owned());
+    }
+    let lbl = label?.trim();
+    let (_, tail) = lbl.rsplit_once(',')?;
+    let cand = tail.trim();
+    if cand.len() >= 2 && !cand.contains('(') && !cand.contains(')') {
+        Some(cand.to_owned())
+    } else {
+        None
+    }
+}
+
+fn summarize_physical_context(nwp_steps: &[SampledStep]) -> Value {
+    let active: Vec<&SampledStep> = nwp_steps
+        .iter()
+        .filter(|s| s.lead_h >= -1.0 && s.lead_h <= 48.0)
+        .collect();
+    if active.is_empty() {
+        return Value::Null;
+    }
+    let peak_mucape = active
+        .iter()
+        .filter_map(|s| s.mucape_j_kg)
+        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))));
+    let min_cin = active
+        .iter()
+        .filter_map(|s| s.cin_j_kg)
+        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.min(v))));
+    let peak_tcwv = active
+        .iter()
+        .filter_map(|s| s.tcwv_mm)
+        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))));
+    let p90_local_max = active
+        .iter()
+        .filter_map(|s| s.p90_mm_hr.map(p90_local_peak))
+        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))));
+
+    // Vector-averaged wind over active 0..24h (fallback 0..48h)
+    let mut sum_u = 0.0_f64;
+    let mut sum_v = 0.0_f64;
+    let mut sum_spd = 0.0_f64;
+    let mut w_cnt = 0usize;
+    for s in active.iter().filter(|s| s.lead_h <= 24.0) {
+        if let (Some(spd), Some(dir)) = (s.wind_speed_ms, s.wind_dir_deg) {
+            let rad = dir.to_radians();
+            // Meteorological direction: wind blows FROM dir -> u = -spd * sin(dir), v = -spd * cos(dir)
+            sum_u += -spd * rad.sin();
+            sum_v += -spd * rad.cos();
+            sum_spd += spd;
+            w_cnt += 1;
+        }
+    }
+    if w_cnt == 0 {
+        for s in &active {
+            if let (Some(spd), Some(dir)) = (s.wind_speed_ms, s.wind_dir_deg) {
+                let rad = dir.to_radians();
+                sum_u += -spd * rad.sin();
+                sum_v += -spd * rad.cos();
+                sum_spd += spd;
+                w_cnt += 1;
+            }
+        }
+    }
+    let (dominant_wind_ms, wind_dir_deg) = if w_cnt > 0 {
+        let mean_u = sum_u / w_cnt as f64;
+        let mean_v = sum_v / w_cnt as f64;
+        let mean_spd = sum_spd / w_cnt as f64;
+        let dir = (-mean_u).atan2(-mean_v).to_degrees().rem_euclid(360.0);
+        (Some(round1(mean_spd)), Some(dir.round()))
+    } else {
+        (None, None)
+    };
+
+    let w_oro_max = active
+        .iter()
+        .filter_map(|s| s.w_oro_proxy)
+        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))));
+    let w_oro_min = active
+        .iter()
+        .filter_map(|s| s.w_oro_proxy)
+        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.min(v))));
+    let w_oro_regime = match (w_oro_max, w_oro_min) {
+        (Some(mx), _) if mx > 0.03 => Some("windward"),
+        (_, Some(mn)) if mn < -0.03 => Some("leeward"),
+        (Some(_), Some(_)) => Some("flat"),
+        _ => None,
+    };
+
+    json!({
+        "peak_mucape_j_kg": peak_mucape.map(round1),
+        "min_cin_j_kg": min_cin.map(round1),
+        "peak_tcwv_mm": peak_tcwv.map(round1),
+        "dominant_wind_ms": dominant_wind_ms,
+        "wind_dir_deg": wind_dir_deg,
+        "w_oro_regime": w_oro_regime,
+        "p90_local_peak_mm_hr": p90_local_max.map(round1),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -3122,6 +3230,7 @@ fn compute_single_site_verdict(
                         trigger: a.trigger.clone(),
                         source: frame.source.clone(),
                         label: a.label.clone(),
+                        state: extract_alert_state(a.state.as_deref(), a.label.as_deref()),
                         nearest_reference: None,
                         code: a.code.clone(),
                         valid_utc: valid_utc.clone(),
@@ -3558,6 +3667,8 @@ fn compute_single_site_verdict(
         rs_obj.insert("antecedent_note".to_owned(), json!(note));
     }
 
+    let physical_context = summarize_physical_context(nwp_steps);
+
     let verdict = json!({
         "location": Value::Object(loc_obj),
         "coverage": {
@@ -3566,6 +3677,7 @@ fn compute_single_site_verdict(
             "in_flood_basin": in_flood_basin,
         },
         "risk_summary": Value::Object(rs_obj),
+        "physical_context": physical_context,
         "outlook_windows": outlook_windows,
         "rainfall": {
             "now_mm_hr": round2(now_mm_hr),
@@ -3734,6 +3846,7 @@ fn tool_list_active_alerts(state: &ApiState, args: Value) -> Result<Value, Strin
             if tier_filter != "all" && tier_lc != tier_filter {
                 continue;
             }
+            let alert_state = extract_alert_state(a.state.as_deref(), a.label.as_deref());
             let nearest_ref = ref_points
                 .iter()
                 .map(|(rlat, rlon, name)| (haversine_km(a.lat, a.lon, *rlat, *rlon), name))
@@ -3741,17 +3854,23 @@ fn tool_list_active_alerts(state: &ApiState, args: Value) -> Result<Value, Strin
                 .min_by(|x, y| x.0.total_cmp(&y.0))
                 .map(|(d, name)| format!("near {name} ({:.0} km)", d));
 
-            if let Some(ref reg) = region_lc
-                && !matches_region_text(
-                    reg,
-                    &[
-                        a.label.as_deref(),
-                        a.code.as_deref(),
-                        nearest_ref.as_deref(),
-                    ],
-                )
-            {
-                continue;
+            if let Some(ref reg) = region_lc {
+                // When alert has an explicit state, match against label/state/code only so
+                // cross-border nearest_reference never misfiles a station under the wrong state.
+                let matched_reg = if alert_state.is_some() {
+                    matches_region_text(
+                        reg,
+                        &[a.label.as_deref(), alert_state.as_deref(), a.code.as_deref()],
+                    )
+                } else {
+                    matches_region_text(
+                        reg,
+                        &[a.label.as_deref(), a.code.as_deref(), nearest_ref.as_deref()],
+                    )
+                };
+                if !matched_reg {
+                    continue;
+                }
             }
             if let Some((qlat, qlon, qrad)) = spatial_point {
                 let d = haversine_km(qlat, qlon, a.lat, a.lon);
@@ -3787,6 +3906,7 @@ fn tool_list_active_alerts(state: &ApiState, args: Value) -> Result<Value, Strin
                 trigger: a.trigger.clone(),
                 source: frame.source.clone(),
                 label: a.label.clone(),
+                state: alert_state,
                 nearest_reference: nearest_ref,
                 code: a.code.clone(),
                 valid_utc: valid_utc.clone(),
@@ -4404,14 +4524,15 @@ fn tool_get_area_briefing(state: &ApiState, args: Value) -> Result<Value, String
             }
         });
 
-    let (outlook_windows, centroid_meta) = if let Some((clat, clon)) = centroid {
+    let (outlook_windows, physical_context, centroid_meta) = if let Some((clat, clon)) = centroid {
         let sv = tool_get_site_verdict(state, json!({ "lat": clat, "lon": clon }))?;
         (
             sv.get("outlook_windows").cloned().unwrap_or_else(|| json!([])),
+            sv.get("physical_context").cloned().unwrap_or(Value::Null),
             sv.get("meta").cloned(),
         )
     } else {
-        (json!([]), None)
+        (json!([]), Value::Null, None)
     };
 
     let meta_out = centroid_meta.unwrap_or_else(|| {
@@ -4507,6 +4628,7 @@ fn tool_get_area_briefing(state: &ApiState, args: Value) -> Result<Value, String
             "open_shelters": shelters_res.get("total_open").and_then(|v| v.as_u64()).unwrap_or(0),
             "total_occupants": shelters_res.get("total_occupants").and_then(|v| v.as_u64()).unwrap_or(0),
         },
+        "physical_context": physical_context,
         "outlook_windows": outlook_windows,
         "top_alerts": alerts_res.get("alerts").cloned().unwrap_or_else(|| json!([])),
         "elevated_rivers": rivers_res.get("stations").cloned().unwrap_or_else(|| json!([])),
@@ -6168,7 +6290,7 @@ mod tests {
                         "lon": 103.22,
                         "radius_km": 15.0,
                         "tier": "warning",
-                        "label": "East Coast",
+                        "label": "East Coast, Terengganu",
                         "code": "W1",
                         "peak_mm_hr": 52.0
                     }]
@@ -6245,13 +6367,14 @@ mod tests {
             assert_eq!(s["convective_potential"], "high");
         }
 
-        // Verify event_id dedupe collapses moving storm into 1 warning with event_id preserved
+        // Verify event_id dedupe collapses moving storm into 1 warning with event_id & explicit state preserved
         let al = run_tool(&state, "list_active_alerts", json!({ "horizon_hours": 6 }))?;
         assert_eq!(al["total_matched"], 1);
         assert_eq!(al["alerts"][0]["event_id"], "ff-N054E1031");
         assert_eq!(al["alerts"][0]["tier"], "warning");
+        assert_eq!(al["alerts"][0]["state"], "Terengganu");
 
-        // Verify delta_3h_m / trend / updated_utc in get_river_status & get_site_verdict
+        // Verify delta_3h_m / trend / updated_utc & physical_context in get_river_status, get_site_verdict, get_area_briefing
         let rv = run_tool(
             &state,
             "get_river_status",
@@ -6262,6 +6385,17 @@ mod tests {
         let sv = run_tool(&state, "get_site_verdict", json!({ "lat": 5.40, "lon": 103.10 }))?;
         assert_eq!(sv["nearby_rivers"][0]["delta_3h_m"], 0.9);
         assert_eq!(sv["nearby_rivers"][0]["trend"], "rising");
+        assert!(sv["physical_context"]["peak_mucape_j_kg"].is_number());
+        assert!(sv["physical_context"]["min_cin_j_kg"].is_number());
+        assert!(sv["physical_context"]["peak_tcwv_mm"].is_number());
+        assert!(sv["physical_context"]["dominant_wind_ms"].is_number());
+        let ab = run_tool(
+            &state,
+            "get_area_briefing",
+            json!({ "region": "Terengganu", "horizon_hours": 24 }),
+        )?;
+        assert!(ab["physical_context"]["peak_mucape_j_kg"].is_number());
+        assert!(ab["physical_context"]["peak_tcwv_mm"].is_number());
 
         // Verify relief_centers last_changed_utc & global_qpf run_utc / next_expected_update_utc
         let sh = run_tool(&state, "list_relief_centers", json!({}))?;
