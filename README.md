@@ -1,6 +1,12 @@
-# ARUS
+# ARUS — Hydrological Intelligence Platform
 
-ARUS is a Rust 3D flood simulation and forecasting platform for hydrologists, drainage engineers, and forecast operators.
+> **From rainfall to flood. From prediction to prevention.**
+
+ARUS is an open-source, globally portable Rust hydrological intelligence and 3D flood simulation platform powered by the `hydr` 2D shallow-water hydraulic engine. Built for hydrologists, urban planners, drainage engineers, forecast operators, and public communities — covering real-time flood nowcasting, infrastructure planning, development impact assessment, and flood mitigation simulation.
+
+Developed by the **Malaysia AI Technical Alliance ([MATA](https://mata.ngo))**. The public live instance at [arus.mata.ngo](https://arus.mata.ngo) runs as a live operational proof using regional Malaysian hydrological, radar, river-gauge, and relief-center feeds. ARUS itself is globally portable and **BYOD (Bring Your Own Data)**: any organization can self-host ARUS anywhere in the world by connecting its own terrain (DEM), weather/radar, river-gauge, and relief-center feeds.
+
+- **AI / MCP Endpoint (`POST /mcp`)**: Connect Claude, ChatGPT, Cursor, or ops bots directly to ARUS. See [MCP Agent & Integration Guide](docs/mcp-agent-guide.md).
 
 ![ARUS 3D Flood Simulation Studio](docs/screenshots/studio-3d-flood.png)
 

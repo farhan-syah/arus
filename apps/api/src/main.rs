@@ -45,7 +45,10 @@ async fn serve(args: ApiArgs) -> Result<(), String> {
     let listener = TcpListener::bind(&args.bind)
         .await
         .map_err(|error| format!("bind {} failed: {error}", args.bind))?;
-    axum::serve(listener, router(state))
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
         .await
         .map_err(|error| error.to_string())
 }

@@ -3,6 +3,7 @@
 pub mod basin_jobs;
 pub mod config;
 pub mod context;
+pub mod mcp;
 pub mod sim;
 pub mod video;
 
@@ -55,17 +56,20 @@ const MAX_RIVER_NETWORK_STEPS: usize = 168;
 const MAX_HOSTED_BASIN_JOB_STEPS: usize = 48;
 const MAX_RIVER_NETWORK_WORKLOAD: usize = 200_000;
 const RIVER_NETWORK_PERMIT_WAIT_SECS: u64 = 3;
-const WEATHER_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const WEATHER_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const WEATHER_CACHE_TTL_SECS: u64 = 30 * 60;
+const BASIN_GRID_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const PNG_DECODE_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const TELEMETRY_MAX_REQUESTS_PER_WINDOW: usize = 30;
 const TELEMETRY_WINDOW_SECS: u64 = 60;
 const TELEMETRY_MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Debug)]
-struct DecodedWeatherFrame {
-    rgba: Vec<u8>,
-    width: usize,
-    height: usize,
+pub(crate) struct DecodedWeatherFrame {
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) channels: usize,
 }
 
 #[derive(Debug)]
@@ -78,14 +82,14 @@ struct WeatherCacheEntry {
 
 #[derive(Debug)]
 struct WeatherCacheInner {
-    entries: HashMap<(String, u32), WeatherCacheEntry>,
+    entries: HashMap<String, WeatherCacheEntry>,
     total_bytes: usize,
     seq: u64,
 }
 
-/// Byte-bounded LRU + TTL cache for decoded global weather PNG frames.
+/// Byte-bounded LRU + TTL cache for decoded weather and radar PNG frames.
 #[derive(Debug)]
-struct WeatherPointCache {
+pub(crate) struct WeatherPointCache {
     inner: Mutex<WeatherCacheInner>,
     max_bytes: usize,
     ttl: Duration,
@@ -104,7 +108,7 @@ impl WeatherPointCache {
         }
     }
 
-    fn get(&self, key: &(String, u32)) -> Option<Arc<DecodedWeatherFrame>> {
+    pub(crate) fn get(&self, key: &str) -> Option<Arc<DecodedWeatherFrame>> {
         let mut inner = self
             .inner
             .lock()
@@ -127,7 +131,7 @@ impl WeatherPointCache {
         Some(Arc::clone(&entry.frame))
     }
 
-    fn insert(&self, key: (String, u32), frame: Arc<DecodedWeatherFrame>) {
+    pub(crate) fn insert(&self, key: String, frame: Arc<DecodedWeatherFrame>) {
         let bytes = frame.rgba.len();
         if bytes > self.max_bytes {
             return;
@@ -139,7 +143,7 @@ impl WeatherPointCache {
         let now = Instant::now();
 
         // Purge expired entries first.
-        let expired_keys: Vec<(String, u32)> = inner
+        let expired_keys: Vec<String> = inner
             .entries
             .iter()
             .filter(|(_, e)| now.duration_since(e.inserted_at) > self.ttl)
@@ -199,6 +203,201 @@ impl WeatherPointCache {
             .entries
             .len()
     }
+}
+
+/// Cached live hydrodynamic basin grid parsed from `live/<basin>/grid.json`.
+#[derive(Debug)]
+pub(crate) struct CachedBasinGrid {
+    pub(crate) id: String,
+    pub(crate) bounds: [f64; 4],
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) max_depth_m: Vec<f32>,
+    pub(crate) mtime_utc: Option<String>,
+}
+
+#[derive(Debug)]
+struct BasinGridCacheEntry {
+    grid: Arc<CachedBasinGrid>,
+    last_used_seq: u64,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+struct BasinGridCacheInner {
+    entries: HashMap<String, BasinGridCacheEntry>,
+    total_bytes: usize,
+    seq: u64,
+}
+
+/// Byte-bounded mtime-keyed cache for parsed live basin depth grids.
+#[derive(Debug)]
+pub(crate) struct BasinGridCache {
+    inner: Mutex<BasinGridCacheInner>,
+    max_bytes: usize,
+}
+
+impl BasinGridCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(BasinGridCacheInner {
+                entries: HashMap::new(),
+                total_bytes: 0,
+                seq: 0,
+            }),
+            max_bytes,
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<Arc<CachedBasinGrid>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.seq = inner.seq.wrapping_add(1);
+        let seq = inner.seq;
+        let entry = inner.entries.get_mut(key)?;
+        entry.last_used_seq = seq;
+        Some(Arc::clone(&entry.grid))
+    }
+
+    pub(crate) fn insert(&self, key: String, grid: Arc<CachedBasinGrid>) {
+        let bytes = grid.max_depth_m.len().saturating_mul(4);
+        if bytes > self.max_bytes {
+            return;
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(prev) = inner.entries.remove(&key) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(prev.bytes);
+        }
+        while inner.total_bytes.saturating_add(bytes) > self.max_bytes {
+            let lru_key = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used_seq)
+                .map(|(k, _)| k.clone());
+            let Some(evict_key) = lru_key else {
+                break;
+            };
+            if let Some(removed) = inner.entries.remove(&evict_key) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        inner.seq = inner.seq.wrapping_add(1);
+        let seq = inner.seq;
+        inner.total_bytes = inner.total_bytes.saturating_add(bytes);
+        inner.entries.insert(
+            key,
+            BasinGridCacheEntry {
+                grid,
+                last_used_seq: seq,
+                bytes,
+            },
+        );
+    }
+}
+
+/// File payload paired with filesystem mtime metadata for provenance envelopes.
+#[derive(Debug, Clone)]
+pub(crate) struct LoadedFile<T> {
+    pub(crate) data: T,
+    pub(crate) mtime_utc: Option<String>,
+    pub(crate) mtime_epoch_s: Option<i64>,
+}
+
+pub(crate) fn format_utc_rfc3339(ts_secs: i64) -> Option<String> {
+    let dt = time::OffsetDateTime::from_unix_timestamp(ts_secs).ok()?;
+    dt.format(&time::format_description::well_known::Rfc3339)
+        .ok()
+}
+
+pub(crate) fn parse_utc_rfc3339_secs(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    time::OffsetDateTime::parse(trimmed, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|dt| dt.unix_timestamp())
+}
+
+pub(crate) fn file_mtime_info(path: &std::path::Path) -> (Option<String>, Option<i64>, (u64, u32)) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (None, None, (0, 0));
+    };
+    let Ok(modified) = meta.modified() else {
+        return (None, None, (0, 0));
+    };
+    let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) else {
+        return (None, None, (0, 0));
+    };
+    let secs_u64 = dur.as_secs();
+    let nanos = dur.subsec_nanos();
+    let secs_i64 = i64::try_from(secs_u64).ok();
+    let rfc = secs_i64.and_then(format_utc_rfc3339);
+    (rfc, secs_i64, (secs_u64, nanos))
+}
+
+pub(crate) fn load_json_file<T: serde::de::DeserializeOwned>(
+    dir: &std::path::Path,
+    fname: &str,
+) -> Option<LoadedFile<T>> {
+    let path = resolve_data_file(dir, fname)?;
+    let (mtime_utc, mtime_epoch_s, _) = file_mtime_info(&path);
+    let raw = std::fs::read(&path).ok()?;
+    let data = serde_json::from_slice::<T>(&raw).ok()?;
+    Some(LoadedFile {
+        data,
+        mtime_utc,
+        mtime_epoch_s,
+    })
+}
+
+pub(crate) fn decode_png_cached(
+    cache: &WeatherPointCache,
+    path: &std::path::Path,
+) -> Option<Arc<DecodedWeatherFrame>> {
+    let (_, _, (mtime_s, mtime_ns)) = file_mtime_info(path);
+    let key = format!("{}#{mtime_s}:{mtime_ns}", path.display());
+    if let Some(hit) = cache.get(&key) {
+        return Some(hit);
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_limits(png::Limits {
+        bytes: PNG_DECODE_LIMIT_BYTES,
+    });
+    let mut reader = decoder.read_info().ok()?;
+    let out_size = reader.output_buffer_size();
+    if out_size > PNG_DECODE_LIMIT_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; out_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    let channels = match info.color_type {
+        png::ColorType::Rgba => 4usize,
+        png::ColorType::Rgb => 3usize,
+        png::ColorType::GrayscaleAlpha => 2usize,
+        png::ColorType::Grayscale => 1usize,
+        _ => return None,
+    };
+    let width = info.width as usize;
+    let height = info.height as usize;
+    if width == 0 || height == 0 || buf.len() < width.saturating_mul(height).saturating_mul(channels) {
+        return None;
+    }
+    let decoded = Arc::new(DecodedWeatherFrame {
+        rgba: buf,
+        width,
+        height,
+        channels,
+    });
+    cache.insert(key, Arc::clone(&decoded));
+    Some(decoded)
 }
 
 #[derive(Debug)]
@@ -271,13 +470,15 @@ fn append_telemetry_line(log_path: &std::path::Path, line: &str, max_bytes: u64)
 pub struct ApiState {
     archive: Arc<Archive>,
     catalog_path: Option<PathBuf>,
-    context_dir: Option<PathBuf>,
+    pub(crate) context_dir: Option<PathBuf>,
     interactive: Arc<InteractiveStore>,
     jobs: Arc<JobStore>,
     basin_jobs: Arc<BasinJobStore>,
-    config: Arc<ServerConfig>,
+    pub(crate) config: Arc<ServerConfig>,
     river_network_semaphore: Arc<Semaphore>,
-    weather_cache: Arc<WeatherPointCache>,
+    pub(crate) weather_cache: Arc<WeatherPointCache>,
+    pub(crate) basin_grid_cache: Arc<BasinGridCache>,
+    pub(crate) mcp_limiter: Arc<mcp::McpRateLimiter>,
     telemetry_limiter: Arc<TelemetryRateLimiter>,
     telemetry_write_lock: Arc<Mutex<()>>,
 }
@@ -298,6 +499,8 @@ impl ApiState {
                 WEATHER_CACHE_MAX_BYTES,
                 Duration::from_secs(WEATHER_CACHE_TTL_SECS),
             )),
+            basin_grid_cache: Arc::new(BasinGridCache::new(BASIN_GRID_CACHE_MAX_BYTES)),
+            mcp_limiter: Arc::new(mcp::McpRateLimiter::from_env()),
             telemetry_limiter: Arc::new(TelemetryRateLimiter::new(
                 TELEMETRY_MAX_REQUESTS_PER_WINDOW,
                 Duration::from_secs(TELEMETRY_WINDOW_SECS),
@@ -446,6 +649,12 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/v1/telemetry/error",
             post(post_client_error).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
+            "/mcp",
+            post(mcp::handle_mcp_post)
+                .options(mcp::handle_mcp_options)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/runs/{run_id}", get(render_run_html))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -1424,13 +1633,13 @@ async fn get_boundaries(State(state): State<ApiState>) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn env_flag_enabled(name: &str) -> bool {
+pub(crate) fn env_flag_enabled(name: &str) -> bool {
     std::env::var(name)
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false)
 }
 
-fn live_f1_basin_allowed(basin: &str) -> bool {
+pub(crate) fn live_f1_basin_allowed(basin: &str) -> bool {
     if !env_flag_enabled("ARUS_HIDE_LIVE_F1") {
         return true;
     }
@@ -1693,6 +1902,9 @@ async fn get_live_alerts(
 }
 
 async fn get_live_waterlevels(State(state): State<ApiState>) -> Response {
+    if env_flag_enabled("ARUS_HIDE_LIVE_RV1") {
+        return Json(serde_json::json!({ "stations": [] })).into_response();
+    }
     let Some(dir) = state.context_dir.clone() else {
         return Json(serde_json::json!({ "stations": [] })).into_response();
     };
@@ -1730,6 +1942,9 @@ struct CrossSectionQuery {
 }
 
 async fn get_live_river_stage_forecast(State(state): State<ApiState>) -> Response {
+    if env_flag_enabled("ARUS_HIDE_LIVE_RV1") {
+        return Json(serde_json::json!({ "stations": {} })).into_response();
+    }
     let Some(dir) = state.context_dir.clone() else {
         return Json(serde_json::json!({ "stations": {} })).into_response();
     };
@@ -1809,21 +2024,16 @@ async fn get_live_cross_section(
     State(state): State<ApiState>,
     Query(q): Query<CrossSectionQuery>,
 ) -> Response {
+    if env_flag_enabled("ARUS_HIDE_LIVE_RV1") {
+        return Json(serde_json::json!({ "found": false })).into_response();
+    }
     let Some(dir) = state.context_dir.clone() else {
         return Json(serde_json::json!({ "found": false })).into_response();
     };
     let lat = q.lat;
     let lon = q.lon;
     let max_dist_m = q.max_dist_m.unwrap_or(650.0).clamp(50.0, 2000.0);
-    let river_hint = q
-        .river
-        .unwrap_or_default()
-        .to_lowercase()
-        .replace("sungai ", "")
-        .replace("sg. ", "")
-        .replace("sg ", "")
-        .trim()
-        .to_string();
+    let _ = &q.river;
 
     let found = tokio::task::spawn_blocking(move || -> Option<serde_json::Value> {
         let path = resolve_data_file(&dir, "t1-xs-index.json")?;
@@ -1847,9 +2057,9 @@ async fn get_live_cross_section(
                     if d_m > max_dist_m {
                         continue;
                     }
-                    let rname = t.get("river").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-                    let same = river_hint.len() >= 3 && rname.contains(&river_hint);
-                    let score = if same { d_m * 0.25 } else { d_m };
+                    let top_w = t.get("top_width_m").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let w_bonus = if d_m <= 180.0 { (top_w * 0.4).min(60.0) } else { 0.0 };
+                    let score = (d_m - w_bonus).max(0.0);
                     if best.map(|(bs, _, _)| score < bs).unwrap_or(true) {
                         best = Some((score, d_m, t));
                     }
@@ -1859,6 +2069,11 @@ async fn get_live_cross_section(
         best.map(|(_, d_m, t)| {
             let mut obj = t.clone();
             if let Some(m) = obj.as_object_mut() {
+                if !m.contains_key("river")
+                    && let Some(rn) = m.get("river_name").cloned()
+                {
+                    m.insert("river".to_string(), rn);
+                }
                 m.insert("found".to_string(), serde_json::json!(true));
                 m.insert("snap_dist_m".to_string(), serde_json::json!(d_m.round()));
             }
@@ -1884,7 +2099,7 @@ struct WaterbodyQuery {
     lon: f64,
 }
 
-fn resolve_data_file(dir: &std::path::Path, fname: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn resolve_data_file(dir: &std::path::Path, fname: &str) -> Option<std::path::PathBuf> {
     let cand = dir.join(fname);
     if cand.is_file() {
         return Some(cand);
@@ -2089,7 +2304,7 @@ async fn get_live_river_channels(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn resolve_weather_global_dir(state: &ApiState) -> Option<std::path::PathBuf> {
+pub(crate) fn resolve_weather_global_dir(state: &ApiState) -> Option<std::path::PathBuf> {
     if let Ok(env_dir) = std::env::var("ARUS_WEATHER_GLOBAL_DIR")
         && !env_dir.trim().is_empty()
     {
@@ -2165,7 +2380,7 @@ async fn get_weather_global_step(
     }
 }
 
-fn resolve_weather_regional_dir(state: &ApiState) -> Option<std::path::PathBuf> {
+pub(crate) fn resolve_weather_regional_dir(state: &ApiState) -> Option<std::path::PathBuf> {
     if let Ok(env_dir) = std::env::var("ARUS_WEATHER_REGIONAL_DIR")
         && !env_dir.trim().is_empty()
     {
@@ -2333,31 +2548,13 @@ async fn get_weather_point(
             serde_json::from_str(&meta_raw).map_err(|e| format!("parse meta: {e}"))?;
         let mut series = Vec::with_capacity(meta.steps_h.len());
         for &step_h in &meta.steps_h {
-            let cache_key = (meta.run_utc.clone(), step_h);
-            let frame = if let Some(cached) = weather_cache.get(&cache_key) {
-                cached
-            } else {
-                let p = wdir.join(format!("step_{step_h:03}.png"));
-                let Ok(file) = std::fs::File::open(&p) else {
-                    continue;
-                };
-                let decoder = png::Decoder::new(std::io::BufReader::new(file));
-                let Ok(mut reader) = decoder.read_info() else {
-                    continue;
-                };
-                let mut buf = vec![0u8; reader.output_buffer_size()];
-                let Ok(info) = reader.next_frame(&mut buf) else {
-                    continue;
-                };
-                buf.truncate(info.buffer_size());
-                let decoded = Arc::new(DecodedWeatherFrame {
-                    rgba: buf,
-                    width: info.width as usize,
-                    height: info.height as usize,
-                });
-                weather_cache.insert(cache_key, Arc::clone(&decoded));
-                decoded
+            let p = wdir.join(format!("step_{step_h:03}.png"));
+            let Some(frame) = decode_png_cached(&weather_cache, &p) else {
+                continue;
             };
+            if frame.channels < 4 {
+                continue;
+            }
             let (u, v, tp3h) = sample_weather_rgba(
                 &frame.rgba,
                 frame.width,
@@ -2399,26 +2596,14 @@ async fn get_weather_point(
                     if sm % 60 != 0 && sm != 0 {
                         continue;
                     }
-                    let Ok(file) = std::fs::File::open(rd.join(format!("step_{sm}.png"))) else {
+                    let p = rd.join(format!("step_{sm}.png"));
+                    let Some(frame) = decode_png_cached(&weather_cache, &p) else {
                         continue;
                     };
-                    let decoder = png::Decoder::new(std::io::BufReader::new(file));
-                    let Ok(mut reader) = decoder.read_info() else {
-                        continue;
-                    };
-                    let mut buf = vec![0u8; reader.output_buffer_size()];
-                    let Ok(info) = reader.next_frame(&mut buf) else {
-                        continue;
-                    };
-                    let tw = info.width as usize;
-                    let th = info.height as usize;
-                    let ch = match info.color_type {
-                        png::ColorType::Rgba => 4usize,
-                        png::ColorType::Rgb => 3usize,
-                        png::ColorType::GrayscaleAlpha => 2usize,
-                        png::ColorType::Grayscale => 1usize,
-                        _ => continue,
-                    };
+                    let tw = frame.width;
+                    let th = frame.height;
+                    let ch = frame.channels;
+                    let buf = &frame.rgba;
                     if tw < 2 || th < 2 || buf.len() < tw * th * ch {
                         continue;
                     }
@@ -3484,12 +3669,13 @@ mod job_queue_tests {
                 rgba: vec![1u8; size],
                 width: 1,
                 height: size / 4,
+                channels: 4,
             })
         };
 
-        let k1 = ("2026-01-01T00:00:00Z".to_owned(), 0);
-        let k2 = ("2026-01-01T00:00:00Z".to_owned(), 3);
-        let k3 = ("2026-01-01T00:00:00Z".to_owned(), 6);
+        let k1 = "2026-01-01T00:00:00Z#0".to_owned();
+        let k2 = "2026-01-01T00:00:00Z#3".to_owned();
+        let k3 = "2026-01-01T00:00:00Z#6".to_owned();
 
         cache.insert(k1.clone(), make_frame(400));
         cache.insert(k2.clone(), make_frame(400));

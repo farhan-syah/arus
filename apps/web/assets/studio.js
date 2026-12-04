@@ -1078,6 +1078,215 @@ function registerTideMarkerIcons(targetMap) {
 
   layersReady = true;
   applyPendingFocusIfReady();
+  applyUrlOverlayIfReady();
+}
+
+const URL_ANN_PALETTE = {
+  red: '#ef4444',
+  amber: '#f59e0b',
+  blue: '#3b82f6',
+  green: '#22c55e',
+  purple: '#a855f7',
+};
+
+function sanitizeUrlAnnColor(raw) {
+  if (typeof raw !== 'string') return '#ef4444';
+  const s = raw.trim().toLowerCase();
+  if (URL_ANN_PALETTE[s]) return URL_ANN_PALETTE[s];
+  if (/^#[0-9a-f]{6}$/.test(s)) return s;
+  return '#ef4444';
+}
+
+function sanitizeUrlAnnLabel(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 60);
+}
+
+function decodeBase64UrlJson(encoded) {
+  if (typeof encoded !== 'string' || encoded.length === 0 || encoded.length > 4096) return null;
+  try {
+    const b64 = encoded.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const bin = atob(b64 + pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    const text = new TextDecoder().decode(bytes);
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed.slice(0, 12) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function makeCircleRing(lat, lon, radiusKm, steps = 36) {
+  const ring = [];
+  const latRad = (lat * Math.PI) / 180;
+  const dLat = radiusKm / 111.32;
+  const dLon = radiusKm / (111.32 * Math.max(0.1, Math.cos(latRad)));
+  for (let i = 0; i <= steps; i += 1) {
+    const theta = (i / steps) * 2 * Math.PI;
+    ring.push([lon + dLon * Math.cos(theta), lat + dLat * Math.sin(theta)]);
+  }
+  return ring;
+}
+
+function applyUrlOverlayIfReady() {
+  if (!map || !layersReady || !state.urlOverlay) return;
+  const { layers, timeUtc, annotations } = state.urlOverlay;
+
+  // Apply requested live layer subset when provided in URL (?layers=...)
+  if (Array.isArray(layers) && layers.length) {
+    const wanted = new Set(layers);
+    const layerGroups = {
+      flood: ['arus-flood'],
+      alerts: ['arus-alerts', 'arus-alert-'],
+      rain_wind: ['arus-wx', 'arus-rain', 'arus-wind', 'arus-radar'],
+      rivers: ['arus-hotspots-river', 'arus-waterlevel'],
+      shelters: ['arus-shelter'],
+      channels: ['arus-channel', 'arus-river-channel'],
+    };
+    try {
+      const styleLayers = map.getStyle()?.layers || [];
+      for (const sl of styleLayers) {
+        for (const [groupKey, prefixes] of Object.entries(layerGroups)) {
+          if (prefixes.some((p) => sl.id.startsWith(p))) {
+            map.setLayoutProperty(sl.id, 'visibility', wanted.has(groupKey) ? 'visible' : 'none');
+            break;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  // Apply target timestamp (?t=...) if frames are loaded; clamp & display read-only badge when out of range
+  if (typeof timeUtc === 'string' && timeUtc) {
+    const targetMs = Date.parse(timeUtc);
+    if (Number.isFinite(targetMs) && Array.isArray(state.frames) && state.frames.length) {
+      let bestIdx = 0;
+      let bestDiff = Infinity;
+      let minMs = Infinity;
+      let maxMs = -Infinity;
+      for (let i = 0; i < state.frames.length; i += 1) {
+        const fMs = Date.parse(state.frames[i]?.valid_utc || '');
+        if (!Number.isFinite(fMs)) continue;
+        if (fMs < minMs) minMs = fMs;
+        if (fMs > maxMs) maxMs = fMs;
+        const diff = Math.abs(fMs - targetMs);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestIdx = i;
+        }
+      }
+      if (bestDiff < Infinity) {
+        state.frameIdx = bestIdx;
+        const scrubber = $('scrubber');
+        if (scrubber) scrubber.value = String(bestIdx);
+        if ((targetMs < minMs || targetMs > maxMs) && !document.getElementById('arus-url-time-badge')) {
+          const badge = document.createElement('div');
+          badge.id = 'arus-url-time-badge';
+          badge.style.cssText = 'position:fixed;bottom:14px;right:14px;z-index:20;background:rgba(15,23,42,0.88);color:#fde68a;font-size:12px;padding:6px 10px;border-radius:6px;pointer-events:none;';
+          badge.textContent = `Requested time ${timeUtc} clamped to nearest frame`;
+          document.body.appendChild(badge);
+        }
+      }
+    }
+  }
+
+  if (!Array.isArray(annotations) || !annotations.length) return;
+  const features = [];
+  for (const item of annotations) {
+    if (!item || typeof item !== 'object') continue;
+    const color = sanitizeUrlAnnColor(item.color);
+    const label = sanitizeUrlAnnLabel(item.label);
+    if (item.type === 'circle') {
+      const lat = Number(item.lat), lon = Number(item.lon), r = Number(item.radius_km);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(r) || r <= 0 || r > 250) continue;
+      features.push({
+        type: 'Feature',
+        properties: { kind: 'circle', color },
+        geometry: { type: 'Polygon', coordinates: [makeCircleRing(lat, lon, r)] },
+      });
+      if (label) {
+        features.push({
+          type: 'Feature',
+          properties: { kind: 'label', color, label },
+          geometry: { type: 'Point', coordinates: [lon, lat] },
+        });
+      }
+    } else if (item.type === 'pin') {
+      const lat = Number(item.lat), lon = Number(item.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      features.push({
+        type: 'Feature',
+        properties: { kind: 'pin', color, label },
+        geometry: { type: 'Point', coordinates: [lon, lat] },
+      });
+    } else if (item.type === 'arrow') {
+      const fla = Number(item.from_lat), flo = Number(item.from_lon);
+      const tla = Number(item.to_lat), tlo = Number(item.to_lon);
+      if (![fla, flo, tla, tlo].every(Number.isFinite)) continue;
+      features.push({
+        type: 'Feature',
+        properties: { kind: 'arrow', color },
+        geometry: { type: 'LineString', coordinates: [[flo, fla], [tlo, tla]] },
+      });
+      features.push({
+        type: 'Feature',
+        properties: { kind: 'pin', color, label },
+        geometry: { type: 'Point', coordinates: [tlo, tla] },
+      });
+    }
+  }
+  const fc = { type: 'FeatureCollection', features };
+  if (map.getSource('arus-url-annotations')) {
+    map.getSource('arus-url-annotations').setData(fc);
+    return;
+  }
+  map.addSource('arus-url-annotations', { type: 'geojson', data: fc });
+  map.addLayer({
+    id: 'arus-url-ann-fill',
+    type: 'fill',
+    source: 'arus-url-annotations',
+    filter: ['==', ['get', 'kind'], 'circle'],
+    paint: { 'fill-color': ['get', 'color'], 'fill-opacity': 0.16 },
+  });
+  map.addLayer({
+    id: 'arus-url-ann-line',
+    type: 'line',
+    source: 'arus-url-annotations',
+    filter: ['in', ['get', 'kind'], ['literal', ['circle', 'arrow']]],
+    paint: { 'line-color': ['get', 'color'], 'line-width': 2.5, 'line-opacity': 0.9 },
+  });
+  map.addLayer({
+    id: 'arus-url-ann-point',
+    type: 'circle',
+    source: 'arus-url-annotations',
+    filter: ['==', ['get', 'kind'], 'pin'],
+    paint: {
+      'circle-radius': 6,
+      'circle-color': ['get', 'color'],
+      'circle-stroke-color': '#ffffff',
+      'circle-stroke-width': 2,
+    },
+  });
+  map.addLayer({
+    id: 'arus-url-ann-label',
+    type: 'symbol',
+    source: 'arus-url-annotations',
+    filter: ['all', ['==', ['geometry-type'], 'Point'], ['!=', ['get', 'label'], '']],
+    layout: {
+      'text-field': ['get', 'label'],
+      'text-size': 12,
+      'text-offset': [0, 1.3],
+      'text-anchor': 'top',
+      'text-allow-overlap': true,
+    },
+    paint: {
+      'text-color': '#ffffff',
+      'text-halo-color': '#0f172a',
+      'text-halo-width': 1.5,
+    },
+  });
 }
 
 function updateDomainOutline(bounds) {
@@ -2760,7 +2969,23 @@ function renderSiteVerdict(isFrameTick = false) {
   const isWaterbody = locCtx.kind === 'waterbody';
   const isCoastal = locCtx.kind === 'coastal';
   const isRoad = locCtx.kind === 'road';
-  const nearGauge = isWaterChannel ? findNearestRiverGauge(lon, lat, 15.0, locCtx.featureName) : null;
+  const riverXs = isWaterChannel ? getOrFetchRiverCrossSection(lon, lat, locCtx.featureName || 'River') : null;
+  let nearGauge = null;
+  if (isWaterChannel && riverXs && riverXs.found && riverXs.bound_gauge_id) {
+    const liveList = Array.isArray(overlayState.waterLevels?.stations) ? overlayState.waterLevels.stations : [];
+    const hitG = liveList.find((s) => String(s.station_id || s.id || s.name) === String(riverXs.bound_gauge_id));
+    if (hitG) {
+      nearGauge = {
+        ...hitG,
+        distKm: Number.isFinite(Number(riverXs.bound_gauge_dist_km)) ? Number(riverXs.bound_gauge_dist_km) : 0,
+        sameRiver: true,
+        reachId: riverXs.reach_id,
+      };
+    }
+  }
+  if (isWaterChannel && !nearGauge) {
+    nearGauge = findNearestRiverGauge(lon, lat, 15.0, locCtx.featureName || riverXs?.river_name || '');
+  }
   const fVx = frames[fIdx]?.vx?.[idx] || 0;
   const fVy = frames[fIdx]?.vy?.[idx] || 0;
   const flowSpeedMs = Math.hypot(fVx, fVy);
@@ -2906,9 +3131,9 @@ function renderSiteVerdict(isFrameTick = false) {
   const svStatsEl = $('sv-stats');
   if (isWaterChannel) {
     const wwType = locCtx.kind === 'river' ? 'River' : 'Waterway';
-    const wwName = locCtx.featureName || (nearGauge?.river || nearGauge?.name) || wwType;
-    const riverXs = getOrFetchRiverCrossSection(lon, lat, wwName);
+    const wwName = locCtx.featureName || (riverXs?.river_name && riverXs.river_name !== 'River' ? riverXs.river_name : '') || (nearGauge?.river || nearGauge?.name) || wwType;
     const hasRiverData = hasLiveGauge || Boolean(riverXs && riverXs.found);
+    const riverOverbankM = Math.max(0, state.envelopeMode ? rawPeakM : rawNowM);
     if (svActionsEl) svActionsEl.classList.add('hidden');
     if (svStatsEl) svStatsEl.classList.add('hidden');
     if (svRiverGaugeEl) {
@@ -2917,7 +3142,7 @@ function renderSiteVerdict(isFrameTick = false) {
           wwName,
           nearGauge: hasLiveGauge ? nearGauge : null,
           riverXs,
-          overbankM: Math.max(0, shownGroundM),
+          overbankM: riverOverbankM,
           rainMmHr: pointRain,
           obsRain,
         });
@@ -11067,6 +11292,18 @@ function applyStartupParams() {
   if (qs.get('start_dry') === '1') state.simConfig.startDry = true;
   if (qs.get('evap') === '0') state.simConfig.enableEvap = false;
   if (qs.get('drain') === '0') state.simConfig.enableDrain = false;
+  const rawLayers = qs.get('layers');
+  const rawTime = qs.get('t');
+  const rawAnn = qs.get('ann');
+  if (rawLayers || rawTime || rawAnn) {
+    state.urlOverlay = {
+      layers: rawLayers
+        ? rawLayers.split(',').map((s) => s.trim()).filter(Boolean)
+        : [],
+      timeUtc: rawTime ? rawTime.trim() : null,
+      annotations: rawAnn ? decodeBase64UrlJson(rawAnn) : [],
+    };
+  }
   const drainMmHr = parseFloat(qs.get('drain_mm_hr'));
   if (Number.isFinite(drainMmHr) && drainMmHr >= 0 && drainMmHr <= 200) {
     state.simConfig.urbanDrainMmHr = drainMmHr;
