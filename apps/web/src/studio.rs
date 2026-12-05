@@ -483,6 +483,12 @@ fn StudioShell() -> Element {
                     span { "Rain & Wind" }
                 }
                 label { class: "ov-toggle",
+                    input { id: "ov-synoptic", r#type: "checkbox" }
+                    span { class: "syn-swatch" }
+                    span { "Storm Systems" }
+                    span { id: "ov-synoptic-count", class: "ov-count", "" }
+                }
+                label { class: "ov-toggle",
                     input { id: "ov-river-channels", r#type: "checkbox" }
                     span { class: "ch-swatch" }
                     span { "Channel Widths" }

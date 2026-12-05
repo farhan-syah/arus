@@ -588,6 +588,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/live/ff1", get(get_live_ff1))
         .route("/api/v1/live/alerts", get(get_live_alerts))
         .route("/api/v1/weather/global/meta", get(get_weather_global_meta))
+        .route("/api/v1/weather/global/synoptic", get(get_weather_global_synoptic))
         .route("/api/v1/weather/global/{step}", get(get_weather_global_step))
         .route("/api/v1/weather/regional/meta", get(get_weather_regional_meta))
         .route("/api/v1/weather/regional/{step}", get(get_weather_regional_step))
@@ -2371,6 +2372,67 @@ async fn get_weather_global_meta(State(state): State<ApiState>) -> Response {
             .status(StatusCode::NOT_FOUND)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"error":"global weather metadata unavailable"}"#))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    }
+}
+
+async fn get_weather_global_synoptic(
+    State(state): State<ApiState>,
+    req_headers: axum::http::HeaderMap,
+) -> Response {
+    let Some(wdir) = resolve_weather_global_dir(&state) else {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"error":"global weather dataset not configured"}"#))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    };
+    let path = wdir.join("synoptic.json");
+    let inm = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let etag = format!("\"synoptic-{}-{}\"", meta.len(), mtime);
+        let matched = inm.as_deref().is_some_and(|hdr| {
+            hdr.split(',').any(|tok| {
+                let t = tok.trim();
+                t == "*" || t == etag || t.strip_prefix("W/") == Some(etag.as_str())
+            })
+        });
+        if matched {
+            return Some((etag, None));
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        Some((etag, Some(bytes)))
+    })
+    .await
+    .ok()
+    .flatten();
+    match outcome {
+        Some((etag, None)) => Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "public, max-age=300")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response()),
+        Some((etag, Some(bytes))) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "public, max-age=300")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"error":"synoptic diagnostics unavailable"}"#))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
 }

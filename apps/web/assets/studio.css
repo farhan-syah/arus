@@ -2990,6 +2990,19 @@ body.pin-drop-mode .maplibregl-canvas-container {
   border: 1.5px dashed #dc2626;
   flex-shrink: 0;
 }
+.syn-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: rgba(147, 51, 234, 0.22);
+  border: 1.5px solid #9333ea;
+  flex-shrink: 0;
+}
+.arus-syn-popup .maplibregl-popup-content {
+  padding: 10px 12px 10px !important;
+  border-radius: 12px !important;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16) !important;
+}
 .ffr-pin {
   display: inline-flex;
   align-items: center;
