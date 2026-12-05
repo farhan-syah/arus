@@ -1418,7 +1418,10 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                     let w_exit_frac = if is_channel[idx] { ch_f[idx] } else { 1.0 };
                     match tw_opt {
                         Some(tw) => {
-                            let eff_crest = if spec.mask_ocean && pond_mask[idx] == 0 && !is_channel[idx] {
+                            // On real coastal tiles (mask_ocean=true), normal daily astronomical tide (<= 2.35 m MSL)
+                            // acts strictly as a downstream backwater/outfall-head boundary (locking outflow & gravity
+                            // drainage when eta <= tw) and only injects ocean surge when tw > 2.35 m MSL.
+                            let eff_crest = if spec.mask_ocean {
                                 eta.max(2.35)
                             } else {
                                 eta
@@ -2279,9 +2282,19 @@ mod tests {
             z_m: z,
             stops: vec![],
         };
-        let out = solve_bates_local_inertial(&spec).unwrap();
-        assert_eq!(out.final_depth_2cm[4 * cols + 1], 0, "open-ocean cell must be masked out of flood output");
-        assert!(out.final_depth_2cm[4 * cols + 5] > 10, "low coastal land cell must still flood from high tide");
+        let out_daily = solve_bates_local_inertial(&spec).unwrap();
+        assert_eq!(out_daily.final_depth_2cm[4 * cols + 1], 0, "open-ocean cell must be masked out of flood output");
+        assert_eq!(
+            out_daily.final_depth_2cm[4 * cols + 5],
+            0,
+            "normal daily high tide (1.8 m <= 2.35 m surge crest) must not flood dry coastal land"
+        );
+
+        let mut spec_surge = spec;
+        spec_surge.tailwater_stops = vec![TailwaterStop { start_s: 0.0, end_s: 1800.0, stage_m: 2.8 }];
+        let out_surge = solve_bates_local_inertial(&spec_surge).unwrap();
+        assert_eq!(out_surge.final_depth_2cm[4 * cols + 1], 0, "open-ocean cell must stay masked during storm surge");
+        assert!(out_surge.final_depth_2cm[4 * cols + 5] > 10, "low coastal land cell must flood during 2.8 m storm surge");
     }
 
     #[test]

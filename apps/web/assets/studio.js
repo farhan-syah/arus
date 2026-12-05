@@ -3147,34 +3147,19 @@ function renderSiteVerdict(isFrameTick = false) {
     if (svActionsEl) svActionsEl.classList.add('hidden');
     if (svStatsEl) svStatsEl.classList.add('hidden');
     if (svRiverGaugeEl) {
-      if (hasRiverData) {
-        svRiverGaugeEl.innerHTML = buildRiverCrossSectionSvg({
-          wwName,
-          nearGauge: hasLiveGauge ? nearGauge : null,
-          riverXs,
-          overbankM: riverOverbankM,
-          rainMmHr: pointRain,
-          obsRain,
-        });
-      } else {
-        const unmonNote = riverXs === null
+      const unmonNote = !hasRiverData
+        ? (riverXs === null
           ? `<div class="sv-xs-foot"><span class="sv-xs-meta">${_escShelter(wwName)} · Checking river telemetry…</span></div>`
-          : `<div class="sv-xs-foot"><span class="sv-xs-meta">${_escShelter(wwName)} · No river level monitoring in this region</span></div>`;
-        svRiverGaugeEl.innerHTML = buildLandImpactCrossSectionSvg({
-          title: wwName,
-          depthM: shownGroundM,
-          peakM: cf1PeakM,
-          ffeM: 0,
-          isRoad: false,
-          rainMmHr: pointRain,
-          obsRain,
-          s1Sat: null,
-          s1ApiMm: null,
-          envelopeMode: state.envelopeMode,
-          cut,
-          trendRateMHr,
-        }) + unmonNote;
-      }
+          : `<div class="sv-xs-foot"><span class="sv-xs-meta">${_escShelter(wwName)} · No river level monitoring in this region</span></div>`)
+        : '';
+      svRiverGaugeEl.innerHTML = buildRiverCrossSectionSvg({
+        wwName,
+        nearGauge: hasLiveGauge ? nearGauge : null,
+        riverXs: hasRiverData ? riverXs : null,
+        overbankM: riverOverbankM,
+        rainMmHr: pointRain,
+        obsRain,
+      }) + unmonNote;
       svRiverGaugeEl.classList.remove('hidden');
     }
   } else if (isDrain) {
