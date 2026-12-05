@@ -1102,9 +1102,10 @@ pub fn extract_river_network(
             if ds_idx >= n_br || branches[b_idx].cells.is_empty() || ci >= branches[ds_idx].cells.len() {
                 continue;
             }
-            let trib_last = &branches[b_idx].cells[branches[b_idx].cells.len() - 1].spec;
-            let trib_w = trib_last.width_m;
-            let trib_bed = trib_last.bed_elevation_m.max(-15.0);
+            let trib_last = &branches[b_idx].cells[branches[b_idx].cells.len() - 1];
+            let trib_w = trib_last.spec.width_m;
+            let trib_bed = trib_last.spec.bed_elevation_m.max(-15.0);
+            let trib_bf = trib_last.bankfull_depth_m;
 
             let ds_cells = &mut branches[ds_idx].cells;
             if ds_cells[ci].spec.width_m < trib_w {
@@ -1112,6 +1113,15 @@ pub fn extract_river_network(
                 for k in (ci + 1)..ds_cells.len() {
                     if ds_cells[k].spec.width_m < ds_cells[k - 1].spec.width_m {
                         ds_cells[k].spec.width_m = ds_cells[k - 1].spec.width_m;
+                    }
+                }
+                changed = true;
+            }
+            if ds_cells[ci].bankfull_depth_m < trib_bf {
+                ds_cells[ci].bankfull_depth_m = trib_bf.min(12.0);
+                for k in (ci + 1)..ds_cells.len() {
+                    if ds_cells[k].bankfull_depth_m < ds_cells[k - 1].bankfull_depth_m {
+                        ds_cells[k].bankfull_depth_m = ds_cells[k - 1].bankfull_depth_m;
                     }
                 }
                 changed = true;
@@ -1134,7 +1144,8 @@ pub fn extract_river_network(
         }
     }
 
-    // 3) Recompute valley-consistent bankfull_depth_m, width-consistent conductance, and safe maximum_depth_m.
+    // 3) Recompute valley-consistent bankfull_depth_m, enforce monotonic downstream & no-pinch
+    //    confluence continuity, plus width-consistent conductance and safe maximum_depth_m.
     for br in &mut branches {
         for cell in &mut br.cells {
             cell.spec.bed_elevation_m = cell.spec.bed_elevation_m.max(-15.0);
@@ -1142,6 +1153,21 @@ pub fn extract_river_network(
             if cell.bankfull_depth_m < valley_bf {
                 cell.bankfull_depth_m = valley_bf.min(12.0);
             }
+        }
+        // Prevent single-cell bankfull pinches (e.g. coarse confluence cell dipping 2x below neighbors)
+        let n = br.cells.len();
+        for i in 1..n {
+            if br.cells[i].bankfull_depth_m < br.cells[i - 1].bankfull_depth_m {
+                br.cells[i].bankfull_depth_m = br.cells[i - 1].bankfull_depth_m;
+            }
+        }
+        if n >= 2 {
+            let min_head_bf = (br.cells[1].bankfull_depth_m * 0.85).min(12.0);
+            if br.cells[0].bankfull_depth_m < min_head_bf {
+                br.cells[0].bankfull_depth_m = min_head_bf;
+            }
+        }
+        for cell in &mut br.cells {
             cell.spec.conductance_m2_per_s = config.riverbed_k_m_per_s
                 * cell.spec.length_m
                 * cell.spec.width_m
