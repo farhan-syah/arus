@@ -11461,6 +11461,9 @@ const overlayState = {
   synopticLoading: false,
   synopticPopup: null,
   synopticLastKey: '',
+  selectedSynopticId: null,
+  synopticPanelEl: null,
+  synopticMarkers: [],
 };
 
 function initOverlayControls() {
@@ -11510,9 +11513,8 @@ function initOverlayControls() {
     cbSyn.checked = Boolean(overlayState.showSynoptic);
     cbSyn.addEventListener('change', () => {
       overlayState.showSynoptic = !!cbSyn.checked;
-      if (!overlayState.showSynoptic && overlayState.synopticPopup) {
-        try { overlayState.synopticPopup.remove(); } catch {}
-        overlayState.synopticPopup = null;
+      if (!overlayState.showSynoptic) {
+        _closeSynopticSelection();
       }
       renderSynopticOverlay(true, true);
     });
@@ -13658,17 +13660,27 @@ function renderFlashFloodOverlay(force) {
   }
 }
 
-function _unwrapTrackCoords(fixes) {
-  if (!fixes || fixes.length < 2) return [];
-  const pts = [[fixes[0].lon, fixes[0].lat]];
+function _synopticCategory(windKmh, mslpHpa) {
+  const w = Number(windKmh || 0);
+  const p = Number(mslpHpa || 1012);
+  if (w >= 178 || p <= 965) return { code: 'IC', label: 'Intense Tropical Cyclone', color: '#dc2626', text: '#ffffff', key: 'red', isSwirl: true };
+  if (w >= 119 || p <= 985) return { code: 'TC', label: 'Tropical Cyclone', color: '#f97316', text: '#ffffff', key: 'orange', isSwirl: true };
+  if (w >= 89 || p <= 996) return { code: 'TS', label: 'Severe Tropical Storm', color: '#eab308', text: '#0f172a', key: 'yellow', isSwirl: true };
+  if (w >= 55 || p <= 1003) return { code: 'C1', label: 'Tropical Depression', color: '#16a34a', text: '#ffffff', key: 'green', isSwirl: w >= 63 };
+  return { code: 'L', label: 'Tropical Disturbance', color: '#7c3aed', text: '#ffffff', key: 'purple', isSwirl: false };
+}
+
+function _unwrapTrackFixes(fixes) {
+  if (!fixes || !fixes.length) return [];
+  const out = [{ ...fixes[0], ulon: fixes[0].lon }];
   for (let i = 1; i < fixes.length; i++) {
     let lon = fixes[i].lon;
-    const prev = pts[pts.length - 1][0];
+    const prev = out[i - 1].ulon;
     while (lon - prev > 180) lon -= 360;
     while (lon - prev < -180) lon += 360;
-    pts.push([lon, fixes[i].lat]);
+    out.push({ ...fixes[i], ulon: lon });
   }
-  return [pts];
+  return out;
 }
 
 function _interpSynopticFix(track, targetHr) {
@@ -13694,6 +13706,7 @@ function _interpSynopticFix(track, targetHr) {
         lat: a.lat + (b.lat - a.lat) * t,
         lon,
         min_mslp_hpa: a.min_mslp_hpa + (b.min_mslp_hpa - a.min_mslp_hpa) * t,
+        max_wind_kmh: (a.max_wind_kmh || 0) + ((b.max_wind_kmh || 0) - (a.max_wind_kmh || 0)) * t,
         cyclonic_vort_850: a.cyclonic_vort_850 + (b.cyclonic_vort_850 - a.cyclonic_vort_850) * t,
         peak_ivt_kg_m_s: a.peak_ivt_kg_m_s + (b.peak_ivt_kg_m_s - a.peak_ivt_kg_m_s) * t,
         hemisphere: a.hemisphere,
@@ -13705,7 +13718,7 @@ function _interpSynopticFix(track, targetHr) {
 
 function _synopticMotionAndTrend(track, targetHr) {
   const fx = (track && track.fixes) || [];
-  if (fx.length < 2) return { motionText: 'Quasi-stationary', trendText: 'Steady', trendCol: '#475569', trendBg: '#f8fafc' };
+  if (fx.length < 2) return { motionText: 'Nearly stationary', trendText: 'Steady' };
   let idx = 0;
   for (let i = 0; i < fx.length - 1; i++) {
     if (targetHr >= fx[i].step_h && targetHr <= fx[i + 1].step_h) { idx = i; break; }
@@ -13719,209 +13732,221 @@ function _synopticMotionAndTrend(track, targetHr) {
   if (dlon < -180) dlon += 360;
   const dyKm = (b.lat - a.lat) * 111.32;
   const dxKm = dlon * Math.cos(((a.lat + b.lat) * 0.5) * Math.PI / 180) * 111.32;
-  const distKm = Math.hypot(dxKm, dyKm);
-  const spdKmh = Math.round(distKm / dtH);
+  const spdKmh = Math.round(Math.hypot(dxKm, dyKm) / dtH);
   const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
   const brg = (Math.atan2(dxKm, dyKm) * 180 / Math.PI + 360) % 360;
-  const dirStr = dirs[Math.round(brg / 45) % 8];
-  const motionText = spdKmh < 4 ? 'Nearly stationary' : `Moving ${dirStr} at ${spdKmh} km/h`;
-
-  // Pressure trend over next 24h (lower MSLP = intensifying, higher MSLP = weakening)
+  const motionText = spdKmh < 4 ? 'Nearly stationary' : `Moving ${dirs[Math.round(brg / 45) % 8]} at ${spdKmh} km/h`;
   const fLater = fx.find((x) => x.step_h >= a.step_h + 18) || fx[fx.length - 1];
   const dp = fLater.min_mslp_hpa - a.min_mslp_hpa;
-  let trendText = 'Steady';
-  let trendCol = '#475569';
-  let trendBg = '#f8fafc';
-  if (dp <= -3.0) {
-    trendText = 'Intensifying';
-    trendCol = '#b91c1c';
-    trendBg = '#fef2f2';
-  } else if (dp >= 3.0) {
-    trendText = 'Weakening';
-    trendCol = '#0f766e';
-    trendBg = '#f0fdfa';
-  }
-  return { motionText, trendText, trendCol, trendBg };
+  const trendText = dp <= -3.0 ? 'Intensifying' : (dp >= 3.0 ? 'Weakening' : 'Steady');
+  return { motionText, trendText };
 }
 
-function _buildSynopticPopupHtml(props, track, runMs, targetHr) {
-  const cls = props.intensity_class || 'low';
-  const lat = Number(props.lat || 0);
-  const lon = Number(props.lon || 0);
-  const isTropical = Math.abs(lat) <= 23.5;
-  const clsLabel = cls === 'cyclone'
-    ? (isTropical ? 'Tropical Cyclone' : 'Extratropical Cyclone')
-    : (cls === 'depression'
-      ? (isTropical ? 'Tropical Depression' : 'Mid-Latitude Low')
-      : (isTropical ? 'Tropical Low' : 'Low Pressure System'));
-  const clsCol = cls === 'cyclone' ? '#9333ea' : (cls === 'depression' ? '#ea580c' : '#2563eb');
-  const mslp = Number(props.cur_mslp_hpa || props.min_mslp_hpa || 1010);
-  const ivt = Math.round(Number(props.cur_ivt_kg_m_s ?? props.peak_ivt_kg_m_s ?? 0));
-  const vort = Number(props.cur_vort_850 ?? props.peak_vort_850 ?? 0);
-  const moistLabel = ivt >= 1000 ? 'Extreme' : (ivt >= 500 ? 'High' : (ivt >= 250 ? 'Moderate' : 'Low'));
-  const moistCol = ivt >= 1000 ? '#9333ea' : (ivt >= 500 ? '#dc2626' : (ivt >= 250 ? '#d97706' : '#475569'));
-  const rotLabel = vort >= 1.5e-4 ? 'Strong' : (vort >= 8e-5 ? 'Moderate' : 'Weak');
-  const rotDir = props.rotation === 'clockwise' ? 'CW (SH)' : 'CCW (NH)';
-  const { motionText, trendText, trendCol, trendBg } = _synopticMotionAndTrend(track, targetHr);
+function _buildForecastConePolygon(unwrappedFixes, targetHr) {
+  const future = unwrappedFixes.filter((f) => f.step_h >= Math.max(0, targetHr - 3));
+  if (future.length < 2) return null;
+  // Standard expanding forecast uncertainty radius (km): 45 km at +0h -> ~440 km at +144h
+  const radKmAt = (dh) => 45 + Math.min(420, Math.max(0, dh) * 2.9);
+  const left = [];
+  const right = [];
+  const startH = future[0].step_h;
+  for (let i = 0; i < future.length; i++) {
+    const f = future[i];
+    const prev = future[Math.max(0, i - 1)];
+    const next = future[Math.min(future.length - 1, i + 1)];
+    const cosL = Math.max(0.25, Math.cos(f.lat * Math.PI / 180));
+    const tx = (next.ulon - prev.ulon) * cosL;
+    const ty = next.lat - prev.lat;
+    const len = Math.hypot(tx, ty) || 1;
+    const nx = -ty / len;
+    const ny = tx / len;
+    const rDeg = radKmAt(f.step_h - startH) / 111.32;
+    left.push([f.ulon + (nx * rDeg) / cosL, f.lat + ny * rDeg]);
+    right.push([f.ulon - (nx * rDeg) / cosL, f.lat - ny * rDeg]);
+  }
+  // Smooth rounded endcap around final forecast point
+  const last = future[future.length - 1];
+  const prevL = future[future.length - 2];
+  const cosEnd = Math.max(0.25, Math.cos(last.lat * Math.PI / 180));
+  const ang0 = Math.atan2(last.lat - prevL.lat, (last.ulon - prevL.ulon) * cosEnd);
+  const rEnd = radKmAt(last.step_h - startH) / 111.32;
+  const cap = [];
+  for (let k = 1; k <= 9; k++) {
+    const a = ang0 + Math.PI / 2 - (k * Math.PI) / 10;
+    cap.push([last.ulon + (Math.cos(a) * rEnd) / cosEnd, last.lat + Math.sin(a) * rEnd]);
+  }
+  const ring = [...left, ...cap, ...right.reverse(), left[0]];
+  return { type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] }, properties: {} };
+}
 
-  const fx = (track && track.fixes) || [];
-  const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const baseHr = Math.max(0, Math.round(targetHr / 6) * 6);
-  const targetEpochMs = Number.isFinite(runMs) ? (runMs + targetHr * 3600000) : Date.now();
-  const isNearNow = Math.abs(targetEpochMs - Date.now()) < 3 * 3600000;
-  const stripCols = [0, 24, 48, 72].map((dh, idx) => {
-    const h = baseHr + dh;
-    const f = fx.reduce((best, x) => {
-      if (!best || Math.abs(x.step_h - h) < Math.abs(best.step_h - h)) return x;
-      return best;
-    }, null);
-    const ok = f && Math.abs(f.step_h - h) <= 6;
-    const val = ok ? `${Math.round(f.min_mslp_hpa)} hPa` : '—';
-    const dt = Number.isFinite(runMs) ? new Date(runMs + h * 3600000) : new Date(Date.now() + dh * 3600000);
-    const lbl = (idx === 0 && isNearNow) ? 'Now' : dayNames[dt.getDay()];
-    return `<div><div style="font-size:11px;font-weight:700;color:#0f172a;white-space:nowrap;">${val}</div><div style="font-size:9px;color:#64748b;margin-top:1px;">${lbl}</div></div>`;
+function _synopticMarkerSvg(cat, clockwise) {
+  if (!cat.isSwirl) {
+    return `<svg class="syn-marker-icon" width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
+      <circle cx="11" cy="11" r="7.5" fill="${cat.color}" stroke="#ffffff" stroke-width="2.6"/>
+    </svg>`;
+  }
+  // Standard crisp 2-arm WMO/NHC hurricane symbol (solid, high contrast, mirrored for SH clockwise)
+  const tx = clockwise ? 'transform="translate(32 0) scale(-1 1)"' : '';
+  return `<svg class="syn-marker-icon" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+    <g ${tx}>
+      <path d="M16 9.5 C12.5 9.5 9.8 12.2 9.5 15.6 C9.2 19.6 11.4 24.0 16.8 27.6 C15.2 24.4 15.8 22.4 17.6 21.8 C20.4 20.9 22.5 18.7 22.5 16.0 C22.5 12.4 19.6 9.5 16 9.5 Z M16 22.5 C19.5 22.5 22.2 19.8 22.5 16.4 C22.8 12.4 20.6 8.0 15.2 4.4 C16.8 7.6 16.2 9.6 14.4 10.2 C11.6 11.1 9.5 13.3 9.5 16.0 C9.5 19.6 12.4 22.5 16 22.5 Z"
+        fill="${cat.color}" stroke="#ffffff" stroke-width="2.4" stroke-linejoin="round"/>
+      <circle cx="16" cy="16" r="5.6" fill="${cat.color}" stroke="#ffffff" stroke-width="1.6"/>
+      <circle cx="16" cy="16" r="2.6" fill="#ffffff"/>
+    </g>
+  </svg>`;
+}
+
+function _clearSynopticMarkers() {
+  for (const m of (overlayState.synopticMarkers || [])) {
+    try { m.remove(); } catch {}
+  }
+  overlayState.synopticMarkers = [];
+}
+
+function _synopticDisplayTitle(track, cat) {
+  const nm = track && track.name ? String(track.name).trim() : '';
+  if (!nm) return cat.label;
+  if (/^invest\b/i.test(nm)) return nm;
+  return `${cat.label} ${nm}`;
+}
+
+function _fmtFixDateTime(runMs, stepH) {
+  const dt = Number.isFinite(runMs) ? new Date(runMs + stepH * 3600000) : new Date(Date.now() + stepH * 3600000);
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const hr24 = dt.getHours();
+  const ap = hr24 >= 12 ? 'PM' : 'AM';
+  const hr12 = hr24 % 12 || 12;
+  return {
+    dateStr: `${dt.getDate()} ${months[dt.getMonth()]}`,
+    dayStr: days[dt.getDay()],
+    timeStr: `${hr12} ${ap}`,
+  };
+}
+
+function _showSynopticFixCallout(coords, fix, runMs, isForecast, track) {
+  if (!map) return;
+  const cat = _synopticCategory(fix.max_wind_kmh, fix.min_mslp_hpa);
+  const { dateStr, dayStr, timeStr } = _fmtFixDateTime(runMs, fix.step_h);
+  const windPart = fix.max_wind_kmh > 0 ? `${Math.round(fix.max_wind_kmh)} km/h` : `${Math.round(fix.min_mslp_hpa)} hPa`;
+  const fcTag = isForecast ? ' (Forecast)' : '';
+  const titleLine = track && track.name ? _escShelter(track.name) : `${_escShelter(dayStr)}, ${_escShelter(dateStr)} · ${_escShelter(timeStr)}`;
+  const subLine = track && track.formation_chance
+    ? `${_escShelter(track.formation_chance)} chance in 24h · ${_escShelter(windPart)}`
+    : `${_escShelter(windPart)}${fcTag}`;
+  const html = `<div style="background:${cat.color};color:${cat.text};margin:-6px -10px;padding:7px 11px;border-radius:10px;text-align:center;min-width:142px;">
+    <div style="font-size:11.5px;font-weight:800;">${titleLine}</div>
+    <div style="font-size:12px;font-weight:700;margin-top:1px;">${subLine}</div>
+    <div style="font-size:10.5px;opacity:0.92;margin-top:1px;">${_escShelter(cat.label)}</div>
+  </div>`;
+  if (overlayState.synopticPopup) {
+    try { overlayState.synopticPopup.remove(); } catch {}
+  }
+  overlayState.synopticPopup = new maplibregl.Popup({
+    closeButton: false,
+    closeOnClick: false,
+    maxWidth: '240px',
+    offset: 12,
+    className: 'arus-syn-popup',
+  })
+    .setLngLat(coords)
+    .setHTML(html)
+    .addTo(map);
+  const el = overlayState.synopticPopup.getElement();
+  if (el) el.style.setProperty('--syn-tip-color', cat.color);
+}
+
+function _closeSynopticSelection() {
+  overlayState.selectedSynopticId = null;
+  if (overlayState.synopticPopup) {
+    try { overlayState.synopticPopup.remove(); } catch {}
+    overlayState.synopticPopup = null;
+  }
+  if (overlayState.synopticPanelEl) {
+    overlayState.synopticPanelEl.classList.add('hidden');
+  }
+  if (map && map.getStyle()) {
+    const empty = { type: 'FeatureCollection', features: [] };
+    if (map.getSource('arus-synoptic-cone')) map.getSource('arus-synoptic-cone').setData(empty);
+    if (map.getSource('arus-synoptic-tracks')) map.getSource('arus-synoptic-tracks').setData(empty);
+    if (map.getSource('arus-synoptic-dots')) map.getSource('arus-synoptic-dots').setData(empty);
+  }
+}
+
+function _renderSynopticSidePanel(track, runMs, targetHr) {
+  if (!track) {
+    _closeSynopticSelection();
+    return;
+  }
+  if (!overlayState.synopticPanelEl) {
+    const panel = document.createElement('aside');
+    panel.id = 'arus-synoptic-panel';
+    panel.className = 'syn-panel hidden';
+    document.body.appendChild(panel);
+    overlayState.synopticPanelEl = panel;
+  }
+  const panel = overlayState.synopticPanelEl;
+  const cur = _interpSynopticFix(track, targetHr) || track.fixes[0];
+  const cat = _synopticCategory(cur.max_wind_kmh || track.peak_wind_kmh, cur.min_mslp_hpa);
+  const { motionText, trendText } = _synopticMotionAndTrend(track, targetHr);
+  const latStr = `${Math.abs(cur.lat).toFixed(1)}°${cur.lat >= 0 ? 'N' : 'S'}`;
+  const lonStr = `${Math.abs(cur.lon).toFixed(1)}°${cur.lon >= 0 ? 'E' : 'W'}`;
+  const fx = (track.fixes || []).slice().reverse(); // newest forecast at top like Zoom Earth
+  let closestStep = fx.length ? fx[0].step_h : 0;
+  let bestDt = Infinity;
+  for (const f of fx) {
+    const d = Math.abs(f.step_h - targetHr);
+    if (d < bestDt) { bestDt = d; closestStep = f.step_h; }
+  }
+  const rowsHtml = fx.map((f) => {
+    const c = _synopticCategory(f.max_wind_kmh, f.min_mslp_hpa);
+    const { dateStr, timeStr } = _fmtFixDateTime(runMs, f.step_h);
+    const isAct = f.step_h === closestStep;
+    const windStr = f.max_wind_kmh > 0 ? `${Math.round(f.max_wind_kmh)}` : '—';
+    return `<tr class="${isAct ? 'active' : ''}" data-step="${f.step_h}">
+      <td>${_escShelter(dateStr)}</td>
+      <td>${_escShelter(timeStr)}</td>
+      <td><span class="syn-type-pill" style="background:${c.color};color:${c.text};">${c.code}</span></td>
+      <td style="text-align:right;font-weight:600;">${windStr}</td>
+      <td style="text-align:right;color:#475569;">${Math.round(f.min_mslp_hpa)}</td>
+    </tr>`;
   }).join('');
 
-  return `<div style="font-family:inherit;min-width:236px;max-width:274px;">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding-right:16px;margin-bottom:2px;">
-      <span style="font-size:13px;font-weight:700;color:${clsCol};">${_escShelter(clsLabel)}</span>
-    </div>
-    <div style="font-size:11px;color:#64748b;margin-bottom:7px;">${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon).toFixed(1)}°${lon >= 0 ? 'E' : 'W'} · ${_escShelter(rotDir)}</div>
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;background:${trendBg};border:1px solid ${trendCol}28;border-radius:8px;padding:6px 9px;margin-bottom:7px;">
-      <span style="font-size:11.5px;font-weight:600;color:#0f172a;">${_escShelter(motionText)}</span>
-      <span style="font-size:10.5px;font-weight:700;color:${trendCol};white-space:nowrap;">${_escShelter(trendText)}</span>
-    </div>
-    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-bottom:6px;">
-      <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:7px;padding:5px 4px;text-align:center;">
-        <div style="font-size:12px;font-weight:700;color:#0f172a;">${mslp.toFixed(0)} hPa</div>
-        <div style="font-size:9px;color:#64748b;margin-top:1px;">Pressure</div>
+  const titleText = _synopticDisplayTitle(track, cat);
+  const chanceBadge = track.formation_chance
+    ? `<span style="display:inline-block;margin-left:6px;padding:1px 6px;border-radius:4px;background:#fef08a;color:#854d0e;font-size:10px;font-weight:800;">${_escShelter(track.formation_chance)} 24h</span>`
+    : '';
+  const srcNote = track.agency ? ` · ${_escShelter(track.agency)} + ECMWF` : ' · ECMWF';
+
+  panel.innerHTML = `
+    <div class="syn-panel-head">
+      <div>
+        <div class="syn-panel-title" style="color:${cat.color};">${_escShelter(titleText)}${chanceBadge}</div>
+        <div class="syn-panel-sub">${_escShelter(motionText)} · ${_escShelter(trendText)} · ${latStr}, ${lonStr}${srcNote}</div>
       </div>
-      <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:7px;padding:5px 4px;text-align:center;">
-        <div style="font-size:12px;font-weight:700;color:${moistCol};">${moistLabel}</div>
-        <div style="font-size:9px;color:#64748b;margin-top:1px;">Moisture</div>
-      </div>
-      <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:7px;padding:5px 4px;text-align:center;">
-        <div style="font-size:12px;font-weight:700;color:#0f172a;">${rotLabel}</div>
-        <div style="font-size:9px;color:#64748b;margin-top:1px;">Rotation</div>
-      </div>
+      <button type="button" class="syn-panel-close" aria-label="Close storm panel">&times;</button>
     </div>
-    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:3px;text-align:center;background:#f8fafc;border:1px solid #e2e8f0;border-radius:7px;padding:5px 4px;">
-      ${stripCols}
-    </div>
-  </div>`;
-}
+    <div class="syn-table-wrap">
+      <table class="syn-table">
+        <thead><tr><th>Date</th><th>Time</th><th>Type</th><th style="text-align:right;">km/h</th><th style="text-align:right;">hPa</th></tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>`;
+  panel.classList.remove('hidden');
 
-function _makeSynopticSpiralImage(cls, color, clockwise) {
-  const s = 64;
-  const c = document.createElement('canvas');
-  c.width = s; c.height = s;
-  const ctx = c.getContext('2d');
-  const cx = s / 2;
-  ctx.clearRect(0, 0, s, s);
-
-  if (cls === 'low') {
-    // Crisp 'L' badge for weak low-pressure centers so cyclones/depressions stand out
-    const cy = s / 2;
-    ctx.beginPath();
-    ctx.arc(cx, cy, 20, 0, Math.PI * 2);
-    ctx.fillStyle = color + '22';
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(cx, cy, 13, 0, Math.PI * 2);
-    ctx.fillStyle = color;
-    ctx.fill();
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = '#ffffff';
-    ctx.stroke();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '800 16px system-ui, -apple-system, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('L', cx, cy + 1);
-    return ctx.getImageData(0, 0, s, s);
-  }
-
-  // Clean side-view stacked-band vortex funnel (anchored on center, mirrored subtly for SH)
-  const rings = cls === 'cyclone'
-    ? [
-        { y: 12, rx: 22, ry: 5.2, dx: 0 },
-        { y: 20, rx: 17.5, ry: 4.4, dx: -1.5 },
-        { y: 28, rx: 13.5, ry: 3.7, dx: 1.0 },
-        { y: 35, rx: 9.8, ry: 3.0, dx: 2.5 },
-        { y: 42, rx: 6.5, ry: 2.3, dx: 1.5 },
-        { y: 48, rx: 3.8, ry: 1.6, dx: -0.5 },
-        { y: 53, rx: 1.8, ry: 1.1, dx: -1.5 },
-      ]
-    : [
-        { y: 16, rx: 18.5, ry: 4.5, dx: 0 },
-        { y: 24, rx: 14.0, ry: 3.7, dx: -1.2 },
-        { y: 32, rx: 10.0, ry: 3.0, dx: 1.2 },
-        { y: 39, rx: 6.5, ry: 2.2, dx: 2.0 },
-        { y: 46, rx: 3.5, ry: 1.5, dx: 0.5 },
-        { y: 51, rx: 1.6, ry: 1.0, dx: -1.0 },
-      ];
-
-  ctx.save();
-  if (clockwise) {
-    ctx.translate(s, 0);
-    ctx.scale(-1, 1);
-  }
-
-  // Pass 1: clean white halo behind stacked bands for legibility on any basemap
-  for (let i = rings.length - 1; i >= 0; i--) {
-    const r = rings[i];
-    ctx.beginPath();
-    ctx.ellipse(cx + r.dx, r.y, r.rx + 2.6, r.ry + 2.4, 0, 0, Math.PI * 2);
-    ctx.fillStyle = '#ffffff';
-    ctx.fill();
-  }
-
-  // Pass 2: shaded tapered bands (bottom to top so upper bands cleanly overlap lower ones)
-  for (let i = rings.length - 1; i >= 0; i--) {
-    const r = rings[i];
-    ctx.beginPath();
-    ctx.ellipse(cx + r.dx, r.y, r.rx, r.ry, 0, 0, Math.PI * 2);
-    ctx.fillStyle = color;
-    ctx.fill();
-    // Subtle light highlight rim on top edge of each band
-    ctx.beginPath();
-    ctx.ellipse(cx + r.dx, r.y - 0.6, r.rx * 0.82, r.ry * 0.55, 0, Math.PI * 1.1, Math.PI * 1.9);
-    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
-    ctx.lineWidth = 1.4;
-    ctx.lineCap = 'round';
-    ctx.stroke();
-  }
-
-  // Top swirl rim highlight
-  const topR = rings[0];
-  ctx.beginPath();
-  ctx.ellipse(cx + topR.dx, topR.y, topR.rx * 0.55, topR.ry * 0.45, 0, 0, Math.PI * 2);
-  ctx.strokeStyle = 'rgba(255,255,255,0.8)';
-  ctx.lineWidth = 1.6;
-  ctx.stroke();
-
-  ctx.restore();
-  return ctx.getImageData(0, 0, s, s);
-}
-
-function _makeTrackArrowImage(color) {
-  const s = 18;
-  const c = document.createElement('canvas');
-  c.width = s; c.height = s;
-  const ctx = c.getContext('2d');
-  ctx.clearRect(0, 0, s, s);
-  ctx.beginPath();
-  ctx.moveTo(5, 4);
-  ctx.lineTo(14, 9);
-  ctx.lineTo(5, 14);
-  ctx.closePath();
-  ctx.lineWidth = 2.6;
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineJoin = 'round';
-  ctx.stroke();
-  ctx.fillStyle = color;
-  ctx.fill();
-  return ctx.getImageData(0, 0, s, s);
+  const closeBtn = panel.querySelector('.syn-panel-close');
+  if (closeBtn) closeBtn.addEventListener('click', () => _closeSynopticSelection());
+  panel.querySelectorAll('tbody tr').forEach((tr) => {
+    tr.addEventListener('click', () => {
+      const sh = Number(tr.getAttribute('data-step'));
+      const f = (track.fixes || []).find((x) => x.step_h === sh);
+      if (!f) return;
+      panel.querySelectorAll('tbody tr.active').forEach((r) => r.classList.remove('active'));
+      tr.classList.add('active');
+      _showSynopticFixCallout([f.lon, f.lat], f, runMs, f.step_h > targetHr + 1);
+    });
+  });
 }
 
 async function ensureSynopticData(force) {
@@ -13955,117 +13980,76 @@ async function ensureSynopticData(force) {
 
 function ensureSynopticMapLayers() {
   if (!map || !map.getStyle()) return false;
-  if (!map.getSource('arus-synoptic-tracks')) {
-    const palette = { cyclone: '#9333ea', depression: '#ea580c', low: '#2563eb' };
-    for (const [cls, col] of Object.entries(palette)) {
-      if (!map.hasImage(`syn-${cls}-NH`)) map.addImage(`syn-${cls}-NH`, _makeSynopticSpiralImage(cls, col, false), { pixelRatio: 2 });
-      if (!map.hasImage(`syn-${cls}-SH`)) map.addImage(`syn-${cls}-SH`, _makeSynopticSpiralImage(cls, col, true), { pixelRatio: 2 });
-      if (!map.hasImage(`syn-arrow-${cls}`)) map.addImage(`syn-arrow-${cls}`, _makeTrackArrowImage(col), { pixelRatio: 2 });
-    }
-    map.addSource('arus-synoptic-tracks', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
-    map.addSource('arus-synoptic-dots', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
-    map.addSource('arus-synoptic-centers', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+  if (!map.getSource('arus-synoptic-cone')) {
+    const empty = { type: 'FeatureCollection', features: [] };
+    map.addSource('arus-synoptic-cone', { type: 'geojson', data: empty });
+    map.addSource('arus-synoptic-tracks', { type: 'geojson', data: empty });
+    map.addSource('arus-synoptic-dots', { type: 'geojson', data: empty });
 
+    map.addLayer({
+      id: 'arus-synoptic-cone-fill',
+      type: 'fill',
+      source: 'arus-synoptic-cone',
+      paint: { 'fill-color': '#64748b', 'fill-opacity': 0.22 },
+    });
+    map.addLayer({
+      id: 'arus-synoptic-cone-line',
+      type: 'line',
+      source: 'arus-synoptic-cone',
+      paint: { 'line-color': '#64748b', 'line-width': 1.2, 'line-opacity': 0.45 },
+    });
     map.addLayer({
       id: 'arus-synoptic-tracks-line',
       type: 'line',
       source: 'arus-synoptic-tracks',
       layout: { 'line-cap': 'round', 'line-join': 'round' },
       paint: {
-        'line-color': ['match', ['get', 'intensity_class'], 'cyclone', '#9333ea', 'depression', '#ea580c', '#2563eb'],
-        'line-width': ['match', ['get', 'intensity_class'], 'cyclone', 2.4, 'depression', 1.8, 1.3],
-        'line-opacity': ['match', ['get', 'intensity_class'], 'cyclone', 0.88, 'depression', 0.78, 0.55],
-        'line-dasharray': [2.5, 2],
+        'line-color': ['get', 'color'],
+        'line-width': 3.0,
+        'line-opacity': 0.95,
       },
-    });
-    map.addLayer({
-      id: 'arus-synoptic-tracks-arrows',
-      type: 'symbol',
-      source: 'arus-synoptic-tracks',
-      layout: {
-        'symbol-placement': 'line',
-        'symbol-spacing': 70,
-        'icon-image': ['concat', 'syn-arrow-', ['get', 'intensity_class']],
-        'icon-size': 0.9,
-        'icon-allow-overlap': true,
-        'icon-rotation-alignment': 'map',
-      },
-      paint: { 'icon-opacity': 0.9 },
     });
     map.addLayer({
       id: 'arus-synoptic-dots-circle',
       type: 'circle',
       source: 'arus-synoptic-dots',
       paint: {
-        'circle-radius': 2.3,
-        'circle-color': ['match', ['get', 'intensity_class'], 'cyclone', '#9333ea', 'depression', '#ea580c', '#2563eb'],
-        'circle-stroke-width': 1,
+        'circle-radius': 4.5,
+        'circle-color': ['get', 'color'],
+        'circle-stroke-width': 1.4,
         'circle-stroke-color': '#ffffff',
-        'circle-opacity': 0.8,
       },
     });
-    map.addLayer({
-      id: 'arus-synoptic-centers-circle',
-      type: 'symbol',
-      source: 'arus-synoptic-centers',
-      layout: {
-        'icon-image': ['concat', 'syn-', ['get', 'intensity_class'], '-', ['get', 'hemisphere']],
-        'icon-size': ['match', ['get', 'intensity_class'], 'cyclone', 1.05, 'depression', 0.9, 0.8],
-        'icon-anchor': ['match', ['get', 'intensity_class'], 'low', 'center', 'bottom'],
-        'icon-allow-overlap': true,
-      },
-    });
-    const styleObj = map.getStyle();
-    if (styleObj && styleObj.glyphs) {
-      try {
-        map.addLayer({
-          id: 'arus-synoptic-labels',
-          type: 'symbol',
-          source: 'arus-synoptic-centers',
-          layout: {
-            'text-field': ['get', 'badge'],
-            'text-font': ['Noto Sans Bold'],
-            'text-size': 11,
-            'text-offset': [0, 1.55],
-            'text-anchor': 'top',
-            'text-allow-overlap': false,
-          },
-          paint: {
-            'text-color': ['match', ['get', 'intensity_class'], 'cyclone', '#6b21a8', 'depression', '#9a3412', '#1e40af'],
-            'text-halo-color': '#ffffff',
-            'text-halo-width': 1.6,
-          },
-        });
-      } catch {}
-    }
 
     if (!overlayState.synopticEventsBound) {
       overlayState.synopticEventsBound = true;
-      map.on('mouseenter', 'arus-synoptic-centers-circle', () => { map.getCanvas().style.cursor = 'pointer'; });
-      map.on('mouseleave', 'arus-synoptic-centers-circle', () => { map.getCanvas().style.cursor = ''; });
-      map.on('click', 'arus-synoptic-centers-circle', (e) => {
+      map.on('mouseenter', 'arus-synoptic-dots-circle', (e) => {
+        map.getCanvas().style.cursor = 'pointer';
         const feat = e.features && e.features[0];
         if (!feat) return;
-        const props = feat.properties || {};
-        const coords = feat.geometry && feat.geometry.coordinates;
-        if (!coords) return;
+        const p = feat.properties || {};
         const synData = overlayState.synopticData;
-        const track = (synData && synData.vortices || []).find((v) => v.track_id === props.track_id);
         const runMs = Date.parse((synData && synData.run_utc) || '');
         const targetMs = (typeof getCurrentFrameEpochMs === 'function') ? getCurrentFrameEpochMs() : Date.now();
-        const targetHr = Number.isFinite(runMs) ? Math.max(0, (targetMs - runMs) / 3600000) : 0;
-        if (overlayState.synopticPopup) {
-          try { overlayState.synopticPopup.remove(); } catch {}
-        }
-        overlayState.synopticPopup = new maplibregl.Popup({
-          closeButton: true,
-          maxWidth: '290px',
-          offset: 14,
-          className: 'arus-syn-popup',
-        })
-          .setLngLat(coords)
-          .setHTML(_buildSynopticPopupHtml(props, track, runMs, targetHr))
-          .addTo(map);
+        const targetHr = Number.isFinite(runMs) ? ((targetMs - runMs) / 3600000) : 0;
+        _showSynopticFixCallout(
+          feat.geometry.coordinates,
+          { step_h: Number(p.step_h), max_wind_kmh: Number(p.max_wind_kmh || 0), min_mslp_hpa: Number(p.min_mslp_hpa || 1010) },
+          runMs,
+          Number(p.step_h) > targetHr + 1,
+          null,
+        );
+      });
+      map.on('mouseleave', 'arus-synoptic-dots-circle', () => { map.getCanvas().style.cursor = ''; });
+      map.on('click', (e) => {
+        if (!overlayState.selectedSynopticId) return;
+        const hits = map.getLayer('arus-synoptic-dots-circle')
+          ? map.queryRenderedFeatures(e.point, { layers: ['arus-synoptic-dots-circle'] })
+          : [];
+        if (!hits.length) _closeSynopticSelection();
+      });
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && overlayState.selectedSynopticId) _closeSynopticSelection();
       });
     }
   }
@@ -14075,14 +14059,14 @@ function ensureSynopticMapLayers() {
 function renderSynopticOverlay(force, fromToggle) {
   const countEl = $('ov-synoptic-count');
   const layerIds = [
+    'arus-synoptic-cone-fill',
+    'arus-synoptic-cone-line',
     'arus-synoptic-tracks-line',
-    'arus-synoptic-tracks-arrows',
     'arus-synoptic-dots-circle',
-    'arus-synoptic-centers-circle',
-    'arus-synoptic-labels',
   ];
   if (!overlayState.showSynoptic) {
     if (countEl) countEl.textContent = '';
+    _clearSynopticMarkers();
     if (map && map.getStyle()) {
       for (const id of layerIds) {
         if (map.getLayer(id) && map.getLayoutProperty(id, 'visibility') !== 'none') {
@@ -14107,68 +14091,80 @@ function renderSynopticOverlay(force, fromToggle) {
   const runMs = Date.parse(data.run_utc || '');
   const targetMs = (typeof getCurrentFrameEpochMs === 'function') ? getCurrentFrameEpochMs() : Date.now();
   const targetHr = Number.isFinite(runMs) ? ((targetMs - runMs) / 3600000) : 0;
-  const key = `${data.run_utc}:${Math.round(targetHr * 4)}`;
+  const key = `${data.run_utc}:${Math.round(targetHr * 4)}:${overlayState.selectedSynopticId || ''}`;
   if (!force && key === overlayState.synopticLastKey) return;
   overlayState.synopticLastKey = key;
 
-  const trackFeats = [];
-  const dotFeats = [];
-  const centerFeats = [];
+  _clearSynopticMarkers();
+  const visibleCoords = [];
+  let selectedTrack = null;
   for (const v of (data.vortices || [])) {
+    // Tropical-only by default (|lat| <= 30 deg) unless officially named
+    const f0 = v.fixes && v.fixes[0];
+    if (!f0 || (!v.name && Math.abs(f0.lat) > 30.0)) continue;
     const cur = _interpSynopticFix(v, targetHr);
     if (!cur) continue;
-    const segs = _unwrapTrackCoords(v.fixes || []);
-    for (const seg of segs) {
+    const cat = _synopticCategory(cur.max_wind_kmh || v.peak_wind_kmh, cur.min_mslp_hpa);
+    const el = document.createElement('div');
+    el.className = 'syn-marker' + (v.track_id === overlayState.selectedSynopticId ? ' selected' : '');
+    const namePill = v.name ? `<span class="syn-marker-name">${_escShelter(v.name)}</span>` : '';
+    el.innerHTML = _synopticMarkerSvg(cat, v.hemisphere === 'SH') + namePill;
+    el.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (overlayState.selectedSynopticId === v.track_id) {
+        _closeSynopticSelection();
+      } else {
+        overlayState.selectedSynopticId = v.track_id;
+        renderSynopticOverlay(true, false);
+        _showSynopticFixCallout([cur.lon, cur.lat], cur, runMs, false, v);
+      }
+    });
+    const mk = new maplibregl.Marker({ element: el, anchor: 'center' })
+      .setLngLat([cur.lon, cur.lat])
+      .addTo(map);
+    overlayState.synopticMarkers.push(mk);
+    visibleCoords.push([cur.lon, cur.lat]);
+    if (v.track_id === overlayState.selectedSynopticId) selectedTrack = v;
+  }
+
+  const coneFeats = [];
+  const trackFeats = [];
+  const dotFeats = [];
+  if (selectedTrack) {
+    const ufw = _unwrapTrackFixes(selectedTrack.fixes || []);
+    const cone = _buildForecastConePolygon(ufw, targetHr);
+    if (cone) coneFeats.push(cone);
+    for (let i = 0; i < ufw.length - 1; i++) {
+      const a = ufw[i];
+      const b = ufw[i + 1];
+      const cSeg = _synopticCategory(Math.max(a.max_wind_kmh || 0, b.max_wind_kmh || 0), Math.min(a.min_mslp_hpa, b.min_mslp_hpa));
       trackFeats.push({
         type: 'Feature',
-        geometry: { type: 'LineString', coordinates: seg },
-        properties: { track_id: v.track_id, intensity_class: v.intensity_class },
+        geometry: { type: 'LineString', coordinates: [[a.ulon, a.lat], [b.ulon, b.lat]] },
+        properties: { color: cSeg.color },
       });
     }
-    for (const f of (v.fixes || [])) {
+    for (const f of ufw) {
+      const cf = _synopticCategory(f.max_wind_kmh, f.min_mslp_hpa);
       dotFeats.push({
         type: 'Feature',
-        geometry: { type: 'Point', coordinates: [f.lon, f.lat] },
-        properties: { intensity_class: v.intensity_class },
+        geometry: { type: 'Point', coordinates: [f.ulon, f.lat] },
+        properties: { color: cf.color, step_h: f.step_h, max_wind_kmh: f.max_wind_kmh || 0, min_mslp_hpa: f.min_mslp_hpa },
       });
     }
-    const prefix = v.intensity_class === 'cyclone' ? 'C' : 'L';
-    centerFeats.push({
-      type: 'Feature',
-      geometry: { type: 'Point', coordinates: [cur.lon, cur.lat] },
-      properties: {
-        track_id: v.track_id,
-        intensity_class: v.intensity_class,
-        hemisphere: v.hemisphere,
-        rotation: v.rotation,
-        lat: cur.lat,
-        lon: cur.lon,
-        cur_mslp_hpa: cur.min_mslp_hpa,
-        cur_vort_850: cur.cyclonic_vort_850,
-        cur_ivt_kg_m_s: cur.peak_ivt_kg_m_s,
-        min_mslp_hpa: v.min_mslp_hpa,
-        peak_vort_850: v.peak_vort_850,
-        peak_ivt_kg_m_s: v.peak_ivt_kg_m_s,
-        badge: `${prefix} ${Math.round(cur.min_mslp_hpa)}`,
-      },
-    });
+    _renderSynopticSidePanel(selectedTrack, runMs, targetHr);
+  } else if (overlayState.synopticPanelEl) {
+    overlayState.synopticPanelEl.classList.add('hidden');
   }
-  const srcTr = map.getSource('arus-synoptic-tracks');
-  const srcDt = map.getSource('arus-synoptic-dots');
-  const srcCt = map.getSource('arus-synoptic-centers');
-  if (srcTr) srcTr.setData({ type: 'FeatureCollection', features: trackFeats });
-  if (srcDt) srcDt.setData({ type: 'FeatureCollection', features: dotFeats });
-  if (srcCt) srcCt.setData({ type: 'FeatureCollection', features: centerFeats });
-  if (countEl) countEl.textContent = centerFeats.length ? String(centerFeats.length) : '';
-  if (fromToggle && map && centerFeats.length && map.getZoom() > 5.8) {
+
+  if (map.getSource('arus-synoptic-cone')) map.getSource('arus-synoptic-cone').setData({ type: 'FeatureCollection', features: coneFeats });
+  if (map.getSource('arus-synoptic-tracks')) map.getSource('arus-synoptic-tracks').setData({ type: 'FeatureCollection', features: trackFeats });
+  if (map.getSource('arus-synoptic-dots')) map.getSource('arus-synoptic-dots').setData({ type: 'FeatureCollection', features: dotFeats });
+  if (countEl) countEl.textContent = visibleCoords.length ? String(visibleCoords.length) : '';
+  if (fromToggle && map && visibleCoords.length && map.getZoom() > 5.8) {
     const b = map.getBounds();
-    const anyInView = centerFeats.some((f) => {
-      const [lo, la] = f.geometry.coordinates;
-      return b && b.contains([lo, la]);
-    });
-    if (!anyInView) {
-      map.easeTo({ zoom: 4.2, duration: 750 });
-    }
+    const anyInView = visibleCoords.some((c) => b && b.contains(c));
+    if (!anyInView) map.easeTo({ zoom: 4.0, duration: 750 });
   }
 }
 
