@@ -2969,22 +2969,25 @@ function renderSiteVerdict(isFrameTick = false) {
   const isWaterbody = locCtx.kind === 'waterbody';
   const isCoastal = locCtx.kind === 'coastal';
   const isRoad = locCtx.kind === 'road';
-  const riverXs = isWaterChannel ? getOrFetchRiverCrossSection(lon, lat, locCtx.featureName || 'River') : null;
+  const riverXs = isWaterChannel ? getOrFetchRiverCrossSection(lon, lat, locCtx.featureName || '') : null;
   let nearGauge = null;
-  if (isWaterChannel && riverXs && riverXs.found && riverXs.bound_gauge_id) {
-    const liveList = Array.isArray(overlayState.waterLevels?.stations) ? overlayState.waterLevels.stations : [];
-    const hitG = liveList.find((s) => String(s.station_id || s.id || s.name) === String(riverXs.bound_gauge_id));
-    if (hitG) {
-      nearGauge = {
-        ...hitG,
-        distKm: Number.isFinite(Number(riverXs.bound_gauge_dist_km)) ? Number(riverXs.bound_gauge_dist_km) : 0,
-        sameRiver: true,
-        reachId: riverXs.reach_id,
-      };
+  if (isWaterChannel && riverXs && riverXs.found) {
+    if (riverXs.bound_gauge_id) {
+      const liveList = Array.isArray(overlayState.waterLevels?.stations) ? overlayState.waterLevels.stations : [];
+      const hitG = liveList.find((s) => String(s.station_id || s.id || s.name) === String(riverXs.bound_gauge_id));
+      if (hitG) {
+        nearGauge = {
+          ...hitG,
+          distKm: Number.isFinite(Number(riverXs.bound_gauge_dist_km)) ? Number(riverXs.bound_gauge_dist_km) : 0,
+          sameRiver: true,
+          reachId: riverXs.reach_id,
+        };
+      }
     }
-  }
-  if (isWaterChannel && !nearGauge) {
-    nearGauge = findNearestRiverGauge(lon, lat, 15.0, locCtx.featureName || riverXs?.river_name || '');
+  } else if (isWaterChannel && riverXs && riverXs.found === false) {
+    const rawName = (locCtx.featureName || '').trim();
+    const isGeneric = /^(river|sungai|canal|drain|stream)$/i.test(rawName);
+    nearGauge = findNearestRiverGauge(lon, lat, 0.35, isGeneric ? '' : rawName);
   }
   const fVx = frames[fIdx]?.vx?.[idx] || 0;
   const fVy = frames[fIdx]?.vy?.[idx] || 0;
@@ -4205,7 +4208,13 @@ function buildRiverCrossSectionSvg({ wwName, nearGauge, riverXs = null, overbank
     const upd = nearGauge.updated_myt ? ` · ${nearGauge.updated_myt}` : '';
     footLeft = `${_escShelter(nearGauge.name)} (${nearGauge.distKm.toFixed(1)} km${upd})`;
   } else {
-    const hasXsGeom = Boolean(riverXs && riverXs.found && Number.isFinite(riverXs.z_bed_m) && Number.isFinite(riverXs.z_wse_m));
+    const hasXsGeom = Boolean(
+      riverXs && riverXs.found
+      && Number.isFinite(riverXs.z_bed_m)
+      && Number.isFinite(riverXs.z_wse_m)
+      && Number.isFinite(riverXs.z_bank_left_m)
+      && Number.isFinite(riverXs.z_bank_right_m)
+    );
     const bf = hasXsGeom
       ? Math.max(1.2, Math.min(10.0, Math.min(riverXs.z_bank_left_m, riverXs.z_bank_right_m) - riverXs.z_bed_m))
       : 1.80;
@@ -12602,7 +12611,7 @@ function buildFlashFloodPopupHtml(a) {
   const t24 = Math.max(t12, Number(a.peak24h || 0));
 
   return `
-    <div style="font-family:Inter,system-ui,sans-serif;width:280px;color:#0f172a;padding-top:2px;" title="FFI ${a.peakFfi.toFixed(2)}">
+    <div style="font-family:Inter,system-ui,sans-serif;width:min(280px,calc(100vw - 48px));box-sizing:border-box;color:#0f172a;padding-top:2px;" title="FFI ${a.peakFfi.toFixed(2)}">
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding-right:16px;margin-bottom:6px;">
         <div style="min-width:0;">
           <div style="font-size:13.5px;font-weight:700;color:${accent};letter-spacing:-0.01em;">⚡ ${title}</div>
@@ -12668,10 +12677,32 @@ function renderFlashFloodMarkers(alerts) {
       if (overlayState.activeFfrPopup) {
         try { overlayState.activeFfrPopup.remove(); } catch (_) {}
       }
-      overlayState.activeFfrPopup = new maplibregl.Popup({ offset: 14, closeButton: true, maxWidth: '310px' })
+      const isCompact = window.innerWidth <= 768;
+      const popupOpts = {
+        offset: 14,
+        closeButton: true,
+        maxWidth: isCompact ? 'calc(100vw - 24px)' : '310px',
+      };
+      if (isCompact) popupOpts.anchor = 'bottom';
+      const popup = new maplibregl.Popup(popupOpts)
         .setLngLat([a.lon, a.lat])
         .setHTML(buildFlashFloodPopupHtml(a))
         .addTo(map);
+      popup.on('close', () => {
+        if (overlayState.activeFfrPopup === popup) overlayState.activeFfrPopup = null;
+      });
+      overlayState.activeFfrPopup = popup;
+      if (isCompact) {
+        const viewH = map.getContainer()?.clientHeight || window.innerHeight || 700;
+        const popupH = popup.getElement()?.offsetHeight || 295;
+        const topSafe = 116;
+        const bottomSafe = 104;
+        const safeH = Math.max(0, viewH - topSafe - bottomSafe);
+        const desiredTop = topSafe + Math.max(0, (safeH - (popupH + 30)) / 2);
+        const targetMarkerY = Math.min(viewH - bottomSafe - 18, desiredTop + popupH + 14);
+        const yOff = Math.round(targetMarkerY - viewH / 2);
+        map.easeTo({ center: [a.lon, a.lat], offset: [0, yOff], duration: 250 });
+      }
     });
 
     const mk = new maplibregl.Marker({ element: el, anchor: 'center' })

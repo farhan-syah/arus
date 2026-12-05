@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 const G: f32 = 9.80665;
@@ -126,6 +127,18 @@ struct Ff1Spec {
     /// Enables Neal et al. (2012) sub-grid channel conveyance and strict overbank-only flood depth reporting.
     #[serde(default)]
     channel_mask: Option<Vec<u8>>,
+    /// Optional per-cell sub-grid channel width `w_c` (m) for Neal et al. (2012) sub-grid channel (`0` = land).
+    #[serde(default)]
+    channel_width_m: Option<Vec<f32>>,
+    /// Optional per-cell sub-grid channel bed elevation `z_bed` (m MSL).
+    #[serde(default)]
+    channel_bed_z_m: Option<Vec<f32>>,
+    /// Optional per-cell sub-grid channel bank crest elevation `z_bank` (m MSL).
+    #[serde(default)]
+    channel_bank_z_m: Option<Vec<f32>>,
+    /// Optional per-cell sub-grid channel Manning roughness `n_c` (defaults to 0.030).
+    #[serde(default)]
+    channel_manning_n: Option<Vec<f32>>,
     #[serde(default = "default_duration")]
     duration_s: f32,
     #[serde(default = "default_threshold")]
@@ -282,14 +295,209 @@ impl PartialOrd for HeapCell {
     }
 }
 
-/// Barnes et al. (2014) Priority-Flood hydrological DEM conditioning for 30 m pluvial SWE.
+#[derive(Copy, Clone)]
+struct BreachNode {
+    cost: f32,
+    steps: u16,
+    idx: usize,
+}
+impl PartialEq for BreachNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.cost.to_bits() == other.cost.to_bits() && self.idx == other.idx
+    }
+}
+impl Eq for BreachNode {}
+impl Ord for BreachNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .cost
+            .total_cmp(&self.cost)
+            .then_with(|| other.idx.cmp(&self.idx))
+    }
+}
+impl PartialOrd for BreachNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Lindsay (2016) channel-seeded least-cost breaching.
 ///
-/// Preserves real shallow urban depressions (<= `max_dep_m`, e.g. 0.60 m streets/underpasses)
-/// verbatim, while filling deep closed DSM quarry/lake/pond pits (> `max_dep_m`) to their
-/// hydrological spill level minus `max_dep_m` so runoff overflows downstream instead of stacking
-/// 3-8 m deep inside non-river DSM artifacts.
-fn condition_dem_priority_flood(z_in: &[f32], cols: usize, rows: usize, dx_m: f32, max_dep_m: f32) -> (Vec<f32>, Vec<u8>) {
+/// Carves road embankments, bridge decks, and DSM canopy spikes that artificially dam mapped
+/// channels (`channel_mask > 0`) up to `max_len_m` (150 m off-channel, up to 240 m along channel)
+/// and `max_depth_m` (1.5 m off-channel, 3.0 m on mapped channels) before Priority-Flood filling.
+fn breach_channels_least_cost(
+    z_in: &[f32],
+    channel_mask: &[u8],
+    cols: usize,
+    rows: usize,
+    dx_m: f32,
+    max_len_m: f32,
+    max_depth_m: f32,
+) -> Vec<f32> {
     let n = cols * rows;
+    let mut z = z_in.to_vec();
+    let max_steps_land = (max_len_m / dx_m.max(1.0)).ceil().max(2.0) as u16;
+    let max_steps_chan = ((max_len_m * 1.6) / dx_m.max(1.0)).ceil().max(3.0) as u16;
+    let max_cut_chan = (max_depth_m * 2.0).max(3.0);
+
+    // Collect channel pits (interior channel cells with no strictly lower 4-neighbor)
+    let mut pits: Vec<(f32, usize)> = Vec::new();
+    for r in 1..(rows.saturating_sub(1)) {
+        for c in 1..(cols.saturating_sub(1)) {
+            let idx = r * cols + c;
+            if channel_mask[idx] == 0 {
+                continue;
+            }
+            let zi = z[idx];
+            let has_lower = z[idx - 1] < zi
+                || z[idx + 1] < zi
+                || z[idx - cols] < zi
+                || z[idx + cols] < zi;
+            if !has_lower {
+                pits.push((zi, idx));
+            }
+        }
+    }
+    // Process lower downstream pits first so downstream blockages open before upstream pits search
+    pits.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut best_cost = vec![f32::INFINITY; n];
+    let mut parent = vec![usize::MAX; n];
+    let mut touched: Vec<usize> = Vec::with_capacity(256);
+    let mut heap: BinaryHeap<BreachNode> = BinaryHeap::with_capacity(256);
+
+    for &(_, pit_idx) in &pits {
+        let z_pit = z[pit_idx];
+        // Re-check if already opened by a previous breach
+        let r0 = pit_idx / cols;
+        let c0 = pit_idx - r0 * cols;
+        if r0 == 0 || r0 + 1 == rows || c0 == 0 || c0 + 1 == cols {
+            continue;
+        }
+        if z[pit_idx - 1] < z_pit
+            || z[pit_idx + 1] < z_pit
+            || z[pit_idx - cols] < z_pit
+            || z[pit_idx + cols] < z_pit
+        {
+            continue;
+        }
+
+        for &t in &touched {
+            best_cost[t] = f32::INFINITY;
+            parent[t] = usize::MAX;
+        }
+        touched.clear();
+        heap.clear();
+
+        best_cost[pit_idx] = 0.0;
+        touched.push(pit_idx);
+        heap.push(BreachNode {
+            cost: 0.0,
+            steps: 0,
+            idx: pit_idx,
+        });
+
+        let mut target_idx: Option<usize> = None;
+        while let Some(BreachNode { cost, steps, idx }) = heap.pop() {
+            if cost > best_cost[idx] {
+                continue;
+            }
+            let r = idx / cols;
+            let c = idx - r * cols;
+            let is_edge = r == 0 || r + 1 == rows || c == 0 || c + 1 == cols;
+            if idx != pit_idx && (z[idx] < z_pit - 1e-4 || (is_edge && z[idx] <= z_pit)) {
+                target_idx = Some(idx);
+                break;
+            }
+            let limit_steps = if channel_mask[idx] > 0 {
+                max_steps_chan
+            } else {
+                max_steps_land
+            };
+            if steps >= limit_steps {
+                continue;
+            }
+            for (dr, dc) in [(-1_isize, 0_isize), (1, 0), (0, -1), (0, 1)] {
+                let nr = r as isize + dr;
+                let nc = c as isize + dc;
+                if nr < 0 || nr >= rows as isize || nc < 0 || nc >= cols as isize {
+                    continue;
+                }
+                let nidx = (nr as usize) * cols + (nc as usize);
+                let cut = (z[nidx] - z_pit).max(0.0);
+                let max_cut = if channel_mask[nidx] > 0 {
+                    max_cut_chan
+                } else {
+                    max_depth_m
+                };
+                if cut > max_cut {
+                    continue;
+                }
+                // Strongly prefer carving along mapped channel cells over crossing floodplain land
+                let step_weight = if channel_mask[nidx] > 0 { 1.0_f32 } else { 4.0_f32 };
+                let ncost = cost + step_weight * (cut + 0.02);
+                if ncost < best_cost[nidx] {
+                    if best_cost[nidx].is_infinite() {
+                        touched.push(nidx);
+                    }
+                    best_cost[nidx] = ncost;
+                    parent[nidx] = idx;
+                    heap.push(BreachNode {
+                        cost: ncost,
+                        steps: steps + 1,
+                        idx: nidx,
+                    });
+                }
+            }
+        }
+
+        if let Some(tidx) = target_idx {
+            // Backtrack breach path from target to pit and carve a monotonic linear ramp
+            let mut path = Vec::new();
+            let mut cur = tidx;
+            while cur != usize::MAX {
+                path.push(cur);
+                if cur == pit_idx {
+                    break;
+                }
+                cur = parent[cur];
+            }
+            path.reverse();
+            if path.len() >= 2 {
+                let z_start = z[pit_idx];
+                let z_end = z[tidx].min(z_start - 1e-3);
+                let denom = (path.len() - 1) as f32;
+                for (k, &cell) in path.iter().enumerate().skip(1) {
+                    let z_ramp = z_start + (z_end - z_start) * ((k as f32) / denom);
+                    if z_ramp < z[cell] {
+                        z[cell] = z_ramp;
+                    }
+                }
+            }
+        }
+    }
+    z
+}
+
+/// Barnes et al. (2014) Priority-Flood hydrological DEM conditioning with Lindsay (2016) channel
+/// least-cost breaching for 30 m pluvial SWE.
+///
+/// Mapped channel cells (`channel_mask > 0`) are breached across embankments first and are NEVER
+/// masked as closed ponds (`pond_mask = 1`).
+fn condition_dem_priority_flood(
+    z_in: &[f32],
+    channel_mask: Option<&[u8]>,
+    cols: usize,
+    rows: usize,
+    dx_m: f32,
+    max_dep_m: f32,
+) -> (Vec<f32>, Vec<u8>) {
+    let n = cols * rows;
+    let z_work = match channel_mask {
+        Some(cm) if cm.len() == n => breach_channels_least_cost(z_in, cm, cols, rows, dx_m, 150.0, 1.5),
+        _ => z_in.to_vec(),
+    };
     let mut z_filled = vec![0.0_f32; n];
     let mut visited = vec![false; n];
     let mut heap = BinaryHeap::with_capacity(n / 2);
@@ -299,13 +507,13 @@ fn condition_dem_priority_flood(z_in: &[f32], cols: usize, rows: usize, dx_m: f3
             if r == 0 || r + 1 == rows || c == 0 || c + 1 == cols {
                 let idx = r * cols + c;
                 visited[idx] = true;
-                z_filled[idx] = z_in[idx];
-                heap.push(HeapCell { elev: z_in[idx], idx });
+                z_filled[idx] = z_work[idx];
+                heap.push(HeapCell { elev: z_work[idx], idx });
             }
         }
     }
 
-    const EPS: f32 = 1e-3;
+    const EPS: f32 = 1e-5;
     while let Some(HeapCell { elev, idx }) = heap.pop() {
         let r = idx / cols;
         let c = idx - r * cols;
@@ -322,7 +530,7 @@ fn condition_dem_priority_flood(z_in: &[f32], cols: usize, rows: usize, dx_m: f3
                 continue;
             }
             visited[nidx] = true;
-            let filled = z_in[nidx].max(elev + EPS);
+            let filled = z_work[nidx].max(elev + EPS);
             z_filled[nidx] = filled;
             heap.push(HeapCell { elev: filled, idx: nidx });
         }
@@ -338,7 +546,15 @@ fn condition_dem_priority_flood(z_in: &[f32], cols: usize, rows: usize, dx_m: f3
             let cm = c.saturating_sub(1);
             let cp = (c + 1).min(cols - 1);
             let i = r * cols + c;
-            let dep = (z_filled[i] - z_in[i]).max(0.0);
+            let is_ch = channel_mask.map_or(false, |m| m.len() == n && m[i] > 0);
+            if is_ch {
+                // Mapped river/stream cells are never converted into closed ponds.
+                // Breached channels already have z_filled == z_work; any unbreachable residual pit
+                // is filled to its spill level so it never traps 10 m sinkholes or stalls CFL.
+                z_cond.push(z_filled[i]);
+                continue;
+            }
+            let dep = (z_filled[i] - z_work[i]).max(0.0);
             if dep > 1.2 {
                 // Deep closed basin (> 1.2 m below spill): existing lake / retention pond / ex-mining quarry pit
                 pond_mask[i] = 1;
@@ -346,8 +562,8 @@ fn condition_dem_priority_flood(z_in: &[f32], cols: usize, rows: usize, dx_m: f3
             } else if dep > 0.0 {
                 let dz_dx_f = (z_filled[r * cols + cp] - z_filled[r * cols + cm]) * inv_2dx;
                 let dz_dy_f = (z_filled[rp * cols + c] - z_filled[rm * cols + c]) * inv_2dx;
-                let dz_dx_i = (z_in[r * cols + cp] - z_in[r * cols + cm]) * inv_2dx;
-                let dz_dy_i = (z_in[rp * cols + c] - z_in[rm * cols + c]) * inv_2dx;
+                let dz_dx_i = (z_work[r * cols + cp] - z_work[r * cols + cm]) * inv_2dx;
+                let dz_dy_i = (z_work[rp * cols + c] - z_work[rm * cols + c]) * inv_2dx;
                 let slope = (dz_dx_f * dz_dx_f + dz_dy_f * dz_dy_f)
                     .sqrt()
                     .max((dz_dx_i * dz_dx_i + dz_dy_i * dz_dy_i).sqrt());
@@ -359,14 +575,33 @@ fn condition_dem_priority_flood(z_in: &[f32], cols: usize, rows: usize, dx_m: f3
                     // Flat urban/floodplain terrain: cap residual depression depth to max_dep_m
                     z_cond.push(z_filled[i] - max_dep_m);
                 } else {
-                    z_cond.push(z_in[i]);
+                    z_cond.push(z_work[i]);
                 }
             } else {
-                z_cond.push(z_in[i]);
+                z_cond.push(z_work[i]);
             }
         }
     }
     (z_cond, pond_mask)
+}
+
+/// Exact Neal et al. (2012) dual storage-to-stage mapping for a sub-grid channel cell.
+///
+/// `h_eq = V_cell / (dx * dx)` is the cell-averaged water depth (m).
+/// Returns `(eta_m, d_channel_m)`:
+/// - In-bank (`h_eq <= h_bf_eq`): `d_c = h_eq / f_w`, `eta = z_bed + d_c`.
+/// - Overbank (`h_eq > h_bf_eq`): `h_fp = h_eq - h_bf_eq`, `eta = z_bank + h_fp`, `d_c = (z_bank - z_bed) + h_fp`.
+#[inline]
+fn sgc_eta_and_depth(h_eq: f32, z_bed: f32, z_bank: f32, f_w: f32, h_bf_eq: f32) -> (f32, f32) {
+    if f_w <= 0.0 {
+        (z_bed + h_eq, h_eq)
+    } else if h_eq <= h_bf_eq {
+        let dc = h_eq / f_w;
+        (z_bed + dc, dc)
+    } else {
+        let h_fp = h_eq - h_bf_eq;
+        (z_bank + h_fp, (z_bank - z_bed) + h_fp)
+    }
 }
 
 fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
@@ -400,15 +635,29 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
         Some(g) if g.len() == n => g.iter().map(|&v| { let nv = v.max(0.015); nv * nv }).collect(),
         _ => vec![spec.manning_n * spec.manning_n; n],
     };
+
+    // Derive combined channel presence mask for DEM conditioning (channel_mask OR channel_width_m > 0)
+    let derived_ch_mask: Option<Vec<u8>> = match (&spec.channel_mask, &spec.channel_width_m) {
+        (Some(cm), Some(cw)) if cm.len() == n && cw.len() == n => {
+            Some((0..n).map(|i| if cm[i] > 0 { cm[i] } else if cw[i] > 0.0 { 1 } else { 0 }).collect())
+        }
+        (Some(cm), _) if cm.len() == n => Some(cm.clone()),
+        (None, Some(cw)) if cw.len() == n => Some(cw.iter().map(|&w| if w > 0.0 { 2 } else { 0 }).collect()),
+        _ => None,
+    };
+
     let (mut z_vec, mut pond_mask) = if spec.clean_isolated_pits {
-        condition_dem_priority_flood(&spec.z_m, cols, rows, dx, 0.60)
+        condition_dem_priority_flood(&spec.z_m, derived_ch_mask.as_deref(), cols, rows, dx, 0.10)
     } else {
         (spec.z_m.clone(), vec![0_u8; n])
     };
     if let Some(wm) = &spec.water_mask {
         if wm.len() == n {
             for i in 0..n {
-                if wm[i] != 0 {
+                let is_ch = derived_ch_mask.as_deref().map_or(false, |cm| cm[i] > 0);
+                // WorldCover-80 includes wide rivers; never mask mapped channels as closed ponds
+                // or disable SGC conveyance across wide river cells.
+                if wm[i] != 0 && !is_ch {
                     pond_mask[i] = 1;
                     drain_grid[i] = 0.0;
                 }
@@ -416,58 +665,126 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
         }
     }
 
-    // Sub-Grid Channel (SGC, Neal et al. 2012): separate in-channel bed z_bed from riverbank crest z_bank.
-    // On river/canal/stream cells, water is conveyed smoothly along z_bed (n = 0.030) and spills onto adjacent
-    // floodplain soil ONLY when water surface elevation (z_bed + h) exceeds z_bank.
+    // Sub-Grid Channel (SGC, Neal et al. 2012):
+    // Per-cell sub-grid width w_c in (0, dx], fractional width f_w = w_c / dx, bed z_bed, bank z_bank,
+    // bankfull equivalent cell depth h_bf_eq = f_w * (z_bank - z_bed), and channel Manning n_c^2.
     let mut z_bank = z_vec.clone();
-    let mut channel_bankfull = vec![0.0_f32; n];
+    let mut ch_w = vec![0.0_f32; n];
+    let mut ch_f = vec![0.0_f32; n];
+    let mut h_bf_eq = vec![0.0_f32; n];
+    let mut ch_n2 = vec![0.030_f32 * 0.030_f32; n];
     let mut is_channel = vec![false; n];
-    if let Some(cm) = &spec.channel_mask {
-        if cm.len() == n {
-            let z_orig = z_vec.clone();
-            for r in 0..rows {
-                for c in 0..cols {
-                    let i = r * cols + c;
-                    let cls = cm[i];
-                    if cls == 0 || pond_mask[i] != 0 {
-                        continue;
+    if let Some(cm) = &derived_ch_mask {
+        let z_orig = z_vec.clone();
+        let opt_w = spec.channel_width_m.as_deref().filter(|v| v.len() == n);
+        let opt_bed = spec.channel_bed_z_m.as_deref().filter(|v| v.len() == n);
+        let opt_bank = spec.channel_bank_z_m.as_deref().filter(|v| v.len() == n);
+        let opt_cn = spec.channel_manning_n.as_deref().filter(|v| v.len() == n);
+        for r in 0..rows {
+            for c in 0..cols {
+                let i = r * cols + c;
+                let cls = cm[i];
+                if cls == 0 || pond_mask[i] != 0 {
+                    continue;
+                }
+                let w_val = match opt_w {
+                    Some(wv) => {
+                        if wv[i] <= 0.0 {
+                            continue;
+                        }
+                        wv[i].clamp(0.5, dx)
                     }
-                    is_channel[i] = true;
-                    // Find lowest adjacent non-channel land bank rim within +/-3 cells (90 m)
-                    let r0 = r.saturating_sub(3);
-                    let r1 = (r + 3).min(rows - 1);
-                    let c0 = c.saturating_sub(3);
-                    let c1 = (c + 3).min(cols - 1);
-                    let mut bank_min = f32::INFINITY;
-                    for rr in r0..=r1 {
-                        let roff = rr * cols;
-                        for cc in c0..=c1 {
-                            let j = roff + cc;
-                            if cm[j] == 0 && pond_mask[j] == 0 && z_orig[j] < bank_min {
-                                bank_min = z_orig[j];
+                    None => dx,
+                };
+                is_channel[i] = true;
+                ch_w[i] = w_val;
+                ch_f[i] = w_val * inv_dx;
+
+                let (zb_i, zbk_i) = match (opt_bed, opt_bank) {
+                    (Some(beds), Some(banks)) => {
+                        let bf = (banks[i] - beds[i]).clamp(0.4, 5.0);
+                        let bk = if spec.clean_isolated_pits { z_orig[i] } else { banks[i] };
+                        (bk - bf, bk)
+                    }
+                    _ => {
+                        // Derive bank crest from lowest adjacent non-channel land rim within +/-3 cells (90 m)
+                        let r0 = r.saturating_sub(3);
+                        let r1 = (r + 3).min(rows - 1);
+                        let c0 = c.saturating_sub(3);
+                        let c1 = (c + 3).min(cols - 1);
+                        let mut bank_min = f32::INFINITY;
+                        for rr in r0..=r1 {
+                            let roff = rr * cols;
+                            for cc in c0..=c1 {
+                                let j = roff + cc;
+                                if cm[j] == 0 && pond_mask[j] == 0 && z_orig[j] < bank_min {
+                                    bank_min = z_orig[j];
+                                }
                             }
                         }
+                        let rim_elev = if bank_min.is_finite() {
+                            z_orig[i].max(bank_min.min(z_orig[i] + 3.0))
+                        } else {
+                            z_orig[i]
+                        };
+                        let min_bf = if cls >= 2 { 1.8_f32 } else { 0.8_f32 };
+                        let bf = (rim_elev - z_orig[i]).max(min_bf).min(4.0);
+                        let bk = opt_bank.map_or(rim_elev, |banks| banks[i].max(z_orig[i]));
+                        let b = opt_bed.map_or(bk - bf, |beds| beds[i].min(bk - 0.20));
+                        (b, bk)
                     }
-                    // Bank crest is at least the FABDEM water surface elevation (and up to the local rim if incised)
-                    let rim_elev = if bank_min.is_finite() {
-                        z_orig[i].max(bank_min.min(z_orig[i] + 3.0))
-                    } else {
-                        z_orig[i]
-                    };
-                    // Minimum hydraulic bankfull capacity below FABDEM WSE (1.8 m rivers/canals, 0.8 m streams/drains)
-                    let min_bf = if cls >= 2 { 1.8_f32 } else { 0.8_f32 };
-                    let bf = (rim_elev - z_orig[i]).max(min_bf).min(4.0);
-                    z_bank[i] = rim_elev;
-                    channel_bankfull[i] = bf;
-                    z_vec[i] = rim_elev - bf;
-                    n2_grid[i] = 0.030_f32 * 0.030_f32;
-                    drain_grid[i] = 0.0;
+                };
+                z_vec[i] = zb_i;
+                z_bank[i] = zbk_i;
+                h_bf_eq[i] = ch_f[i] * (zbk_i - zb_i).max(0.0);
+                let nc = opt_cn.map_or(0.030_f32, |cn| cn[i].clamp(0.015, 0.15));
+                ch_n2[i] = nc * nc;
+                n2_grid[i] = n2_grid[i].min(0.045 * 0.045);
+                drain_grid[i] = 0.0;
+            }
+        }
+        // Smooth abrupt bankfull-depth transitions at cross-section joins so no vertical step walls form
+        if spec.clean_isolated_pits {
+            let mut bf_cur: Vec<f32> = (0..n)
+                .map(|i| if is_channel[i] { (z_bank[i] - z_vec[i]).max(0.4) } else { 0.0 })
+                .collect();
+            let mut bf_next = bf_cur.clone();
+            for _ in 0..3 {
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let i = r * cols + c;
+                        if !is_channel[i] {
+                            continue;
+                        }
+                        let mut sum = bf_cur[i] * 2.0;
+                        let mut wsum = 2.0_f32;
+                        for (dr, dc) in [(-1_isize, 0_isize), (1, 0), (0, -1), (0, 1)] {
+                            let nr = r as isize + dr;
+                            let nc = c as isize + dc;
+                            if nr >= 0 && nr < rows as isize && nc >= 0 && nc < cols as isize {
+                                let j = (nr as usize) * cols + (nc as usize);
+                                if is_channel[j] {
+                                    sum += bf_cur[j];
+                                    wsum += 1.0;
+                                }
+                            }
+                        }
+                        bf_next[i] = (sum / wsum).clamp(0.4, 5.0);
+                    }
+                }
+                std::mem::swap(&mut bf_cur, &mut bf_next);
+            }
+            for i in 0..n {
+                if is_channel[i] {
+                    z_vec[i] = z_bank[i] - bf_cur[i];
+                    h_bf_eq[i] = ch_f[i] * bf_cur[i];
                 }
             }
         }
     }
 
-    // Mask open-sea & intertidal estuary/mudflat cells (z <= 0.85 m connected to domain edge) out of land flood output
+    // Mask open-sea & tidal lagoon cells (z <= 0.15 m connected to domain edge) out of land flood output;
+    // coastal floodplains above 0.15 m MSL remain unmasked.
     if spec.mask_ocean {
         let mut queue = std::collections::VecDeque::new();
         let mut seen = vec![false; n];
@@ -475,7 +792,7 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
             for c in 0..cols {
                 if r == 0 || r + 1 == rows || c == 0 || c + 1 == cols {
                     let idx = r * cols + c;
-                    if spec.z_m[idx] <= 0.85 {
+                    if spec.z_m[idx] <= 0.15 {
                         seen[idx] = true;
                         pond_mask[idx] = 1;
                         queue.push_back(idx);
@@ -493,7 +810,7 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                     continue;
                 }
                 let nidx = (nr as usize) * cols + (nc as usize);
-                if !seen[nidx] && spec.z_m[nidx] <= 0.85 {
+                if !seen[nidx] && spec.z_m[nidx] <= 0.15 {
                     seen[nidx] = true;
                     pond_mask[nidx] = 1;
                     queue.push_back(nidx);
@@ -544,11 +861,20 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
     let z: &[f32] = &z_vec;
 
     let mut h = vec![0.0_f32; n];
+    let mut eta_grid = z.to_vec();
     let mut h_max_cell = vec![0.0_f32; n];
-    // qx: horizontal face fluxes between (r, c) and (r, c+1), size rows * (cols - 1)
+    let mut row_wet = vec![false; rows];
+    let mut prev_row_wet = vec![false; rows];
+    let mut s1_decay_accum_s = 0.0_f32;
+    // qx / qy: 2D floodplain unit discharges (m^2/s)
     let mut qx = vec![0.0_f32; rows * (cols - 1)];
-    // qy: vertical face fluxes between (r, c) and (r+1, c), size (rows - 1) * cols
     let mut qy = vec![0.0_f32; (rows - 1) * cols];
+    // qc_x / qc_y: 1D Neal (2012) sub-grid channel discharges (m^3/s)
+    let mut qc_x = vec![0.0_f32; rows * (cols - 1)];
+    let mut qc_y = vec![0.0_f32; (rows - 1) * cols];
+    // qtot_x / qtot_y: combined cell-equivalent unit discharges (m^2/s) used in continuity
+    let mut qtot_x = vec![0.0_f32; rows * (cols - 1)];
+    let mut qtot_y = vec![0.0_f32; (rows - 1) * cols];
 
     let mut t = 0.0_f32;
     let mut steps = 0_usize;
@@ -567,17 +893,79 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
     let s1_scale_init = (1.0 - 0.55 * s1).max(0.25);
     let inv_rows_m1 = 1.0_f32 / (rows.saturating_sub(1).max(1) as f32);
     let inv_cols_m1 = 1.0_f32 / (cols.saturating_sub(1).max(1) as f32);
+    let use_par = n >= 40_000;
 
     while t < spec.duration_s {
-        let mut h_peak = 0.0_f32;
-        for &hi in &h {
-            if hi > h_peak {
-                h_peak = hi;
+        std::mem::swap(&mut prev_row_wet, &mut row_wet);
+        let h_peak: f32 = if use_par {
+            eta_grid
+                .par_chunks_mut(cols)
+                .zip(row_wet.par_iter_mut())
+                .enumerate()
+                .map(|(r, (eta_row, rw))| {
+                    let row_off = r * cols;
+                    let mut hp = 0.0_f32;
+                    let mut any_wet = false;
+                    for c in 0..cols {
+                        let i = row_off + c;
+                        let hi = h[i];
+                        if hi <= 0.0 {
+                            eta_row[c] = z[i];
+                            continue;
+                        }
+                        if hi >= H_DRY {
+                            any_wet = true;
+                        }
+                        let (etai, h_cfl) = if is_channel[i] {
+                            sgc_eta_and_depth(hi, z[i], z_bank[i], ch_f[i], h_bf_eq[i])
+                        } else {
+                            (z[i] + hi, hi)
+                        };
+                        eta_row[c] = etai;
+                        if h_cfl > hp {
+                            hp = h_cfl;
+                        }
+                    }
+                    *rw = any_wet;
+                    hp
+                })
+                .reduce(|| 0.0_f32, f32::max)
+        } else {
+            let mut hp = 0.0_f32;
+            for r in 0..rows {
+                let row_off = r * cols;
+                let mut any_wet = false;
+                for c in 0..cols {
+                    let i = row_off + c;
+                    let hi = h[i];
+                    if hi <= 0.0 {
+                        eta_grid[i] = z[i];
+                        continue;
+                    }
+                    if hi >= H_DRY {
+                        any_wet = true;
+                    }
+                    let (etai, h_cfl) = if is_channel[i] {
+                        sgc_eta_and_depth(hi, z[i], z_bank[i], ch_f[i], h_bf_eq[i])
+                    } else {
+                        (z[i] + hi, hi)
+                    };
+                    eta_grid[i] = etai;
+                    if h_cfl > hp {
+                        hp = h_cfl;
+                    }
+                }
+                row_wet[r] = any_wet;
             }
-        }
+            hp
+        };
         let (rain_m_s, rain_corners) = rain_field_at(&spec.stops, t);
         let tw_opt = tailwater_at(&spec.tailwater_stops, t);
-        let has_inflow = spec.structures.iter().any(|st| matches!(st, HydraulicStructure::Inflow { q_m3_s, start_s, end_s, .. } if *q_m3_s > 0.0 && t >= *start_s && t < *end_s));
+        let has_inflow = spec.structures.iter().any(|st| match st {
+            HydraulicStructure::Inflow { q_m3_s, start_s, end_s, .. } => *q_m3_s > 0.0 && t >= *start_s && t < *end_s,
+            HydraulicStructure::OverbankWeir { length_m, start_s, end_s, .. } => *length_m > 0.0 && t >= *start_s && t < *end_s,
+            _ => false,
+        });
         let dt_cfl = if h_peak > 1e-3 {
             (cfl_alpha * dx / (G * h_peak).sqrt()).clamp(dt_min, dt_max)
         } else if rain_m_s == 0.0 && !has_inflow && tw_opt.is_none() {
@@ -595,11 +983,28 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
             }
         }
 
-        let dry_decay = if spec.dynamic_s1 { (-0.15_f32 * (dt / 86400.0)).exp() } else { 1.0 };
+        if spec.dynamic_s1 {
+            s1_decay_accum_s += dt;
+            if s1_decay_accum_s >= 300.0 {
+                let batch_decay = (-0.15_f32 * (s1_decay_accum_s / 86400.0)).exp();
+                for v in &mut s1_cell {
+                    *v = (*v * batch_decay).max(0.05);
+                }
+                s1_decay_accum_s = 0.0;
+            }
+        }
         let rain_dh_uniform = rain_m_s * dt;
 
-        // 1. Update interior x-face unit discharges qx (Bates et al. 2010 Eq. 11 + ST1 levee crest)
-        for r in 0..rows {
+        // 1. Update interior x-face discharges (Bates 2010 + Neal 2012 SGC + ST1 levee crest)
+        let update_x_row = |r: usize, qx_r: &mut [f32], qcx_r: &mut [f32], qtx_r: &mut [f32]| {
+            if !row_wet[r] {
+                if prev_row_wet[r] {
+                    qx_r.fill(0.0);
+                    qcx_r.fill(0.0);
+                    qtx_r.fill(0.0);
+                }
+                return;
+            }
             let row_off = r * cols;
             let qrow_off = r * qx_stride;
             for c in 0..qx_stride {
@@ -607,42 +1012,127 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                 let ir = il + 1;
                 let hl = h[il];
                 let hr = h[ir];
-                let qi = qrow_off + c;
                 if hl < H_DRY && hr < H_DRY {
-                    qx[qi] = 0.0;
+                    qx_r[c] = 0.0;
+                    qcx_r[c] = 0.0;
+                    qtx_r[c] = 0.0;
                     continue;
                 }
+                let qi = qrow_off + c;
                 let zl = z[il];
                 let zr = z[ir];
-                let etal = zl + hl;
-                let etar = zr + hr;
-                let z_barrier = if is_channel[il] != is_channel[ir] {
-                    z_bank[il].max(z_bank[ir]).max(levee_x[qi])
-                } else {
-                    zl.max(zr).max(levee_x[qi])
-                };
-                let h_flow = etal.max(etar) - z_barrier;
-                if h_flow <= H_DRY {
-                    qx[qi] = 0.0;
-                    continue;
-                }
-                let q_prev = qx[qi];
+                let etal = eta_grid[il];
+                let etar = eta_grid[ir];
                 let slope = (etar - etal) * inv_dx;
-                let n2_face = 0.5 * (n2_grid[il] + n2_grid[ir]);
-                let numer = q_prev - G * h_flow * dt * slope;
-                let denom = 1.0 + G * dt * n2_face * q_prev.abs() / h_flow.powf(7.0 / 3.0);
-                let mut q_new = numer / denom;
-                // Limiter to prevent overshoot draining a cell below zero in one step
-                let q_lim = 0.25 * dx * (if q_new > 0.0 { hl } else { hr }) / dt;
-                if q_new.abs() > q_lim {
-                    q_new = q_lim.copysign(q_new);
+
+                if is_channel[il] && is_channel[ir] {
+                    let wf = ch_w[il].min(ch_w[ir]);
+                    let hc = etal.max(etar) - zl.max(zr);
+                    let mut qc_new = if hc > H_DRY {
+                        let area_c = wf * hc;
+                        let qc_prev = qcx_r[c];
+                        let numer = qc_prev - G * area_c * dt * slope;
+                        if qc_prev == 0.0 {
+                            numer
+                        } else {
+                            let rh = area_c / (wf + 2.0 * hc);
+                            let nc2 = 0.5 * (ch_n2[il] + ch_n2[ir]);
+                            let denom = 1.0 + G * dt * nc2 * qc_prev.abs() / (area_c * rh * rh.cbrt());
+                            numer / denom
+                        }
+                    } else {
+                        0.0
+                    };
+                    let fp_frac = ((dx - wf) * inv_dx).clamp(0.0, 1.0);
+                    let z_bk_f = z_bank[il].max(z_bank[ir]).max(levee_x[qi]);
+                    let h_fp = etal.max(etar) - z_bk_f;
+                    let mut qfp_new = if fp_frac > 1e-4 && h_fp > H_DRY {
+                        let q_prev = qx_r[c];
+                        let numer = q_prev - G * h_fp * dt * slope;
+                        if q_prev == 0.0 {
+                            numer
+                        } else {
+                            let n2_face = 0.5 * (n2_grid[il] + n2_grid[ir]);
+                            let denom = 1.0 + G * dt * n2_face * q_prev.abs() / (h_fp * h_fp * h_fp.cbrt());
+                            numer / denom
+                        }
+                    } else {
+                        0.0
+                    };
+                    let mut q_tot = qc_new * inv_dx + qfp_new * fp_frac;
+                    let q_lim = 0.25 * dx * (if q_tot > 0.0 { hl } else { hr }) / dt;
+                    if q_tot.abs() > q_lim && q_tot.abs() > 1e-12 {
+                        let scale = q_lim / q_tot.abs();
+                        qc_new *= scale;
+                        qfp_new *= scale;
+                        q_tot = q_lim.copysign(q_tot);
+                    }
+                    qcx_r[c] = qc_new;
+                    qx_r[c] = qfp_new;
+                    qtx_r[c] = q_tot;
+                } else {
+                    qcx_r[c] = 0.0;
+                    let z_barrier = if is_channel[il] != is_channel[ir] {
+                        z_bank[il].max(z_bank[ir]).max(levee_x[qi])
+                    } else {
+                        zl.max(zr).max(levee_x[qi])
+                    };
+                    let h_flow = etal.max(etar) - z_barrier;
+                    if h_flow <= H_DRY {
+                        qx_r[c] = 0.0;
+                        qtx_r[c] = 0.0;
+                        continue;
+                    }
+                    let q_prev = qx_r[c];
+                    let eff_slope = if is_channel[il] != is_channel[ir] {
+                        (etar.max(z_barrier) - etal.max(z_barrier)) * inv_dx
+                    } else {
+                        slope
+                    };
+                    let numer = q_prev - G * h_flow * dt * eff_slope;
+                    let mut q_new = if q_prev == 0.0 {
+                        numer
+                    } else {
+                        let n2_face = 0.5 * (n2_grid[il] + n2_grid[ir]);
+                        let denom = 1.0 + G * dt * n2_face * q_prev.abs() / (h_flow * h_flow * h_flow.cbrt());
+                        numer / denom
+                    };
+                    let q_lim = 0.25 * dx * (if q_new > 0.0 { hl } else { hr }) / dt;
+                    if q_new.abs() > q_lim {
+                        q_new = q_lim.copysign(q_new);
+                    }
+                    qx_r[c] = q_new;
+                    qtx_r[c] = q_new;
                 }
-                qx[qi] = q_new;
+            }
+        };
+        if use_par {
+            qx.par_chunks_mut(qx_stride)
+                .zip(qc_x.par_chunks_mut(qx_stride))
+                .zip(qtot_x.par_chunks_mut(qx_stride))
+                .enumerate()
+                .for_each(|(r, ((qx_r, qcx_r), qtx_r))| update_x_row(r, qx_r, qcx_r, qtx_r));
+        } else {
+            for (r, ((qx_r, qcx_r), qtx_r)) in qx
+                .chunks_mut(qx_stride)
+                .zip(qc_x.chunks_mut(qx_stride))
+                .zip(qtot_x.chunks_mut(qx_stride))
+                .enumerate()
+            {
+                update_x_row(r, qx_r, qcx_r, qtx_r);
             }
         }
 
-        // 2. Update interior y-face unit discharges qy (+ ST1 levee crest)
-        for r in 0..(rows - 1) {
+        // 2. Update interior y-face discharges (Bates 2010 + Neal 2012 SGC + ST1 levee crest)
+        let update_y_row = |r: usize, qy_r: &mut [f32], qcy_r: &mut [f32], qty_r: &mut [f32]| {
+            if !row_wet[r] && !row_wet[r + 1] {
+                if prev_row_wet[r] || prev_row_wet[r + 1] {
+                    qy_r.fill(0.0);
+                    qcy_r.fill(0.0);
+                    qty_r.fill(0.0);
+                }
+                return;
+            }
             let row_t = r * cols;
             let row_b = (r + 1) * cols;
             for c in 0..cols {
@@ -650,44 +1140,119 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                 let ib = row_b + c;
                 let ht = h[it];
                 let hb = h[ib];
-                let qi = row_t + c;
                 if ht < H_DRY && hb < H_DRY {
-                    qy[qi] = 0.0;
+                    qy_r[c] = 0.0;
+                    qcy_r[c] = 0.0;
+                    qty_r[c] = 0.0;
                     continue;
                 }
+                let qi = row_t + c;
                 let zt = z[it];
                 let zb = z[ib];
-                let etat = zt + ht;
-                let etab = zb + hb;
-                let z_barrier = if is_channel[it] != is_channel[ib] {
-                    z_bank[it].max(z_bank[ib]).max(levee_y[qi])
-                } else {
-                    zt.max(zb).max(levee_y[qi])
-                };
-                let h_flow = etat.max(etab) - z_barrier;
-                if h_flow <= H_DRY {
-                    qy[qi] = 0.0;
-                    continue;
-                }
-                let q_prev = qy[qi];
+                let etat = eta_grid[it];
+                let etab = eta_grid[ib];
                 let slope = (etab - etat) * inv_dx;
-                let n2_face = 0.5 * (n2_grid[it] + n2_grid[ib]);
-                let numer = q_prev - G * h_flow * dt * slope;
-                let denom = 1.0 + G * dt * n2_face * q_prev.abs() / h_flow.powf(7.0 / 3.0);
-                let mut q_new = numer / denom;
-                let q_lim = 0.25 * dx * (if q_new > 0.0 { ht } else { hb }) / dt;
-                if q_new.abs() > q_lim {
-                    q_new = q_lim.copysign(q_new);
+
+                if is_channel[it] && is_channel[ib] {
+                    let wf = ch_w[it].min(ch_w[ib]);
+                    let hc = etat.max(etab) - zt.max(zb);
+                    let mut qc_new = if hc > H_DRY {
+                        let area_c = wf * hc;
+                        let qc_prev = qcy_r[c];
+                        let numer = qc_prev - G * area_c * dt * slope;
+                        if qc_prev == 0.0 {
+                            numer
+                        } else {
+                            let rh = area_c / (wf + 2.0 * hc);
+                            let nc2 = 0.5 * (ch_n2[it] + ch_n2[ib]);
+                            let denom = 1.0 + G * dt * nc2 * qc_prev.abs() / (area_c * rh * rh.cbrt());
+                            numer / denom
+                        }
+                    } else {
+                        0.0
+                    };
+                    let fp_frac = ((dx - wf) * inv_dx).clamp(0.0, 1.0);
+                    let z_bk_f = z_bank[it].max(z_bank[ib]).max(levee_y[qi]);
+                    let h_fp = etat.max(etab) - z_bk_f;
+                    let mut qfp_new = if fp_frac > 1e-4 && h_fp > H_DRY {
+                        let q_prev = qy_r[c];
+                        let numer = q_prev - G * h_fp * dt * slope;
+                        if q_prev == 0.0 {
+                            numer
+                        } else {
+                            let n2_face = 0.5 * (n2_grid[it] + n2_grid[ib]);
+                            let denom = 1.0 + G * dt * n2_face * q_prev.abs() / (h_fp * h_fp * h_fp.cbrt());
+                            numer / denom
+                        }
+                    } else {
+                        0.0
+                    };
+                    let mut q_tot = qc_new * inv_dx + qfp_new * fp_frac;
+                    let q_lim = 0.25 * dx * (if q_tot > 0.0 { ht } else { hb }) / dt;
+                    if q_tot.abs() > q_lim && q_tot.abs() > 1e-12 {
+                        let scale = q_lim / q_tot.abs();
+                        qc_new *= scale;
+                        qfp_new *= scale;
+                        q_tot = q_lim.copysign(q_tot);
+                    }
+                    qcy_r[c] = qc_new;
+                    qy_r[c] = qfp_new;
+                    qty_r[c] = q_tot;
+                } else {
+                    qcy_r[c] = 0.0;
+                    let z_barrier = if is_channel[it] != is_channel[ib] {
+                        z_bank[it].max(z_bank[ib]).max(levee_y[qi])
+                    } else {
+                        zt.max(zb).max(levee_y[qi])
+                    };
+                    let h_flow = etat.max(etab) - z_barrier;
+                    if h_flow <= H_DRY {
+                        qy_r[c] = 0.0;
+                        qty_r[c] = 0.0;
+                        continue;
+                    }
+                    let q_prev = qy_r[c];
+                    let eff_slope = if is_channel[it] != is_channel[ib] {
+                        (etab.max(z_barrier) - etat.max(z_barrier)) * inv_dx
+                    } else {
+                        slope
+                    };
+                    let numer = q_prev - G * h_flow * dt * eff_slope;
+                    let mut q_new = if q_prev == 0.0 {
+                        numer
+                    } else {
+                        let n2_face = 0.5 * (n2_grid[it] + n2_grid[ib]);
+                        let denom = 1.0 + G * dt * n2_face * q_prev.abs() / (h_flow * h_flow * h_flow.cbrt());
+                        numer / denom
+                    };
+                    let q_lim = 0.25 * dx * (if q_new > 0.0 { ht } else { hb }) / dt;
+                    if q_new.abs() > q_lim {
+                        q_new = q_lim.copysign(q_new);
+                    }
+                    qy_r[c] = q_new;
+                    qty_r[c] = q_new;
                 }
-                qy[qi] = q_new;
+            }
+        };
+        if use_par {
+            qy.par_chunks_mut(cols)
+                .zip(qc_y.par_chunks_mut(cols))
+                .zip(qtot_y.par_chunks_mut(cols))
+                .enumerate()
+                .for_each(|(r, ((qy_r, qcy_r), qty_r))| update_y_row(r, qy_r, qcy_r, qty_r));
+        } else {
+            for (r, ((qy_r, qcy_r), qty_r)) in qy
+                .chunks_mut(cols)
+                .zip(qc_y.chunks_mut(cols))
+                .zip(qtot_y.chunks_mut(cols))
+                .enumerate()
+            {
+                update_y_row(r, qy_r, qcy_r, qty_r);
             }
         }
 
         // 3. Continuity update + rainfall + tailwater-gated drainage + perimeter boundary
         let dt_inv_dx = dt * inv_dx;
-        let mut step_in = 0.0_f64;
-        let mut step_drain = 0.0_f64;
-        let mut step_out = 0.0_f64;
 
         // Outfall-linked drainage throttle: when a catchment flap-gate outfall is submerged by high tide/tailwater,
         // gravity storm drains across the connected low-lying basin (z <= tw + 4.0 m) lose discharge head.
@@ -711,15 +1276,34 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
             }
         }
 
-        for r in 0..rows {
+        let cont_row = |r: usize, h_row: &mut [f32], s1_row: &mut [f32]| -> (f64, f64, f64) {
+            let is_tb_edge = r == 0 || r + 1 == rows;
+            let row_dry_idle = rain_m_s == 0.0
+                && !row_wet[r]
+                && !(r > 0 && row_wet[r - 1])
+                && !(r + 1 < rows && row_wet[r + 1]);
+            if row_dry_idle && tw_opt.is_none() {
+                return (0.0, 0.0, 0.0);
+            }
             let row_off = r * cols;
             let qrow_off = r * qx_stride;
-            for c in 0..cols {
+            let mut r_in = 0.0_f64;
+            let mut r_drain = 0.0_f64;
+            let mut r_out = 0.0_f64;
+            let only_lr_edges = row_dry_idle && !is_tb_edge;
+            let mut c = 0_usize;
+            while c < cols {
                 let idx = row_off + c;
-                let qw = if c > 0 { qx[qrow_off + c - 1] } else { 0.0 };
-                let qe = if c + 1 < cols { qx[qrow_off + c] } else { 0.0 };
-                let qn = if r > 0 { qy[(r - 1) * cols + c] } else { 0.0 };
-                let qs = if r + 1 < rows { qy[row_off + c] } else { 0.0 };
+                let qw = if c > 0 { qtot_x[qrow_off + c - 1] } else { 0.0 };
+                let qe = if c + 1 < cols { qtot_x[qrow_off + c] } else { 0.0 };
+                let qn = if r > 0 { qtot_y[(r - 1) * cols + c] } else { 0.0 };
+                let qs = if r + 1 < rows { qtot_y[row_off + c] } else { 0.0 };
+                let flux_sum = qw - qe + qn - qs;
+                let h_old = h_row[c];
+                if h_old == 0.0 && flux_sum == 0.0 && rain_m_s == 0.0 && tw_opt.is_none() {
+                    c += 1;
+                    continue;
+                }
 
                 let rain_dh = match rain_corners {
                     Some([nw, ne, sw, se]) => {
@@ -731,78 +1315,90 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                     }
                     None => rain_dh_uniform,
                 };
-                let mut h_new = h[idx] + dt_inv_dx * (qw - qe + qn - qs) + rain_dh;
-                step_in += rain_dh as f64;
+                let mut h_new = (h_old + dt_inv_dx * flux_sum + rain_dh).max(0.0);
+                r_in += rain_dh as f64;
 
-                // Per-cell continuous Horton/Green-Ampt infiltration + urban storm-drainage,
-                // gated by local tailwater & submerged catchment outfall
-                let submergence_scale = match tw_opt {
-                    Some(tw) => {
-                        let local_s = ((z[idx] - tw) / 0.5).clamp(0.0, 1.0);
-                        let basin_s = if z[idx] <= tw + 4.5 { outfall_drain_mult } else { 1.0 };
-                        local_s.min(basin_s)
+                if h_new > 0.0 {
+                    let submergence_scale = match tw_opt {
+                        Some(tw) => {
+                            let local_s = ((z[idx] - tw) / 0.5).clamp(0.0, 1.0);
+                            let basin_s = if z[idx] <= tw + 4.5 { outfall_drain_mult } else { 1.0 };
+                            local_s.min(basin_s)
+                        }
+                        None => 1.0,
+                    };
+                    let s1_dyn_mult = if spec.dynamic_s1 {
+                        (1.0 - 0.55 * s1_row[c]) / s1_scale_init
+                    } else {
+                        1.0
+                    };
+                    let drain_dh = drain_grid[idx] * s1_dyn_mult * submergence_scale * dt;
+                    let et_deep_dh = if rain_dh == 0.0
+                        && h_new > H_DRY
+                        && spec.dynamic_s1
+                        && !is_channel[idx]
+                        && pond_mask[idx] == 0
+                    {
+                        0.6 * MM_HR_TO_M_S * dt * (h_new / (h_new + 0.05))
+                    } else {
+                        0.0
+                    };
+                    let total_loss_dh = drain_dh + et_deep_dh;
+                    if total_loss_dh > 0.0 {
+                        let removed = total_loss_dh.min(h_new);
+                        h_new -= removed;
+                        r_drain += removed as f64;
+                        if spec.dynamic_s1 && removed > 0.0 {
+                            s1_row[c] = (s1_row[c] + (removed * 1000.0) / 110.0).min(1.0);
+                        }
                     }
-                    None => 1.0,
-                };
-                let s1_dyn_mult = if spec.dynamic_s1 {
-                    (1.0 - 0.55 * s1_cell[idx]) / s1_scale_init
-                } else {
-                    1.0
-                };
-                let drain_dh = drain_grid[idx] * s1_dyn_mult * submergence_scale * dt;
-                // Smooth open-water ET + deep seepage (0.6 mm/hr asymptotic during dry hours)
-                let et_deep_dh = if rain_dh == 0.0 && h_new > H_DRY && spec.dynamic_s1 {
-                    0.6 * MM_HR_TO_M_S * dt * (h_new / (h_new + 0.05))
-                } else {
-                    0.0
-                };
-                let total_loss_dh = drain_dh + et_deep_dh;
-                let mut removed = 0.0_f32;
-                if total_loss_dh > 0.0 && h_new > 0.0 {
-                    removed = total_loss_dh.min(h_new);
-                    h_new -= removed;
-                    step_drain += removed as f64;
-                }
-                if spec.dynamic_s1 {
-                    // Per-cell soil moisture dries exponentially and re-saturates from infiltrated depth (110 mm capacity)
-                    s1_cell[idx] = (s1_cell[idx] * dry_decay + (removed * 1000.0) / 110.0).clamp(0.05, 1.0);
                 }
 
-                // Perimeter boundary: tailwater-coupled backwater/head-limited exit, or free outflow
-                if r == 0 || r + 1 == rows || c == 0 || c + 1 == cols {
+                if is_tb_edge || c == 0 || c + 1 == cols {
+                    let (eta, d_eff) = sgc_eta_and_depth(h_new, z[idx], z_bank[idx], ch_f[idx], h_bf_eq[idx]);
+                    let w_exit_frac = if is_channel[idx] { ch_f[idx] } else { 1.0 };
                     match tw_opt {
                         Some(tw) => {
-                            let eta = z[idx] + h_new;
-                            // On coastal/ocean-masked domains, enforce a 2.2 m MSL minimum coastal bund crest on
-                            // land perimeter cells so normal daily astronomical high tides lock outfalls without
-                            // pouring seawater across dry inland tile borders, while storm surges still overtop.
-                            let eff_crest = if spec.mask_ocean && pond_mask[idx] == 0 {
+                            let eff_crest = if spec.mask_ocean && pond_mask[idx] == 0 && !is_channel[idx] {
                                 eta.max(2.35)
                             } else {
                                 eta
                             };
                             if tw > eff_crest + H_DRY {
-                                // Tidal/river backwater inflow into low perimeter cells
                                 let dh_head = tw - eff_crest;
-                                let q_in = (G * dh_head).sqrt() * dh_head * 0.35;
-                                let in_dh = (q_in * dt_inv_dx).min(dh_head * 0.5);
+                                let q_in = (G * dh_head).sqrt() * dh_head * 0.35 * w_exit_frac;
+                                let in_dh = (q_in * dt_inv_dx).min(dh_head * w_exit_frac * 0.5);
                                 h_new += in_dh;
-                                step_in += in_dh as f64;
+                                r_in += in_dh as f64;
                             } else if eta > tw + H_DRY && h_new > H_DRY {
-                                // Head-limited outflow above tailwater
-                                let h_net = (eta - tw).min(h_new);
-                                let q_exit = (G * h_net).sqrt() * h_net * 0.35;
-                                let out_dh = (q_exit * dt_inv_dx).min(h_net);
+                                let h_net = (eta - tw).min(d_eff);
+                                let q_exit = if is_channel[idx] {
+                                    let q_c_u = ch_f[idx] * (G * h_net).sqrt() * h_net * 0.35;
+                                    let h_fp = (h_new - h_bf_eq[idx]).max(0.0);
+                                    let h_fp_net = (eta - tw).min(h_fp);
+                                    let q_fp_u = (1.0 - ch_f[idx]) * (G * h_fp_net).sqrt() * h_fp_net * 0.35;
+                                    q_c_u + q_fp_u
+                                } else {
+                                    (G * h_net).sqrt() * h_net * 0.35
+                                };
+                                let out_dh = (q_exit * dt_inv_dx).min(h_new);
                                 h_new -= out_dh;
-                                step_out += out_dh as f64;
+                                r_out += out_dh as f64;
                             }
                         }
                         None => {
                             if h_new > H_DRY {
-                                let q_exit = (G * h_new).sqrt() * h_new * 0.35;
+                                let q_exit = if is_channel[idx] {
+                                    let q_c_u = ch_f[idx] * (G * d_eff).sqrt() * d_eff * 0.45;
+                                    let h_fp = (h_new - h_bf_eq[idx]).max(0.0);
+                                    let q_fp_u = (1.0 - ch_f[idx]) * (G * h_fp).sqrt() * h_fp * 0.35;
+                                    q_c_u + q_fp_u
+                                } else {
+                                    (G * h_new).sqrt() * h_new * 0.35
+                                };
                                 let out_dh = (q_exit * dt_inv_dx).min(h_new);
                                 h_new -= out_dh;
-                                step_out += out_dh as f64;
+                                r_out += out_dh as f64;
                             }
                         }
                     }
@@ -811,9 +1407,31 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                 if h_new < 0.0 {
                     h_new = 0.0;
                 }
-                h[idx] = h_new;
+                h_row[c] = h_new;
+                if only_lr_edges && c == 0 && cols > 1 {
+                    c = cols - 1;
+                } else {
+                    c += 1;
+                }
             }
-        }
+            (r_in, r_drain, r_out)
+        };
+        let (mut step_in, step_drain, mut step_out) = if use_par {
+            h.par_chunks_mut(cols)
+                .zip(s1_cell.par_chunks_mut(cols))
+                .enumerate()
+                .map(|(r, (h_row, s1_row))| cont_row(r, h_row, s1_row))
+                .reduce(|| (0.0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
+        } else {
+            let mut acc = (0.0, 0.0, 0.0);
+            for (r, (h_row, s1_row)) in h.chunks_mut(cols).zip(s1_cell.chunks_mut(cols)).enumerate() {
+                let d = cont_row(r, h_row, s1_row);
+                acc.0 += d.0;
+                acc.1 += d.1;
+                acc.2 += d.2;
+            }
+            acc
+        };
 
         // 4. ST1 point & link structures (culverts, tidal flap-gates, pumps)
         if !spec.structures.is_empty() {
@@ -831,8 +1449,8 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                         if cell_a >= n || cell_b >= n || cell_a == cell_b {
                             continue;
                         }
-                        let eta_a = z[cell_a] + h[cell_a];
-                        let eta_b = z[cell_b] + h[cell_b];
+                        let (eta_a, _) = sgc_eta_and_depth(h[cell_a], z[cell_a], z_bank[cell_a], ch_f[cell_a], h_bf_eq[cell_a]);
+                        let (eta_b, _) = sgc_eta_and_depth(h[cell_b], z[cell_b], z_bank[cell_b], ch_f[cell_b], h_bf_eq[cell_b]);
                         let max_eta = eta_a.max(eta_b);
                         if max_eta <= invert_z_m + H_DRY {
                             continue;
@@ -845,12 +1463,15 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                         let area_open = width_m.max(0.1) * flow_depth;
                         let q_m3_s = discharge_coeff.clamp(0.1, 0.95) * area_open * (2.0 * G * dh_head).sqrt();
                         let dh_req = q_m3_s * dt * inv_area;
+                        let stor_a = if is_channel[cell_a] && h[cell_a] < h_bf_eq[cell_a] { ch_f[cell_a] } else { 1.0 };
+                        let stor_b = if is_channel[cell_b] && h[cell_b] < h_bf_eq[cell_b] { ch_f[cell_b] } else { 1.0 };
+                        let head_cap = 0.5 * dh_head * stor_a.min(stor_b);
                         if eta_a > eta_b {
-                            let dh_xfer = dh_req.min(0.25 * h[cell_a]).min(0.5 * dh_head);
+                            let dh_xfer = dh_req.min(0.25 * h[cell_a]).min(head_cap);
                             h[cell_a] -= dh_xfer;
                             h[cell_b] += dh_xfer;
                         } else {
-                            let dh_xfer = dh_req.min(0.25 * h[cell_b]).min(0.5 * dh_head);
+                            let dh_xfer = dh_req.min(0.25 * h[cell_b]).min(head_cap);
                             h[cell_b] -= dh_xfer;
                             h[cell_a] += dh_xfer;
                         }
@@ -864,12 +1485,13 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                         if forced_closed || cell >= n || h[cell] <= H_DRY {
                             continue;
                         }
-                        let eta = z[cell] + h[cell];
+                        let (eta, d_eff) = sgc_eta_and_depth(h[cell], z[cell], z_bank[cell], ch_f[cell], h_bf_eq[cell]);
                         let outside = tw_opt.unwrap_or(invert_z_m).max(invert_z_m);
                         if eta > outside + H_DRY {
-                            let dh_head = (eta - outside).min(h[cell]);
+                            let dh_head = (eta - outside).min(d_eff);
                             let q_m3_s = 0.60 * width_m.max(0.2) * dh_head * (2.0 * G * dh_head).sqrt();
-                            let out_dh = (q_m3_s * dt * inv_area).min(0.5 * dh_head).min(h[cell]);
+                            let stor_c = if is_channel[cell] && h[cell] < h_bf_eq[cell] { ch_f[cell] } else { 1.0 };
+                            let out_dh = (q_m3_s * dt * inv_area).min(0.5 * dh_head * stor_c).min(h[cell]);
                             h[cell] -= out_dh;
                             step_out += out_dh as f64;
                         }
@@ -939,7 +1561,7 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                             if idx >= n {
                                 continue;
                             }
-                            let eta_2d = z[idx] + h[idx];
+                            let (eta_2d, _) = sgc_eta_and_depth(h[idx], z[idx], z_bank[idx], ch_f[idx], h_bf_eq[idx]);
                             let eff_crest = crest_z_m.max(z_bank[idx]);
                             let h_up = (river_wse_m.max(eta_2d) - eff_crest).max(0.0);
                             if h_up <= H_DRY {
@@ -951,7 +1573,8 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                             let sub_fac = (1.0 - sub_ratio.powf(1.5)).max(0.0).powf(0.385);
                             let q_weir = 1.70 * len_each * h_up.powf(1.5) * sub_fac;
                             let head_diff = (river_wse_m - eta_2d).abs();
-                            let dh = (q_weir * dt * inv_area).min(0.5 * head_diff);
+                            let stor_i = if is_channel[idx] && h[idx] < h_bf_eq[idx] { ch_f[idx] } else { 1.0 };
+                            let dh = (q_weir * dt * inv_area).min(0.5 * head_diff * stor_i);
                             if river_wse_m > eta_2d {
                                 h[idx] += dh;
                                 step_in += dh as f64;
@@ -988,7 +1611,7 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                     let df = if pond_mask[i] != 0 {
                         0.0
                     } else {
-                        (h[i] - channel_bankfull[i]).max(0.0)
+                        (h[i] - h_bf_eq[i]).max(0.0)
                     };
                     if df > sp_peak {
                         sp_peak = df;
@@ -1022,12 +1645,12 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
         let d = if pond_mask[i] != 0 {
             0.0
         } else {
-            (h_max_cell[i] - channel_bankfull[i]).max(0.0)
+            (h_max_cell[i] - h_bf_eq[i]).max(0.0)
         };
         let df = if pond_mask[i] != 0 {
             0.0
         } else {
-            (h[i] - channel_bankfull[i]).max(0.0)
+            (h[i] - h_bf_eq[i]).max(0.0)
         };
         if d > peak_depth_m {
             peak_depth_m = d;
@@ -1140,6 +1763,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: None,
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 1800.0,
             threshold_m: 0.10,
             clean_isolated_pits: false,
@@ -1186,6 +1813,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: None,
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 1200.0,
             threshold_m: 0.15,
             clean_isolated_pits: true,
@@ -1221,6 +1852,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: None,
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 1800.0,
             threshold_m: 0.01,
             clean_isolated_pits: true,
@@ -1265,7 +1900,7 @@ mod tests {
                 z[r * cols + c] = 9.60;
             }
         }
-        let (zc, pm) = condition_dem_priority_flood(&z, cols, rows, 30.0, 0.60);
+        let (zc, pm) = condition_dem_priority_flood(&z, None, cols, rows, 30.0, 0.60);
         assert_eq!(pm[4 * cols + 4], 1, "deep quarry must be masked as pond");
         assert!(zc[4 * cols + 4] >= 10.0, "deep quarry filled to spill level");
         assert_eq!(pm[10 * cols + 10], 0, "shallow street depression must not be masked");
@@ -1287,6 +1922,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: None,
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 3600.0,
             threshold_m: 0.15,
             clean_isolated_pits: false,
@@ -1335,6 +1974,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: None,
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 1200.0,
             threshold_m: 0.05,
             clean_isolated_pits: false,
@@ -1400,6 +2043,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: None,
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 1200.0,
             threshold_m: 0.05,
             clean_isolated_pits: false,
@@ -1448,6 +2095,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: None,
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 1800.0,
             threshold_m: 0.05,
             clean_isolated_pits: false,
@@ -1502,6 +2153,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: None,
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 3600.0,
             threshold_m: 0.15,
             clean_isolated_pits: false,
@@ -1549,6 +2204,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: None,
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 1800.0,
             threshold_m: 0.15,
             clean_isolated_pits: false,
@@ -1579,6 +2238,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: None,
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 4.0 * 86400.0, // 4 days: 3.5 sunny days then Day 4 rain
             threshold_m: 0.01,
             clean_isolated_pits: false,
@@ -1624,6 +2287,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: None,
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 600.0,
             threshold_m: 0.01,
             clean_isolated_pits: false,
@@ -1677,6 +2344,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: Some(ch.clone()),
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 300.0,
             threshold_m: 0.05,
             clean_isolated_pits: false,
@@ -1749,6 +2420,10 @@ mod tests {
             manning_n_grid: None,
             water_mask: None,
             channel_mask: None,
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
             duration_s: 600.0,
             threshold_m: 0.05,
             clean_isolated_pits: false,
@@ -1774,6 +2449,442 @@ mod tests {
             out.final_peak_depth_m > 0.20 && out.final_peak_depth_m <= 0.31,
             "weir must equilibrate at river WSE (0.30 m), got {}",
             out.final_peak_depth_m
+        );
+    }
+
+    #[test]
+    fn test_lindsay_channel_breaching_drains_embankment_dam_and_confluence() {
+        let cols = 25;
+        let rows = 11;
+        let dx = 30.0_f32;
+        let mut z = vec![0.0_f32; cols * rows];
+        let mut cm = vec![0_u8; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                let base_slope = 12.0 - 0.10 * (c as f32);
+                let cross = 0.30 * ((r as isize - 5).abs() as f32);
+                z[idx] = base_slope + cross;
+                if r == 5 {
+                    cm[idx] = 2; // main river
+                } else if c == 8 && r >= 1 && r < 5 {
+                    cm[idx] = 1; // tributary joining at (5, 8)
+                }
+            }
+        }
+        // Artificial 2-cell-wide (+2.0 m) road embankment dam across the entire valley at c = 12, 13
+        for r in 0..rows {
+            z[r * cols + 12] += 2.0;
+            z[r * cols + 13] += 2.0;
+        }
+
+        // Gate 1: Lindsay (2016) breaching carves embankment along channel and never pond-masks channel cells
+        let (z_cond, pond_mask) = condition_dem_priority_flood(&z, Some(&cm), cols, rows, dx, 0.60);
+        for i in 0..(cols * rows) {
+            if cm[i] > 0 {
+                assert_eq!(pond_mask[i], 0, "channel cell {i} must never be masked as a closed pond");
+            }
+        }
+        assert!(
+            z_cond[5 * cols + 12] < z_cond[5 * cols + 11]
+                && z_cond[5 * cols + 13] < z_cond[5 * cols + 12]
+                && z_cond[5 * cols + 14] < z_cond[5 * cols + 13],
+            "embankment across main channel must breach monotonically: {:?}",
+            (11..=14).map(|c| z_cond[5 * cols + c]).collect::<Vec<_>>()
+        );
+
+        // Gate 2: Full SWE run with main + tributary inflow drains cleanly downstream with 0 overbank flood
+        let spec = Ff1Spec {
+            cols,
+            rows,
+            dx_m: dx,
+            manning_n: 0.045,
+            drain_mm_hr: 0.0,
+            s1_saturation: 1.0,
+            drain_mm_hr_grid: None,
+            manning_n_grid: None,
+            water_mask: None,
+            channel_mask: Some(cm),
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
+            duration_s: 2400.0,
+            threshold_m: 0.05,
+            clean_isolated_pits: true,
+            tailwater_stops: vec![],
+            structures: vec![
+                HydraulicStructure::Inflow {
+                    cells: vec![5 * cols + 1],
+                    q_m3_s: 8.0,
+                    start_s: 0.0,
+                    end_s: 1200.0,
+                },
+                HydraulicStructure::Inflow {
+                    cells: vec![1 * cols + 8],
+                    q_m3_s: 2.0,
+                    start_s: 0.0,
+                    end_s: 1200.0,
+                },
+            ],
+            snapshot_interval_s: None,
+            outfall_invert_z_m: None,
+            dynamic_s1: false,
+            mask_ocean: false,
+            z_m: z,
+            stops: vec![],
+        };
+        let out = solve_bates_local_inertial(&spec).unwrap();
+        assert!(
+            out.mass_residual_rel < 1e-4,
+            "mass residual too high: {}",
+            out.mass_residual_rel
+        );
+        assert!(
+            out.mass_out_m3 > 0.70 * out.mass_in_m3,
+            "breached river must drain downstream: out={} vs in={}",
+            out.mass_out_m3,
+            out.mass_in_m3
+        );
+        assert_eq!(
+            out.flooded_cells, 0,
+            "in-bank breached channel flow must report 0 overbank flooded cells, peak={}",
+            out.peak_depth_m
+        );
+    }
+
+    #[test]
+    fn test_neal2012_sgc_manning_uniform_flow_and_mass_conservation() {
+        let cols = 30;
+        let rows = 7;
+        let dx = 30.0_f32;
+        let w_c = 10.0_f32;
+        let n_c = 0.030_f32;
+        let s0 = 0.002_f32;
+        let bf_depth = 3.0_f32;
+
+        let mut z = vec![0.0_f32; cols * rows];
+        let mut cw = vec![0.0_f32; cols * rows];
+        let mut z_bed = vec![0.0_f32; cols * rows];
+        let mut z_bank = vec![0.0_f32; cols * rows];
+        let mut cn = vec![n_c; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                if c == 0 {
+                    // Closed upstream headwall so 100% of Q_in flows downstream along c = 1..cols-1
+                    z[idx] = 20.0;
+                    z_bank[idx] = 20.0;
+                    z_bed[idx] = 20.0;
+                    cn[idx] = 0.05;
+                    continue;
+                }
+                let bank_z = 10.0 - s0 * dx * (c as f32);
+                z[idx] = bank_z;
+                z_bank[idx] = bank_z;
+                if r == 3 {
+                    cw[idx] = w_c;
+                    z_bed[idx] = bank_z - bf_depth;
+                } else {
+                    z_bed[idx] = bank_z;
+                    cn[idx] = 0.05;
+                }
+            }
+        }
+
+        // Case A: Steady in-bank Q = 15 m^3/s -> analytical rectangular Manning normal depth h_n ~= 1.086 m (< 3.0 m)
+        let q_in = 15.0_f32;
+        let mut h_n = 1.0_f32;
+        for _ in 0..30 {
+            let a = w_c * h_n;
+            let rh = a / (w_c + 2.0 * h_n);
+            let q_est = (1.0 / n_c) * a * rh.powf(2.0 / 3.0) * s0.sqrt();
+            h_n *= (q_in / q_est).powf(0.6);
+        }
+        let expected_vol_m3 = ((cols - 1) as f64) * (dx as f64) * (w_c as f64) * (h_n as f64);
+
+        let spec_inbank = Ff1Spec {
+            cols,
+            rows,
+            dx_m: dx,
+            manning_n: 0.05,
+            drain_mm_hr: 0.0,
+            s1_saturation: 1.0,
+            drain_mm_hr_grid: None,
+            manning_n_grid: None,
+            water_mask: None,
+            channel_mask: None,
+            channel_width_m: Some(cw.clone()),
+            channel_bed_z_m: Some(z_bed.clone()),
+            channel_bank_z_m: Some(z_bank.clone()),
+            channel_manning_n: Some(cn.clone()),
+            duration_s: 3000.0,
+            threshold_m: 0.05,
+            clean_isolated_pits: false,
+            tailwater_stops: vec![],
+            structures: vec![HydraulicStructure::Inflow {
+                cells: vec![3 * cols + 1],
+                q_m3_s: q_in,
+                start_s: 0.0,
+                end_s: 3000.0,
+            }],
+            snapshot_interval_s: None,
+            outfall_invert_z_m: None,
+            dynamic_s1: false,
+            mask_ocean: false,
+            z_m: z.clone(),
+            stops: vec![],
+        };
+        let out_a = solve_bates_local_inertial(&spec_inbank).unwrap();
+        assert!(
+            out_a.mass_residual_rel < 1e-4,
+            "SGC in-bank mass residual too high: {}",
+            out_a.mass_residual_rel
+        );
+        assert_eq!(
+            out_a.peak_depth_m, 0.0,
+            "in-bank SGC flow (h_n={h_n:.2}m < 3.0m) must report 0.0 m overbank flood"
+        );
+        let vol_err_rel = ((out_a.mass_stored_m3 - expected_vol_m3) / expected_vol_m3).abs();
+        assert!(
+            vol_err_rel < 0.15,
+            "SGC steady stored volume {:.1} m3 should match analytical Manning {:.1} m3 (h_n={:.3} m, err={:.1}%)",
+            out_a.mass_stored_m3,
+            expected_vol_m3,
+            h_n,
+            vol_err_rel * 100.0
+        );
+
+        // Case B: Overbank Q = 110 m^3/s (above bankfull ~69 m^3/s) -> spills onto adjacent floodplain with exact mass conservation
+        let spec_overbank = Ff1Spec {
+            structures: vec![HydraulicStructure::Inflow {
+                cells: vec![3 * cols + 1],
+                q_m3_s: 110.0,
+                start_s: 0.0,
+                end_s: 1800.0,
+            }],
+            duration_s: 1800.0,
+            ..spec_inbank
+        };
+        let out_b = solve_bates_local_inertial(&spec_overbank).unwrap();
+        assert!(
+            out_b.mass_residual_rel < 1e-4,
+            "SGC overbank mass residual too high: {}",
+            out_b.mass_residual_rel
+        );
+        assert!(
+            out_b.peak_depth_m > 0.15 && out_b.flooded_cells > 0,
+            "overbank Q=110 m3/s must spill onto floodplain, got peak={} cells={}",
+            out_b.peak_depth_m,
+            out_b.flooded_cells
+        );
+    }
+
+    #[test]
+    fn test_neal2012_sgc_m1_backwater_profile() {
+        let cols = 24;
+        let rows = 7;
+        let dx = 30.0_f32;
+        let w_c = 10.0_f32;
+        let s0 = 0.001_f32;
+        let bf_depth = 2.5_f32;
+
+        let mut z = vec![0.0_f32; cols * rows];
+        let mut cw = vec![0.0_f32; cols * rows];
+        let mut z_bed = vec![0.0_f32; cols * rows];
+        let mut z_bank = vec![0.0_f32; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                let bed_z = 5.0 - s0 * dx * (c as f32);
+                let bank_z = bed_z + bf_depth;
+                z[idx] = bank_z;
+                z_bank[idx] = bank_z;
+                if r == 3 {
+                    cw[idx] = w_c;
+                    z_bed[idx] = bed_z;
+                } else {
+                    z_bed[idx] = bank_z;
+                }
+            }
+        }
+
+        let base = Ff1Spec {
+            cols,
+            rows,
+            dx_m: dx,
+            manning_n: 0.05,
+            drain_mm_hr: 0.0,
+            s1_saturation: 1.0,
+            drain_mm_hr_grid: None,
+            manning_n_grid: None,
+            water_mask: None,
+            channel_mask: None,
+            channel_width_m: Some(cw),
+            channel_bed_z_m: Some(z_bed),
+            channel_bank_z_m: Some(z_bank),
+            channel_manning_n: None,
+            duration_s: 2400.0,
+            threshold_m: 0.05,
+            clean_isolated_pits: false,
+            tailwater_stops: vec![],
+            structures: vec![HydraulicStructure::Inflow {
+                cells: vec![3 * cols],
+                q_m3_s: 10.0,
+                start_s: 0.0,
+                end_s: 2400.0,
+            }],
+            snapshot_interval_s: None,
+            outfall_invert_z_m: None,
+            dynamic_s1: false,
+            mask_ocean: false,
+            z_m: z,
+            stops: vec![],
+        };
+        let free_out = solve_bates_local_inertial(&base).unwrap();
+        let m1_spec = Ff1Spec {
+            tailwater_stops: vec![TailwaterStop {
+                start_s: 0.0,
+                end_s: 2400.0,
+                stage_m: 6.20, // 1.89 m above downstream bed (4.31 m), still below bank (6.81 m)
+            }],
+            ..base
+        };
+        let m1_out = solve_bates_local_inertial(&m1_spec).unwrap();
+        assert!(m1_out.mass_residual_rel < 1e-4);
+        assert_eq!(m1_out.peak_depth_m, 0.0, "M1 backwater below bank must report 0 overbank flood");
+        assert!(
+            m1_out.mass_stored_m3 > free_out.mass_stored_m3 * 1.35,
+            "M1 backwater stored volume ({:.1} m3) must exceed free-outflow ({:.1} m3) by >35%",
+            m1_out.mass_stored_m3,
+            free_out.mass_stored_m3
+        );
+    }
+
+    #[test]
+    fn test_water_mask_never_dams_channel_and_overbank_weir_sgc_no_overshoot() {
+        // Case A: WorldCover-80 water_mask=1 overlapping middle of a sloping river must NOT dam SGC flow
+        let cols = 20;
+        let rows = 7;
+        let dx = 30.0_f32;
+        let mut z = vec![0.0_f32; cols * rows];
+        let mut cm = vec![0_u8; cols * rows];
+        let mut wm = vec![0_u8; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                z[idx] = 10.0 - 0.08 * (c as f32) + 0.3 * ((r as isize - 3).abs() as f32);
+                if r == 3 {
+                    cm[idx] = 2;
+                    if c >= 8 && c <= 12 {
+                        wm[idx] = 1; // WorldCover-80 overlapping wide river reach
+                    }
+                }
+            }
+        }
+        let spec_a = Ff1Spec {
+            cols,
+            rows,
+            dx_m: dx,
+            manning_n: 0.045,
+            drain_mm_hr: 0.0,
+            s1_saturation: 1.0,
+            drain_mm_hr_grid: None,
+            manning_n_grid: None,
+            water_mask: Some(wm),
+            channel_mask: Some(cm),
+            channel_width_m: None,
+            channel_bed_z_m: None,
+            channel_bank_z_m: None,
+            channel_manning_n: None,
+            duration_s: 1800.0,
+            threshold_m: 0.05,
+            clean_isolated_pits: true,
+            tailwater_stops: vec![],
+            structures: vec![HydraulicStructure::Inflow {
+                cells: vec![3 * cols + 1],
+                q_m3_s: 10.0,
+                start_s: 0.0,
+                end_s: 900.0,
+            }],
+            snapshot_interval_s: None,
+            outfall_invert_z_m: None,
+            dynamic_s1: false,
+            mask_ocean: false,
+            z_m: z,
+            stops: vec![],
+        };
+        let out_a = solve_bates_local_inertial(&spec_a).unwrap();
+        assert!(out_a.mass_residual_rel < 1e-4);
+        assert!(
+            out_a.mass_out_m3 > 0.70 * out_a.mass_in_m3,
+            "water_mask on channel must not dam river: out={} vs in={}",
+            out_a.mass_out_m3,
+            out_a.mass_in_m3
+        );
+        assert_eq!(out_a.flooded_cells, 0, "undammed in-bank channel must report 0 flooded cells");
+
+        // Case B: OverbankWeir on narrow SGC channel (f_w = 0.2) must equilibrate <= 0.31 m without overshoot
+        let cols_b = 7;
+        let rows_b = 7;
+        let mut z_b = vec![10.0_f32; cols_b * rows_b];
+        let mut cw_b = vec![0.0_f32; cols_b * rows_b];
+        let mut zb_b = vec![10.0_f32; cols_b * rows_b];
+        let mut zbk_b = vec![10.0_f32; cols_b * rows_b];
+        for r in 0..rows_b {
+            for c in 0..cols_b {
+                let idx = r * cols_b + c;
+                if r == 0 || r + 1 == rows_b || c == 0 || c + 1 == cols_b {
+                    z_b[idx] = 20.0;
+                    zb_b[idx] = 20.0;
+                    zbk_b[idx] = 20.0;
+                } else if c == 3 {
+                    cw_b[idx] = 6.0; // f_w = 0.2
+                    zb_b[idx] = 8.0;
+                    zbk_b[idx] = 10.0;
+                }
+            }
+        }
+        let spec_b = Ff1Spec {
+            cols: cols_b,
+            rows: rows_b,
+            dx_m: 30.0,
+            manning_n: 0.05,
+            drain_mm_hr: 0.0,
+            s1_saturation: 1.0,
+            drain_mm_hr_grid: None,
+            manning_n_grid: None,
+            water_mask: None,
+            channel_mask: None,
+            channel_width_m: Some(cw_b),
+            channel_bed_z_m: Some(zb_b),
+            channel_bank_z_m: Some(zbk_b),
+            channel_manning_n: None,
+            duration_s: 600.0,
+            threshold_m: 0.05,
+            clean_isolated_pits: false,
+            tailwater_stops: vec![],
+            structures: vec![HydraulicStructure::OverbankWeir {
+                cells: vec![3 * cols_b + 3],
+                river_wse_m: 10.30,
+                crest_z_m: 10.00,
+                length_m: 30.0,
+                start_s: 0.0,
+                end_s: 600.0,
+            }],
+            snapshot_interval_s: None,
+            outfall_invert_z_m: None,
+            dynamic_s1: false,
+            mask_ocean: false,
+            z_m: z_b,
+            stops: vec![],
+        };
+        let out_b = solve_bates_local_inertial(&spec_b).unwrap();
+        assert!(out_b.mass_residual_rel < 1e-4);
+        assert!(
+            out_b.peak_depth_m <= 0.32,
+            "OverbankWeir on narrow SGC cell must not overshoot 0.30 m WSE, got {}",
+            out_b.peak_depth_m
         );
     }
 }

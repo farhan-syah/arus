@@ -2032,8 +2032,23 @@ async fn get_live_cross_section(
     };
     let lat = q.lat;
     let lon = q.lon;
-    let max_dist_m = q.max_dist_m.unwrap_or(650.0).clamp(50.0, 2000.0);
-    let _ = &q.river;
+    let max_dist_m = q.max_dist_m.unwrap_or(350.0).clamp(50.0, 2000.0);
+    let river_hint: Option<String> = q.river.as_deref().and_then(|s| {
+        let low = s.to_lowercase();
+        let trimmed = low
+            .trim()
+            .trim_start_matches("sungai ")
+            .trim_start_matches("sg. ")
+            .trim_start_matches("sg ")
+            .trim_start_matches("river ")
+            .trim();
+        let core = trimmed.split(" di ").next().unwrap_or(trimmed).trim();
+        if core.len() >= 3 && !matches!(core, "river" | "sungai" | "canal" | "drain" | "stream" | "waterway") {
+            Some(core.to_string())
+        } else {
+            None
+        }
+    });
 
     let found = tokio::task::spawn_blocking(move || -> Option<serde_json::Value> {
         let path = resolve_data_file(&dir, "t1-xs-index.json")?;
@@ -2058,8 +2073,18 @@ async fn get_live_cross_section(
                         continue;
                     }
                     let top_w = t.get("top_width_m").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let w_bonus = if d_m <= 180.0 { (top_w * 0.4).min(60.0) } else { 0.0 };
-                    let score = (d_m - w_bonus).max(0.0);
+                    let w_bonus = if d_m <= 60.0 { (top_w * 0.25).min(25.0) } else { 0.0 };
+                    let name_bonus = if d_m <= 350.0 {
+                        if let Some(ref hint) = river_hint {
+                            let rn = t.get("river_name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                            if rn.contains(hint.as_str()) { 120.0 } else { 0.0 }
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    let score = d_m - w_bonus - name_bonus;
                     if best.map(|(bs, _, _)| score < bs).unwrap_or(true) {
                         best = Some((score, d_m, t));
                     }
