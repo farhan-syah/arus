@@ -57,7 +57,8 @@ curl -sS -X POST https://arus.mata.ngo/mcp \
 | `get_storm_outlook` | Step-by-step rain, wind, `p90`, and convective outlook up to `+72h` (`radar-nowcast`, `radar-nwp-blend`, `global-nwp`). | `lat`, `lon`, `horizon_hours` (24), `include_thermo` (`false`) |
 | `list_relief_centers` | Open relief centers sorted by distance (if `lat`/`lon` given) or occupants; supports `only_with_space`. | `region`, `lat`/`lon`/`radius_km`, `only_with_space` |
 | `get_area_briefing` | Single-call rollup of alerts, elevated rivers, open shelters, and `+4..+48h` outlook windows. | `region` OR `lat`/`lon`/`radius_km`, `horizon_hours` (24, max 48) |
-| `build_map_link` | Shareable map deep-link (`?tab=live&lat=...&lon=...&z=...&layers=...&t=...&ann=...`) with circles, arrows, and pins. | `lat`, `lon`, `zoom`, `layers[]`, `time_utc`, `annotations[]` |
+| `build_map_link` | Shareable map deep-link (`?tab=live&lat=...&lon=...&z=...&layers=...&t=...&ann=...`) with circles, arrows, and pins. | `lat`, `lon`, `zoom`, `layers[]` (incl. `synoptic`), `time_utc`, `annotations[]` |
+| `list_storm_systems` | Tracked synoptic cyclones, depressions, and lows (`0..+120h` waypoints) plus IVT/MFC moisture corridors. | `lat`/`lon`/`radius_km` OR `bbox`, `min_class`, `horizon_hours` (`72`), `include_moisture_zones` |
 | `list_feedback` | Search and list collective community feature/coverage/bug requests sorted by upvotes. Call before `submit_feedback`. | `category`, `query`, `status` (`open`), `limit` |
 | `submit_feedback` | Upvote an existing request (`upvote_id`, 1 vote per IP) or create a new community request in SQLite (`mcp-feedback.sqlite`). | `upvote_id` OR (`category`, `title`, `message`, optional `location`) |
 

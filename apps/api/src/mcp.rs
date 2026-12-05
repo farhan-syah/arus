@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
@@ -39,6 +39,8 @@ const STALE_SHELTERS_CADENCE_MIN: i64 = 15;
 const STALE_SHELTERS_MIN: i64 = 30;
 const STALE_NWP_CADENCE_MIN: i64 = 60;
 const STALE_NWP_MIN: i64 = 120;
+const STALE_SYNOPTIC_CADENCE_MIN: i64 = 360;
+const STALE_SYNOPTIC_MIN: i64 = 720;
 
 const HEADER_MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
 const SERVER_INSTRUCTIONS: &str = "ARUS — Hydrological Intelligence Platform (From rainfall to flood. \
@@ -55,8 +57,11 @@ from IP geolocation or presets: if the user says 'near me' without naming a town
 coordinates, ask where they want to check before calling get_site_verdict or get_storm_outlook. \
 Lead with a direct, scannable risk verdict, explain the physical mechanism using physical_context \
 (wind speed/direction + terrain orography + moisture/instability + antecedent rain -> slow-moving \
-storms or flash-flood risk), and highlight the top 2–3 risk zones instead of dumping raw \
-station-by-station tables. For nationwide or regional flood-and-storm warning summaries, call \
+storms or flash-flood risk) and synoptic_context when present (approaching tropical cyclone/depression \
+or strong IVT moisture corridor), and highlight the top 2–3 risk zones instead of dumping raw \
+station-by-station tables. For 3–5 day basin or cyclone/depression questions, call list_storm_systems \
+and keep +4..+120h synoptic tracks framed as Watch/Outlook (never confirmed Warnings). For nationwide \
+or regional flood-and-storm warning summaries, call \
 list_active_alerts, get_river_status(min_status='alert'), and list_relief_centers together so \
 elevated rivers and open relief centers are never missed. Cite freshness ('fresh', \
 'awaiting_next_cycle', 'delayed') from meta. Separate 0..+3h high-confidence radar Warnings from \
@@ -800,6 +805,8 @@ fn cap_tool_json(mut val: Value) -> (Value, String) {
             "top_alerts",
             "elevated_rivers",
             "open_shelters",
+            "vortices",
+            "moisture_zones",
         ] {
             loop {
                 let shrunk = match map.get_mut(key) {
@@ -869,6 +876,7 @@ fn is_known_tool(name: &str) -> bool {
             | "list_relief_centers"
             | "get_area_briefing"
             | "build_map_link"
+            | "list_storm_systems"
             | "list_feedback"
             | "submit_feedback"
     )
@@ -1030,7 +1038,7 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "items": {
                             "type": "string",
-                            "enum": ["flood", "alerts", "rain_wind", "rivers", "shelters", "channels"]
+                            "enum": ["flood", "alerts", "rain_wind", "rivers", "shelters", "channels", "synoptic"]
                         }
                     },
                     "time_utc": { "type": "string" },
@@ -1041,6 +1049,35 @@ fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["lat", "lon"],
+                "additionalProperties": false
+            },
+            "annotations": ann
+        },
+        {
+            "name": "list_storm_systems",
+            "description": "List tracked synoptic storm systems (cyclones, depressions, low-pressure centers) with 0..+120h tracks and major moisture-convergence (IVT/MFC) corridors. Call for 3–5 day basin outlook or cyclone/depression tracking queries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+                    "lon": { "type": "number", "minimum": -180, "maximum": 180 },
+                    "radius_km": { "type": "number", "minimum": 200, "maximum": 4000, "default": 1500 },
+                    "bbox": {
+                        "type": "array",
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "items": { "type": "number" },
+                        "description": "[min_lon, min_lat, max_lon, max_lat]"
+                    },
+                    "min_class": {
+                        "type": "string",
+                        "enum": ["all", "low", "depression", "cyclone"],
+                        "default": "depression"
+                    },
+                    "horizon_hours": { "type": "integer", "minimum": 6, "maximum": 120, "default": 72 },
+                    "include_moisture_zones": { "type": "boolean", "default": true },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 10 }
+                },
                 "additionalProperties": false
             },
             "annotations": ann
@@ -1285,6 +1322,15 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
         + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon * 0.5).sin().powi(2);
     let c = 2.0 * a.sqrt().min(1.0).asin();
     r * c
+}
+
+fn initial_bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let phi1 = lat1.to_radians();
+    let phi2 = lat2.to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let y = dlon.sin() * phi2.cos();
+    let x = phi1.cos() * phi2.sin() - phi1.sin() * phi2.cos() * dlon.cos();
+    y.atan2(x).to_degrees().rem_euclid(360.0)
 }
 
 fn intensity_band(mm_hr: f64) -> &'static str {
@@ -1553,6 +1599,332 @@ fn summarize_physical_context(nwp_steps: &[SampledStep]) -> Value {
         "w_oro_regime": w_oro_regime,
         "p90_local_peak_mm_hr": p90_local_max.map(round1),
     })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SynopticFix {
+    step_h: u32,
+    lat: f64,
+    lon: f64,
+    #[serde(default)]
+    min_mslp_hpa: Option<f64>,
+    #[serde(default)]
+    peak_ivt_kg_m_s: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SynopticVortex {
+    track_id: String,
+    #[serde(default)]
+    intensity_class: String,
+    #[serde(default)]
+    min_mslp_hpa: Option<f64>,
+    #[serde(default)]
+    peak_ivt_kg_m_s: Option<f64>,
+    #[serde(default)]
+    fixes: Vec<SynopticFix>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MoistureZone {
+    lat: f64,
+    lon: f64,
+    step_h: u32,
+    #[serde(default)]
+    mfc_mm_day: Option<f64>,
+    #[serde(default)]
+    ivt_kg_m_s: Option<f64>,
+    #[serde(default)]
+    ivt_dir_deg: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SynopticFile {
+    #[serde(default)]
+    run_utc: Option<String>,
+    #[serde(default)]
+    vortices: Vec<SynopticVortex>,
+    #[serde(default)]
+    moisture_zones: Vec<MoistureZone>,
+}
+
+type SynopticCacheSlot = Option<(PathBuf, u64, u32, Arc<LoadedFile<SynopticFile>>)>;
+
+fn load_synoptic_cached(wdir: &Path) -> Option<Arc<LoadedFile<SynopticFile>>> {
+    static CACHE: OnceLock<Mutex<SynopticCacheSlot>> = OnceLock::new();
+    let path = wdir.join("synoptic.json");
+    if !path.is_file() {
+        return None;
+    }
+    let (mtime_utc, mtime_epoch_s, (ms, mns)) = file_mtime_info(&path);
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((ref p, s, ns, ref cached)) = *guard
+            && p == &path
+            && s == ms
+            && ns == mns
+        {
+            return Some(Arc::clone(cached));
+        }
+    }
+    let raw = std::fs::read(&path).ok()?;
+    let data: SynopticFile = serde_json::from_slice(&raw).ok()?;
+    let loaded = Arc::new(LoadedFile {
+        data,
+        mtime_utc,
+        mtime_epoch_s,
+    });
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some((path, ms, mns, Arc::clone(&loaded)));
+    Some(loaded)
+}
+
+fn vortex_class_rank(cls: &str) -> u8 {
+    match cls.to_ascii_lowercase().as_str() {
+        "cyclone" => 3,
+        "depression" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+fn vortex_advisory_radius_km(cls: &str) -> f64 {
+    match cls.to_ascii_lowercase().as_str() {
+        "cyclone" => 1500.0,
+        "depression" => 800.0,
+        "low" => 500.0,
+        _ => 400.0,
+    }
+}
+
+fn compass_8(deg: f64) -> &'static str {
+    let idx = ((deg.rem_euclid(360.0) + 22.5) / 45.0).floor() as usize % 8;
+    ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][idx]
+}
+
+struct VortexEval {
+    summary: Value,
+    class_rank: u8,
+    closest_km: f64,
+    driver_line: String,
+}
+
+fn evaluate_vortex_for_point(
+    v: &SynopticVortex,
+    run_secs: i64,
+    server_secs: i64,
+    lat: f64,
+    lon: f64,
+    horizon_h: f64,
+    include_waypoints: bool,
+) -> Option<VortexEval> {
+    let active: Vec<(&SynopticFix, f64, f64)> = v
+        .fixes
+        .iter()
+        .filter_map(|f| {
+            let valid_secs = run_secs + i64::from(f.step_h) * 3600;
+            let lead_h = (valid_secs - server_secs) as f64 / 3600.0;
+            if lead_h < -6.0 || lead_h > horizon_h {
+                return None;
+            }
+            let dist = haversine_km(lat, lon, f.lat, f.lon);
+            Some((f, lead_h, dist))
+        })
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+
+    let (cur_fix, cur_lead_h, cur_dist) = *active
+        .iter()
+        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))?;
+    let (closest_fix, closest_lead_h, closest_dist) = *active
+        .iter()
+        .min_by(|a, b| a.2.total_cmp(&b.2))?;
+    let (first_fix, _, _) = *active.first()?;
+    let (last_fix, _, last_dist) = *active.last()?;
+
+    let cur_bearing = initial_bearing_deg(lat, lon, cur_fix.lat, cur_fix.lon).round();
+    let total_disp_km = haversine_km(first_fix.lat, first_fix.lon, last_fix.lat, last_fix.lon);
+    let motion = if closest_lead_h > cur_lead_h + 6.0 && (cur_dist - closest_dist) >= 50.0 {
+        "approaching"
+    } else if (last_dist - cur_dist) >= 80.0 && closest_lead_h <= cur_lead_h + 6.0 {
+        "receding"
+    } else if total_disp_km < 150.0 {
+        "quasi_stationary"
+    } else {
+        "passing"
+    };
+
+    let intensity_trend = match (first_fix.min_mslp_hpa, last_fix.min_mslp_hpa) {
+        (Some(p0), Some(p1)) if p1 - p0 <= -3.0 => "deepening",
+        (Some(p0), Some(p1)) if p1 - p0 >= 3.0 => "filling",
+        _ => "steady",
+    };
+
+    let regime = if cur_fix.lat.abs() <= 23.5 {
+        "tropical"
+    } else {
+        "extratropical"
+    };
+    let min_mslp = active
+        .iter()
+        .filter_map(|(f, _, _)| f.min_mslp_hpa)
+        .fold(v.min_mslp_hpa, |acc, x| Some(acc.map_or(x, |a| a.min(x))));
+    let peak_ivt = active
+        .iter()
+        .filter_map(|(f, _, _)| f.peak_ivt_kg_m_s)
+        .fold(v.peak_ivt_kg_m_s, |acc, x| Some(acc.map_or(x, |a| a.max(x))));
+
+    let closest_utc = format_utc_rfc3339(run_secs + i64::from(closest_fix.step_h) * 3600);
+    let mut obj = Map::new();
+    obj.insert("track_id".to_owned(), json!(v.track_id));
+    obj.insert("intensity_class".to_owned(), json!(v.intensity_class));
+    obj.insert("regime".to_owned(), json!(regime));
+    obj.insert("current_lat".to_owned(), json!(round2(cur_fix.lat)));
+    obj.insert("current_lon".to_owned(), json!(round2(cur_fix.lon)));
+    obj.insert("current_distance_km".to_owned(), json!(round1(cur_dist)));
+    obj.insert("current_bearing_deg".to_owned(), json!(cur_bearing));
+    obj.insert("closest_approach_km".to_owned(), json!(round1(closest_dist)));
+    obj.insert("closest_approach_utc".to_owned(), json!(closest_utc));
+    obj.insert("closest_approach_lead_h".to_owned(), json!(round1(closest_lead_h)));
+    obj.insert("motion".to_owned(), json!(motion));
+    obj.insert("min_mslp_hpa".to_owned(), json!(min_mslp.map(round1)));
+    obj.insert("intensity_trend".to_owned(), json!(intensity_trend));
+    obj.insert("peak_ivt_kg_m_s".to_owned(), json!(peak_ivt.map(round1)));
+
+    if include_waypoints {
+        let mut seen_steps = BTreeSet::new();
+        let mut waypoints = Vec::new();
+        for &(f, lh, _) in &active {
+            let is_boundary = f.step_h == first_fix.step_h
+                || f.step_h == last_fix.step_h
+                || f.step_h == closest_fix.step_h
+                || f.step_h % 24 == 0;
+            if is_boundary && seen_steps.insert(f.step_h) {
+                waypoints.push(json!({
+                    "valid_utc": format_utc_rfc3339(run_secs + i64::from(f.step_h) * 3600),
+                    "lead_h": round1(lh),
+                    "lat": round2(f.lat),
+                    "lon": round2(f.lon),
+                    "min_mslp_hpa": f.min_mslp_hpa.map(round1),
+                }));
+            }
+        }
+        obj.insert("waypoints".to_owned(), Value::Array(waypoints));
+    }
+
+    let mslp_str = min_mslp
+        .map(|p| format!(", min {:.0} hPa", p))
+        .unwrap_or_default();
+    let driver_line = format!(
+        "synoptic {regime} {} {:.0} km {} ({motion}{mslp_str})",
+        v.intensity_class,
+        cur_dist,
+        compass_8(cur_bearing),
+    );
+
+    Some(VortexEval {
+        summary: Value::Object(obj),
+        class_rank: vortex_class_rank(&v.intensity_class),
+        closest_km: closest_dist,
+        driver_line,
+    })
+}
+
+fn summarize_synoptic_context(
+    syn: &LoadedFile<SynopticFile>,
+    lat: f64,
+    lon: f64,
+    server_secs: i64,
+) -> (Value, Option<String>) {
+    let run_secs = syn
+        .data
+        .run_utc
+        .as_deref()
+        .and_then(parse_utc_rfc3339_secs)
+        .or(syn.mtime_epoch_s)
+        .unwrap_or(server_secs);
+
+    let mut matched: Vec<VortexEval> = syn
+        .data
+        .vortices
+        .iter()
+        .filter_map(|v| {
+            let max_r = vortex_advisory_radius_km(&v.intensity_class);
+            let eval = evaluate_vortex_for_point(v, run_secs, server_secs, lat, lon, 72.0, false)?;
+            (eval.closest_km <= max_r).then_some(eval)
+        })
+        .collect();
+    matched.sort_by(|a, b| {
+        b.class_rank
+            .cmp(&a.class_rank)
+            .then_with(|| a.closest_km.total_cmp(&b.closest_km))
+    });
+    matched.truncate(2);
+
+    let best_mz = syn
+        .data
+        .moisture_zones
+        .iter()
+        .filter_map(|mz| {
+            let valid_secs = run_secs + i64::from(mz.step_h) * 3600;
+            let lead_h = (valid_secs - server_secs) as f64 / 3600.0;
+            if !(-6.0..=48.0).contains(&lead_h) {
+                return None;
+            }
+            let dist = haversine_km(lat, lon, mz.lat, mz.lon);
+            if dist > 350.0 {
+                return None;
+            }
+            let ivt = mz.ivt_kg_m_s.unwrap_or(0.0);
+            let mfc = mz.mfc_mm_day.unwrap_or(0.0);
+            if ivt < 400.0 && mfc < 30.0 {
+                return None;
+            }
+            Some((ivt, mfc, mz.ivt_dir_deg, lead_h, dist))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    if matched.is_empty() && best_mz.is_none() {
+        return (Value::Null, None);
+    }
+
+    let driver = matched
+        .first()
+        .map(|m| m.driver_line.clone())
+        .or_else(|| {
+            best_mz.map(|(ivt, mfc, _, lh, d)| {
+                format!(
+                    "moisture corridor {:.0} km away (IVT {:.0} kg/m/s, MFC {:.0} mm/day at +{:.0}h)",
+                    d, ivt, mfc, lh.max(0.0)
+                )
+            })
+        });
+
+    let vortices_val: Vec<Value> = matched.into_iter().map(|m| m.summary).collect();
+    let mz_val = best_mz.map(|(ivt, mfc, dir, lh, dist)| {
+        json!({
+            "peak_ivt_kg_m_s": round1(ivt),
+            "ivt_dir_deg": dir.map(f64::round),
+            "peak_mfc_mm_day": round1(mfc),
+            "peak_lead_h": round1(lh),
+            "distance_km": round1(dist),
+        })
+    });
+
+    (
+        json!({
+            "nearby_vortices": vortices_val,
+            "moisture_corridor": mz_val,
+        }),
+        driver,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -2362,6 +2734,7 @@ fn execute_tool(
         "list_relief_centers" => tool_list_relief_centers(state, args),
         "get_area_briefing" => tool_get_area_briefing(state, args),
         "build_map_link" => tool_build_map_link(state, args),
+        "list_storm_systems" => tool_list_storm_systems(state, args),
         "list_feedback" => tool_list_feedback(state, args),
         "submit_feedback" => tool_submit_feedback(state, args, client_ip),
         _ => Err(format!("unknown tool '{name}'")),
@@ -2698,6 +3071,35 @@ fn tool_get_system_status(state: &ApiState) -> Result<Value, String> {
         (false, None, None, None, None, "unavailable", false)
     };
 
+    // Synoptic storm systems (weather-global/synoptic.json)
+    let (syn_ok, syn_issued, syn_mtime, syn_age, syn_freshness, syn_stale) = if let Some(ref wd) =
+        global_dir
+        && let Some(loaded) = load_synoptic_cached(wd)
+    {
+        let issued = loaded
+            .data
+            .run_utc
+            .clone()
+            .or_else(|| loaded.mtime_utc.clone());
+        meta.record_source(
+            "synoptic-systems",
+            issued.as_deref(),
+            loaded.mtime_utc.as_deref(),
+            loaded.mtime_epoch_s,
+            STALE_SYNOPTIC_CADENCE_MIN,
+            STALE_SYNOPTIC_MIN,
+        );
+        let eff = issued
+            .as_deref()
+            .and_then(parse_utc_rfc3339_secs)
+            .or(loaded.mtime_epoch_s);
+        let age = eff.map(|s| ((server_secs - s) / 60).max(0));
+        let fr = classify_freshness(age, STALE_SYNOPTIC_CADENCE_MIN, STALE_SYNOPTIC_MIN);
+        (true, issued, loaded.mtime_utc.clone(), age, fr, fr == "delayed")
+    } else {
+        (false, None, None, None, "unavailable", false)
+    };
+
     // Live flood basins
     let basins = dir
         .map(|d| load_live_basins_cached(d, &state.basin_grid_cache))
@@ -2844,6 +3246,17 @@ fn tool_get_system_status(state: &ApiState) -> Result<Value, String> {
             false,
         ),
         relief_sub,
+        make_sub(
+            "synoptic_systems",
+            "synoptic",
+            if syn_ok { "experimental" } else { "unavailable" },
+            "Global 0..+120h tracked cyclones, depressions, lows, and IVT/MFC moisture corridors.",
+            syn_issued,
+            syn_mtime,
+            syn_age,
+            syn_freshness,
+            syn_stale,
+        ),
         make_sub(
             "live_flood_basins",
             "hydraulics",
@@ -3655,6 +4068,25 @@ fn compute_single_site_verdict(
     let next_24h_level = max_risk(now_level, max_risk(window_levels[1], window_levels[2]));
     let next_48h_level = max_risk(next_24h_level, window_levels[3]);
 
+    let physical_context = summarize_physical_context(nwp_steps);
+    let synoptic_loaded = wdir.and_then(load_synoptic_cached);
+    let (synoptic_context, synoptic_driver) = if let Some(ref syn) = synoptic_loaded {
+        meta.record_source(
+            "synoptic-systems",
+            syn.data.run_utc.as_deref(),
+            syn.mtime_utc.as_deref(),
+            syn.mtime_epoch_s,
+            STALE_SYNOPTIC_CADENCE_MIN,
+            STALE_SYNOPTIC_MIN,
+        );
+        summarize_synoptic_context(syn, lat, lon, server_secs)
+    } else {
+        (Value::Null, None)
+    };
+    if let Some(sd) = synoptic_driver {
+        drivers.push(sd);
+    }
+
     let mut loc_obj = Map::new();
     if let Some(ref lbl) = target.label {
         loc_obj.insert("label".to_owned(), json!(lbl));
@@ -3672,8 +4104,6 @@ fn compute_single_site_verdict(
         rs_obj.insert("antecedent_note".to_owned(), json!(note));
     }
 
-    let physical_context = summarize_physical_context(nwp_steps);
-
     let verdict = json!({
         "location": Value::Object(loc_obj),
         "coverage": {
@@ -3683,6 +4113,7 @@ fn compute_single_site_verdict(
         },
         "risk_summary": Value::Object(rs_obj),
         "physical_context": physical_context,
+        "synoptic_context": synoptic_context,
         "outlook_windows": outlook_windows,
         "rainfall": {
             "now_mm_hr": round2(now_mm_hr),
@@ -4529,16 +4960,18 @@ fn tool_get_area_briefing(state: &ApiState, args: Value) -> Result<Value, String
             }
         });
 
-    let (outlook_windows, physical_context, centroid_meta) = if let Some((clat, clon)) = centroid {
-        let sv = tool_get_site_verdict(state, json!({ "lat": clat, "lon": clon }))?;
-        (
-            sv.get("outlook_windows").cloned().unwrap_or_else(|| json!([])),
-            sv.get("physical_context").cloned().unwrap_or(Value::Null),
-            sv.get("meta").cloned(),
-        )
-    } else {
-        (json!([]), Value::Null, None)
-    };
+    let (outlook_windows, physical_context, synoptic_context, centroid_meta) =
+        if let Some((clat, clon)) = centroid {
+            let sv = tool_get_site_verdict(state, json!({ "lat": clat, "lon": clon }))?;
+            (
+                sv.get("outlook_windows").cloned().unwrap_or_else(|| json!([])),
+                sv.get("physical_context").cloned().unwrap_or(Value::Null),
+                sv.get("synoptic_context").cloned().unwrap_or(Value::Null),
+                sv.get("meta").cloned(),
+            )
+        } else {
+            (json!([]), Value::Null, Value::Null, None)
+        };
 
     let meta_out = centroid_meta.unwrap_or_else(|| {
         let mut merged = MetaBuilder::new(now_epoch_secs());
@@ -4634,6 +5067,7 @@ fn tool_get_area_briefing(state: &ApiState, args: Value) -> Result<Value, String
             "total_occupants": shelters_res.get("total_occupants").and_then(|v| v.as_u64()).unwrap_or(0),
         },
         "physical_context": physical_context,
+        "synoptic_context": synoptic_context,
         "outlook_windows": outlook_windows,
         "top_alerts": alerts_res.get("alerts").cloned().unwrap_or_else(|| json!([])),
         "elevated_rivers": rivers_res.get("stations").cloned().unwrap_or_else(|| json!([])),
@@ -4701,7 +5135,15 @@ fn tool_build_map_link(state: &ApiState, args: Value) -> Result<Value, String> {
         return Err("zoom must be in [4, 16]".to_owned());
     }
 
-    let valid_layers = ["flood", "alerts", "rain_wind", "rivers", "shelters", "channels"];
+    let valid_layers = [
+        "flood",
+        "alerts",
+        "rain_wind",
+        "rivers",
+        "shelters",
+        "channels",
+        "synoptic",
+    ];
     let mut layers: Vec<String> = Vec::new();
     if let Some(arr) = args.get("layers").and_then(|v| v.as_array()) {
         for item in arr {
@@ -4853,6 +5295,222 @@ fn tool_build_map_link(state: &ApiState, args: Value) -> Result<Value, String> {
         "layers": layers,
         "time_utc": time_utc,
         "annotation_count": validated_anns.len(),
+        "meta": meta.build(),
+    }))
+}
+
+fn tool_list_storm_systems(state: &ApiState, args: Value) -> Result<Value, String> {
+    let spatial = match (
+        args.get("lat").and_then(|v| v.as_f64()),
+        args.get("lon").and_then(|v| v.as_f64()),
+    ) {
+        (Some(lat), Some(lon)) => {
+            validate_lat_lon(lat, lon)?;
+            let rad = args
+                .get("radius_km")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1500.0);
+            if !(200.0..=4000.0).contains(&rad) {
+                return Err("radius_km must be in [200, 4000]".to_owned());
+            }
+            Some((lat, lon, rad))
+        }
+        (None, None) => None,
+        _ => return Err("lat and lon must be provided together".to_owned()),
+    };
+
+    let bbox = if let Some(arr) = args.get("bbox").and_then(|v| v.as_array()) {
+        if arr.len() != 4 {
+            return Err("bbox must be [min_lon, min_lat, max_lon, max_lat]".to_owned());
+        }
+        let (Some(min_lon), Some(min_lat), Some(max_lon), Some(max_lat)) = (
+            arr[0].as_f64(),
+            arr[1].as_f64(),
+            arr[2].as_f64(),
+            arr[3].as_f64(),
+        ) else {
+            return Err("bbox elements must be finite numbers".to_owned());
+        };
+        validate_lat_lon(min_lat, min_lon)?;
+        validate_lat_lon(max_lat, max_lon)?;
+        if max_lon < min_lon || max_lat < min_lat {
+            return Err("bbox max coordinates must be >= min coordinates".to_owned());
+        }
+        Some([min_lon, min_lat, max_lon, max_lat])
+    } else {
+        None
+    };
+
+    let min_class = args
+        .get("min_class")
+        .and_then(|v| v.as_str())
+        .unwrap_or("depression")
+        .to_ascii_lowercase();
+    let min_rank = match min_class.as_str() {
+        "cyclone" => 3,
+        "depression" => 2,
+        "low" | "all" => 1,
+        _ => return Err("min_class must be 'all', 'low', 'depression', or 'cyclone'".to_owned()),
+    };
+    let horizon_hours = args
+        .get("horizon_hours")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(72);
+    if !(6..=120).contains(&horizon_hours) {
+        return Err("horizon_hours must be in [6, 120]".to_owned());
+    }
+    let include_mz = args
+        .get("include_moisture_zones")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(10)
+        .clamp(1, 20);
+
+    let server_secs = now_epoch_secs();
+    let mut meta = MetaBuilder::new(server_secs);
+    meta.add_caveat(
+        "Synoptic tracks (+4..+120h) come from 0.25-deg global NWP and carry growing track uncertainty beyond +48h (Watch/Outlook only).",
+    );
+
+    let Some(wdir) = resolve_weather_global_dir(state) else {
+        meta.record_missing("synoptic-systems");
+        return Ok(json!({
+            "run_utc": null,
+            "total_matched": 0,
+            "vortices": [],
+            "moisture_zones": [],
+            "meta": meta.build(),
+        }));
+    };
+    let Some(syn) = load_synoptic_cached(&wdir) else {
+        meta.record_missing("synoptic-systems");
+        return Ok(json!({
+            "run_utc": null,
+            "total_matched": 0,
+            "vortices": [],
+            "moisture_zones": [],
+            "meta": meta.build(),
+        }));
+    };
+    meta.record_source(
+        "synoptic-systems",
+        syn.data.run_utc.as_deref(),
+        syn.mtime_utc.as_deref(),
+        syn.mtime_epoch_s,
+        STALE_SYNOPTIC_CADENCE_MIN,
+        STALE_SYNOPTIC_MIN,
+    );
+
+    let run_secs = syn
+        .data
+        .run_utc
+        .as_deref()
+        .and_then(parse_utc_rfc3339_secs)
+        .or(syn.mtime_epoch_s)
+        .unwrap_or(server_secs);
+    let ref_point = spatial
+        .map(|(la, lo, _)| (la, lo))
+        .or_else(|| bbox.map(|b| ((b[1] + b[3]) * 0.5, (b[0] + b[2]) * 0.5)))
+        .unwrap_or((state.config.default_view.lat, state.config.default_view.lon));
+
+    let mut matched: Vec<VortexEval> = syn
+        .data
+        .vortices
+        .iter()
+        .filter(|v| vortex_class_rank(&v.intensity_class) >= min_rank)
+        .filter_map(|v| {
+            let eval = evaluate_vortex_for_point(
+                v,
+                run_secs,
+                server_secs,
+                ref_point.0,
+                ref_point.1,
+                horizon_hours as f64,
+                true,
+            )?;
+            if let Some((_, _, rad)) = spatial
+                && eval.closest_km > rad
+            {
+                return None;
+            }
+            if let Some([min_lon, min_lat, max_lon, max_lat]) = bbox {
+                let any_in_box = v.fixes.iter().any(|f| {
+                    let lh = (run_secs + i64::from(f.step_h) * 3600 - server_secs) as f64 / 3600.0;
+                    lh >= -6.0
+                        && lh <= horizon_hours as f64
+                        && f.lon >= min_lon
+                        && f.lon <= max_lon
+                        && f.lat >= min_lat
+                        && f.lat <= max_lat
+                });
+                if !any_in_box {
+                    return None;
+                }
+            }
+            Some(eval)
+        })
+        .collect();
+
+    matched.sort_by(|a, b| {
+        b.class_rank
+            .cmp(&a.class_rank)
+            .then_with(|| a.closest_km.total_cmp(&b.closest_km))
+    });
+    let total_matched = matched.len();
+    let vortices_out: Vec<Value> = matched.into_iter().take(limit).map(|m| m.summary).collect();
+
+    let mut mz_out: Vec<(f64, Value)> = Vec::new();
+    if include_mz {
+        for mz in &syn.data.moisture_zones {
+            let valid_secs = run_secs + i64::from(mz.step_h) * 3600;
+            let lh = (valid_secs - server_secs) as f64 / 3600.0;
+            if lh < -6.0 || lh > horizon_hours as f64 {
+                continue;
+            }
+            let dist = haversine_km(ref_point.0, ref_point.1, mz.lat, mz.lon);
+            if let Some((_, _, rad)) = spatial
+                && dist > rad
+            {
+                continue;
+            }
+            if let Some([min_lon, min_lat, max_lon, max_lat]) = bbox
+                && (mz.lon < min_lon || mz.lon > max_lon || mz.lat < min_lat || mz.lat > max_lat)
+            {
+                continue;
+            }
+            let ivt = mz.ivt_kg_m_s.unwrap_or(0.0);
+            let mfc = mz.mfc_mm_day.unwrap_or(0.0);
+            if ivt < 400.0 && mfc < 30.0 {
+                continue;
+            }
+            mz_out.push((
+                ivt,
+                json!({
+                    "lat": round2(mz.lat),
+                    "lon": round2(mz.lon),
+                    "valid_utc": format_utc_rfc3339(valid_secs),
+                    "lead_h": round1(lh),
+                    "ivt_kg_m_s": round1(ivt),
+                    "ivt_dir_deg": mz.ivt_dir_deg.map(f64::round),
+                    "mfc_mm_day": round1(mfc),
+                    "distance_km": round1(dist),
+                }),
+            ));
+        }
+        mz_out.sort_by(|a, b| b.0.total_cmp(&a.0));
+        mz_out.truncate(10);
+    }
+    let moisture_zones_out: Vec<Value> = mz_out.into_iter().map(|(_, v)| v).collect();
+
+    Ok(json!({
+        "run_utc": syn.data.run_utc,
+        "total_matched": total_matched,
+        "vortices": vortices_out,
+        "moisture_zones": moisture_zones_out,
         "meta": meta.build(),
     }))
 }
@@ -6423,6 +7081,88 @@ mod tests {
         assert_eq!(rc["freshness"], "fresh");
         assert_eq!(rc["last_changed_utc"], changed_iso);
 
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_synoptic_context_and_list_storm_systems() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let ctx = dir.path().join("context");
+        let wdir = ctx.join("weather-global");
+        std::fs::create_dir_all(&wdir).map_err(|e| e.to_string())?;
+        let now_s = now_epoch_secs();
+        let now_iso = format_utc_rfc3339(now_s).ok_or_else(|| "fmt now".to_owned())?;
+
+        let syn = json!({
+            "schema_version": 1,
+            "run_utc": now_iso,
+            "steps_h": [0, 24, 48],
+            "vortices": [
+                {
+                    "track_id": "syn-N08E108-h000",
+                    "intensity_class": "depression",
+                    "min_mslp_hpa": 1002.0,
+                    "peak_ivt_kg_m_s": 620.0,
+                    "fixes": [
+                        { "step_h": 0, "lat": 8.0, "lon": 108.0, "min_mslp_hpa": 1006.0, "peak_ivt_kg_m_s": 550.0 },
+                        { "step_h": 24, "lat": 6.5, "lon": 105.0, "min_mslp_hpa": 1002.0, "peak_ivt_kg_m_s": 620.0 }
+                    ]
+                },
+                {
+                    "track_id": "syn-N50E170-h000",
+                    "intensity_class": "cyclone",
+                    "min_mslp_hpa": 940.0,
+                    "peak_ivt_kg_m_s": 480.0,
+                    "fixes": [
+                        { "step_h": 0, "lat": 50.0, "lon": 170.0, "min_mslp_hpa": 940.0 }
+                    ]
+                }
+            ],
+            "moisture_zones": [
+                { "lat": 5.5, "lon": 103.5, "step_h": 12, "mfc_mm_day": 55.0, "ivt_kg_m_s": 680.0, "ivt_dir_deg": 245.0 }
+            ]
+        });
+        std::fs::write(
+            wdir.join("synoptic.json"),
+            serde_json::to_vec(&syn).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let state = ApiState::open(dir.path())
+            .map_err(|e| e.to_string())?
+            .with_context_dir(ctx);
+
+        // Near point (5.4, 103.1): picks up approaching tropical depression + moisture corridor, excludes distant cyclone
+        let sv = run_tool(&state, "get_site_verdict", json!({ "lat": 5.4, "lon": 103.1 }))?;
+        assert_eq!(sv["synoptic_context"]["nearby_vortices"].as_array().map(Vec::len), Some(1));
+        assert_eq!(sv["synoptic_context"]["nearby_vortices"][0]["track_id"], "syn-N08E108-h000");
+        assert_eq!(sv["synoptic_context"]["nearby_vortices"][0]["motion"], "approaching");
+        assert_eq!(sv["synoptic_context"]["nearby_vortices"][0]["intensity_trend"], "deepening");
+        assert_eq!(sv["synoptic_context"]["nearby_vortices"][0]["regime"], "tropical");
+        assert_eq!(sv["synoptic_context"]["moisture_corridor"]["peak_ivt_kg_m_s"], 680.0);
+
+        // Far point (-30.0, -60.0): synoptic_context is null (zero clutter)
+        let far = run_tool(&state, "get_site_verdict", json!({ "lat": -30.0, "lon": -60.0 }))?;
+        assert!(far["synoptic_context"].is_null());
+
+        // list_storm_systems with radius_km=1200 around (5.4, 103.1) returns only the nearby depression + waypoints + moisture_zones
+        let list = run_tool(
+            &state,
+            "list_storm_systems",
+            json!({ "lat": 5.4, "lon": 103.1, "radius_km": 1200, "horizon_hours": 48 }),
+        )?;
+        assert_eq!(list["total_matched"], 1);
+        assert_eq!(list["vortices"][0]["track_id"], "syn-N08E108-h000");
+        assert_eq!(list["vortices"][0]["waypoints"].as_array().map(Vec::len), Some(2));
+        assert_eq!(list["moisture_zones"].as_array().map(Vec::len), Some(1));
+
+        // get_system_status includes synoptic_systems subsystem
+        let st = run_tool(&state, "get_system_status", json!({}))?;
+        assert!(
+            st["subsystems"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|s| s["id"] == "synoptic_systems" && s["status"] == "experimental"))
+        );
         Ok(())
     }
 }

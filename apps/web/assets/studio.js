@@ -1150,6 +1150,7 @@ function applyUrlOverlayIfReady() {
       rivers: ['arus-hotspots-river', 'arus-waterlevel'],
       shelters: ['arus-shelter'],
       channels: ['arus-channel', 'arus-river-channel'],
+      synoptic: ['arus-synoptic'],
     };
     try {
       const styleLayers = map.getStyle()?.layers || [];
