@@ -702,9 +702,19 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
 
                 let (zb_i, zbk_i) = match (opt_bed, opt_bank) {
                     (Some(beds), Some(banks)) => {
-                        let bf = (banks[i] - beds[i]).clamp(0.4, 5.0);
-                        let bk = if spec.clean_isolated_pits { z_orig[i] } else { banks[i] };
-                        (bk - bf, bk)
+                        let bk = if spec.clean_isolated_pits {
+                            banks[i].max(z_orig[i]).min(z_orig[i] + 5.0)
+                        } else {
+                            banks[i]
+                        };
+                        let bf = (bk - beds[i]).clamp(0.4, 5.0);
+                        let zb_raw = bk - bf;
+                        let zb_safe = if spec.clean_isolated_pits {
+                            zb_raw.min(z_orig[i] - 0.4)
+                        } else {
+                            zb_raw
+                        };
+                        (zb_safe, bk)
                     }
                     _ => {
                         // Derive bank crest from lowest adjacent non-channel land rim within +/-3 cells (90 m)
@@ -865,13 +875,18 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
     let mut h_max_cell = vec![0.0_f32; n];
     let mut row_wet = vec![false; rows];
     let mut prev_row_wet = vec![false; rows];
+    let mut prev2_row_wet = vec![false; rows];
     let mut s1_decay_accum_s = 0.0_f32;
-    // qx / qy: 2D floodplain unit discharges (m^2/s)
+    // qx / qy: 2D floodplain unit discharges (m^2/s), double-buffered for Almeida (2012) theta-weighting
     let mut qx = vec![0.0_f32; rows * (cols - 1)];
     let mut qy = vec![0.0_f32; (rows - 1) * cols];
-    // qc_x / qc_y: 1D Neal (2012) sub-grid channel discharges (m^3/s)
+    let mut qx_prev = vec![0.0_f32; rows * (cols - 1)];
+    let mut qy_prev = vec![0.0_f32; (rows - 1) * cols];
+    // qc_x / qc_y: 1D Neal (2012) sub-grid channel discharges (m^3/s), double-buffered
     let mut qc_x = vec![0.0_f32; rows * (cols - 1)];
     let mut qc_y = vec![0.0_f32; (rows - 1) * cols];
+    let mut qc_x_prev = vec![0.0_f32; rows * (cols - 1)];
+    let mut qc_y_prev = vec![0.0_f32; (rows - 1) * cols];
     // qtot_x / qtot_y: combined cell-equivalent unit discharges (m^2/s) used in continuity
     let mut qtot_x = vec![0.0_f32; rows * (cols - 1)];
     let mut qtot_y = vec![0.0_f32; (rows - 1) * cols];
@@ -882,6 +897,10 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
     let mut mass_drain_m3 = 0.0_f64;
     let mut mass_out_m3 = 0.0_f64;
 
+    // Almeida et al. (2012) local inertial stability: theta=0.80 stabilizes alpha=0.65
+    // and eliminates odd-even checkerboard oscillations in deep, low-friction SGC rivers.
+    const ALMEIDA_THETA: f32 = 0.80;
+    const ALMEIDA_HALF_OMT: f32 = 0.5 * (1.0 - ALMEIDA_THETA);
     let cfl_alpha = 0.65_f32;
     let dt_max = 12.0_f32;
     let dt_dry_max = 60.0_f32;
@@ -896,7 +915,12 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
     let use_par = n >= 40_000;
 
     while t < spec.duration_s {
+        std::mem::swap(&mut prev2_row_wet, &mut prev_row_wet);
         std::mem::swap(&mut prev_row_wet, &mut row_wet);
+        std::mem::swap(&mut qx_prev, &mut qx);
+        std::mem::swap(&mut qc_x_prev, &mut qc_x);
+        std::mem::swap(&mut qy_prev, &mut qy);
+        std::mem::swap(&mut qc_y_prev, &mut qc_y);
         let h_peak: f32 = if use_par {
             eta_grid
                 .par_chunks_mut(cols)
@@ -995,10 +1019,12 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
         }
         let rain_dh_uniform = rain_m_s * dt;
 
-        // 1. Update interior x-face discharges (Bates 2010 + Neal 2012 SGC + ST1 levee crest)
+        // 1. Update interior x-face discharges (Almeida 2012 theta-stabilized + Neal 2012 SGC + ST1 levee crest)
+        let qx_p: &[f32] = &qx_prev;
+        let qcx_p: &[f32] = &qc_x_prev;
         let update_x_row = |r: usize, qx_r: &mut [f32], qcx_r: &mut [f32], qtx_r: &mut [f32]| {
             if !row_wet[r] {
-                if prev_row_wet[r] {
+                if prev_row_wet[r] || prev2_row_wet[r] {
                     qx_r.fill(0.0);
                     qcx_r.fill(0.0);
                     qtx_r.fill(0.0);
@@ -1030,14 +1056,17 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                     let hc = etal.max(etar) - zl.max(zr);
                     let mut qc_new = if hc > H_DRY {
                         let area_c = wf * hc;
-                        let qc_prev = qcx_r[c];
-                        let numer = qc_prev - G * area_c * dt * slope;
-                        if qc_prev == 0.0 {
+                        let qc_c = qcx_p[qi];
+                        let qc_l = if c > 0 { qcx_p[qi - 1] } else { qc_c };
+                        let qc_rr = if c + 1 < qx_stride { qcx_p[qi + 1] } else { qc_c };
+                        let qc_star = ALMEIDA_THETA * qc_c + ALMEIDA_HALF_OMT * (qc_l + qc_rr);
+                        let numer = qc_star - G * area_c * dt * slope;
+                        if qc_star == 0.0 {
                             numer
                         } else {
                             let rh = area_c / (wf + 2.0 * hc);
                             let nc2 = 0.5 * (ch_n2[il] + ch_n2[ir]);
-                            let denom = 1.0 + G * dt * nc2 * qc_prev.abs() / (area_c * rh * rh.cbrt());
+                            let denom = 1.0 + G * dt * nc2 * qc_star.abs() / (area_c * rh * rh.cbrt());
                             numer / denom
                         }
                     } else {
@@ -1047,13 +1076,16 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                     let z_bk_f = z_bank[il].max(z_bank[ir]).max(levee_x[qi]);
                     let h_fp = etal.max(etar) - z_bk_f;
                     let mut qfp_new = if fp_frac > 1e-4 && h_fp > H_DRY {
-                        let q_prev = qx_r[c];
-                        let numer = q_prev - G * h_fp * dt * slope;
-                        if q_prev == 0.0 {
+                        let q_c = qx_p[qi];
+                        let q_l = if c > 0 { qx_p[qi - 1] } else { q_c };
+                        let q_rr = if c + 1 < qx_stride { qx_p[qi + 1] } else { q_c };
+                        let q_star = ALMEIDA_THETA * q_c + ALMEIDA_HALF_OMT * (q_l + q_rr);
+                        let numer = q_star - G * h_fp * dt * slope;
+                        if q_star == 0.0 {
                             numer
                         } else {
                             let n2_face = 0.5 * (n2_grid[il] + n2_grid[ir]);
-                            let denom = 1.0 + G * dt * n2_face * q_prev.abs() / (h_fp * h_fp * h_fp.cbrt());
+                            let denom = 1.0 + G * dt * n2_face * q_star.abs() / (h_fp * h_fp * h_fp.cbrt());
                             numer / denom
                         }
                     } else {
@@ -1073,7 +1105,13 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                 } else {
                     qcx_r[c] = 0.0;
                     let z_barrier = if is_channel[il] != is_channel[ir] {
-                        z_bank[il].max(z_bank[ir]).max(levee_x[qi])
+                        let land_into_ch = (is_channel[ir] && etal > etar) || (is_channel[il] && etar > etal);
+                        if land_into_ch {
+                            let z_land = if is_channel[il] { zr } else { zl };
+                            z_land.max(levee_x[qi])
+                        } else {
+                            z_bank[il].max(z_bank[ir]).max(levee_x[qi])
+                        }
                     } else {
                         zl.max(zr).max(levee_x[qi])
                     };
@@ -1083,18 +1121,21 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                         qtx_r[c] = 0.0;
                         continue;
                     }
-                    let q_prev = qx_r[c];
+                    let q_c = qx_p[qi];
+                    let q_l = if c > 0 { qx_p[qi - 1] } else { q_c };
+                    let q_rr = if c + 1 < qx_stride { qx_p[qi + 1] } else { q_c };
+                    let q_star = ALMEIDA_THETA * q_c + ALMEIDA_HALF_OMT * (q_l + q_rr);
                     let eff_slope = if is_channel[il] != is_channel[ir] {
                         (etar.max(z_barrier) - etal.max(z_barrier)) * inv_dx
                     } else {
                         slope
                     };
-                    let numer = q_prev - G * h_flow * dt * eff_slope;
-                    let mut q_new = if q_prev == 0.0 {
+                    let numer = q_star - G * h_flow * dt * eff_slope;
+                    let mut q_new = if q_star == 0.0 {
                         numer
                     } else {
                         let n2_face = 0.5 * (n2_grid[il] + n2_grid[ir]);
-                        let denom = 1.0 + G * dt * n2_face * q_prev.abs() / (h_flow * h_flow * h_flow.cbrt());
+                        let denom = 1.0 + G * dt * n2_face * q_star.abs() / (h_flow * h_flow * h_flow.cbrt());
                         numer / denom
                     };
                     let q_lim = 0.25 * dx * (if q_new > 0.0 { hl } else { hr }) / dt;
@@ -1123,10 +1164,13 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
             }
         }
 
-        // 2. Update interior y-face discharges (Bates 2010 + Neal 2012 SGC + ST1 levee crest)
+        // 2. Update interior y-face discharges (Almeida 2012 theta-stabilized + Neal 2012 SGC + ST1 levee crest)
+        let qy_p: &[f32] = &qy_prev;
+        let qcy_p: &[f32] = &qc_y_prev;
+        let y_rows = rows - 1;
         let update_y_row = |r: usize, qy_r: &mut [f32], qcy_r: &mut [f32], qty_r: &mut [f32]| {
             if !row_wet[r] && !row_wet[r + 1] {
-                if prev_row_wet[r] || prev_row_wet[r + 1] {
+                if prev_row_wet[r] || prev_row_wet[r + 1] || prev2_row_wet[r] || prev2_row_wet[r + 1] {
                     qy_r.fill(0.0);
                     qcy_r.fill(0.0);
                     qty_r.fill(0.0);
@@ -1158,14 +1202,17 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                     let hc = etat.max(etab) - zt.max(zb);
                     let mut qc_new = if hc > H_DRY {
                         let area_c = wf * hc;
-                        let qc_prev = qcy_r[c];
-                        let numer = qc_prev - G * area_c * dt * slope;
-                        if qc_prev == 0.0 {
+                        let qc_c = qcy_p[qi];
+                        let qc_u = if r > 0 { qcy_p[qi - cols] } else { qc_c };
+                        let qc_d = if r + 1 < y_rows { qcy_p[qi + cols] } else { qc_c };
+                        let qc_star = ALMEIDA_THETA * qc_c + ALMEIDA_HALF_OMT * (qc_u + qc_d);
+                        let numer = qc_star - G * area_c * dt * slope;
+                        if qc_star == 0.0 {
                             numer
                         } else {
                             let rh = area_c / (wf + 2.0 * hc);
                             let nc2 = 0.5 * (ch_n2[it] + ch_n2[ib]);
-                            let denom = 1.0 + G * dt * nc2 * qc_prev.abs() / (area_c * rh * rh.cbrt());
+                            let denom = 1.0 + G * dt * nc2 * qc_star.abs() / (area_c * rh * rh.cbrt());
                             numer / denom
                         }
                     } else {
@@ -1175,13 +1222,16 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                     let z_bk_f = z_bank[it].max(z_bank[ib]).max(levee_y[qi]);
                     let h_fp = etat.max(etab) - z_bk_f;
                     let mut qfp_new = if fp_frac > 1e-4 && h_fp > H_DRY {
-                        let q_prev = qy_r[c];
-                        let numer = q_prev - G * h_fp * dt * slope;
-                        if q_prev == 0.0 {
+                        let q_c = qy_p[qi];
+                        let q_u = if r > 0 { qy_p[qi - cols] } else { q_c };
+                        let q_d = if r + 1 < y_rows { qy_p[qi + cols] } else { q_c };
+                        let q_star = ALMEIDA_THETA * q_c + ALMEIDA_HALF_OMT * (q_u + q_d);
+                        let numer = q_star - G * h_fp * dt * slope;
+                        if q_star == 0.0 {
                             numer
                         } else {
                             let n2_face = 0.5 * (n2_grid[it] + n2_grid[ib]);
-                            let denom = 1.0 + G * dt * n2_face * q_prev.abs() / (h_fp * h_fp * h_fp.cbrt());
+                            let denom = 1.0 + G * dt * n2_face * q_star.abs() / (h_fp * h_fp * h_fp.cbrt());
                             numer / denom
                         }
                     } else {
@@ -1201,7 +1251,13 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                 } else {
                     qcy_r[c] = 0.0;
                     let z_barrier = if is_channel[it] != is_channel[ib] {
-                        z_bank[it].max(z_bank[ib]).max(levee_y[qi])
+                        let land_into_ch = (is_channel[ib] && etat > etab) || (is_channel[it] && etab > etat);
+                        if land_into_ch {
+                            let z_land = if is_channel[it] { zb } else { zt };
+                            z_land.max(levee_y[qi])
+                        } else {
+                            z_bank[it].max(z_bank[ib]).max(levee_y[qi])
+                        }
                     } else {
                         zt.max(zb).max(levee_y[qi])
                     };
@@ -1211,18 +1267,21 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                         qty_r[c] = 0.0;
                         continue;
                     }
-                    let q_prev = qy_r[c];
+                    let q_c = qy_p[qi];
+                    let q_u = if r > 0 { qy_p[qi - cols] } else { q_c };
+                    let q_d = if r + 1 < y_rows { qy_p[qi + cols] } else { q_c };
+                    let q_star = ALMEIDA_THETA * q_c + ALMEIDA_HALF_OMT * (q_u + q_d);
                     let eff_slope = if is_channel[it] != is_channel[ib] {
                         (etab.max(z_barrier) - etat.max(z_barrier)) * inv_dx
                     } else {
                         slope
                     };
-                    let numer = q_prev - G * h_flow * dt * eff_slope;
-                    let mut q_new = if q_prev == 0.0 {
+                    let numer = q_star - G * h_flow * dt * eff_slope;
+                    let mut q_new = if q_star == 0.0 {
                         numer
                     } else {
                         let n2_face = 0.5 * (n2_grid[it] + n2_grid[ib]);
-                        let denom = 1.0 + G * dt * n2_face * q_prev.abs() / (h_flow * h_flow * h_flow.cbrt());
+                        let denom = 1.0 + G * dt * n2_face * q_star.abs() / (h_flow * h_flow * h_flow.cbrt());
                         numer / denom
                     };
                     let q_lim = 0.25 * dx * (if q_new > 0.0 { ht } else { hb }) / dt;
@@ -2885,6 +2944,105 @@ mod tests {
             out_b.peak_depth_m <= 0.32,
             "OverbankWeir on narrow SGC cell must not overshoot 0.30 m WSE, got {}",
             out_b.peak_depth_m
+        );
+    }
+
+    #[test]
+    fn test_almeida_theta_stabilizes_deep_tidal_sgc_river() {
+        // Wide (9-cell = 270 m), deep (bf=4.5 m) tidal river with z_m=0.5 m water surface
+        // and z_bank=4.5 m adjacent riverbanks.
+        let rows = 15;
+        let cols = 30;
+        let n = rows * cols;
+        let mut z = vec![5.5_f32; n];
+        let mut cm = vec![0_u8; n];
+        let mut cw = vec![0.0_f32; n];
+        let mut z_bed = vec![5.5_f32; n];
+        let mut z_bank = vec![5.5_f32; n];
+        for r in 3..=11 {
+            for c in 0..cols {
+                let i = r * cols + c;
+                z[i] = 0.5;
+                cm[i] = 2;
+                cw[i] = 30.0;
+                z_bank[i] = 4.5;
+                z_bed[i] = 0.0; // bf = 4.5 m below z_bank=4.5 m
+            }
+        }
+        // Low-lying creek mouth pocket (z=2.0 m) adjacent to 4.5 m-banked river:
+        // runoff must drain freely into river (no artificial levee wall at z_bank=4.5 m).
+        let pocket = 2 * cols + 15;
+        z[pocket] = 2.0;
+        z_bank[pocket] = 2.0;
+        z_bed[pocket] = 2.0;
+        // Case A: Normal high tide (1.8 m MSL < z_bank 4.5 m) + moderate rain (30 mm/hr for 1h)
+        let spec_inbank = Ff1Spec {
+            cols,
+            rows,
+            dx_m: 30.0,
+            manning_n: 0.05,
+            drain_mm_hr: 5.0,
+            s1_saturation: 0.5,
+            drain_mm_hr_grid: None,
+            manning_n_grid: None,
+            water_mask: None,
+            channel_mask: Some(cm.clone()),
+            channel_width_m: Some(cw.clone()),
+            channel_bed_z_m: Some(z_bed.clone()),
+            channel_bank_z_m: Some(z_bank.clone()),
+            channel_manning_n: None,
+            duration_s: 1800.0,
+            threshold_m: 0.10,
+            clean_isolated_pits: true,
+            tailwater_stops: vec![TailwaterStop {
+                start_s: 0.0,
+                end_s: 1800.0,
+                stage_m: 1.8,
+            }],
+            structures: vec![],
+            snapshot_interval_s: None,
+            outfall_invert_z_m: None,
+            dynamic_s1: false,
+            mask_ocean: false,
+            z_m: z.clone(),
+            stops: vec![RainStop {
+                start_s: 0.0,
+                end_s: 1800.0,
+                rain_mm_hr: 30.0,
+                corner_rain_mm_hr: None,
+            }],
+        };
+        let out_a = solve_bates_local_inertial(&spec_inbank).unwrap();
+        assert!(out_a.mass_residual_rel < 1e-4, "mass res {}", out_a.mass_residual_rel);
+        assert!(
+            out_a.peak_depth_m < 0.05,
+            "normal 1.8 m tide inside 4.5 m banked river must remain in-bank (no checkerboard), got {} m",
+            out_a.peak_depth_m
+        );
+
+        // Case B: Extreme surge (5.2 m MSL > z_bank 4.5 m) must stay smooth (~0.70 m) without checkerboard spikes
+        let mut spec_surge = spec_inbank;
+        spec_surge.tailwater_stops = vec![TailwaterStop {
+            start_s: 0.0,
+            end_s: 1800.0,
+            stage_m: 5.2,
+        }];
+        spec_surge.stops = vec![];
+        let out_b = solve_bates_local_inertial(&spec_surge).unwrap();
+        assert!(out_b.mass_residual_rel < 1e-4, "surge mass res {}", out_b.mass_residual_rel);
+        let mid_river_final = out_b.final_depth_2cm[7 * cols + 15] as f32 * 0.02;
+        let mid_river_peak = out_b.depth_2cm[7 * cols + 15] as f32 * 0.02;
+        assert!(
+            mid_river_final >= 0.40 && mid_river_final <= 0.85 && mid_river_peak <= 1.20,
+            "5.2 m surge over 4.5 m bank must settle near 0.70 m without checkerboard, got final={} m peak={} m",
+            mid_river_final,
+            mid_river_peak
+        );
+        let pocket_d = out_b.depth_2cm[pocket] as f32 * 0.02;
+        assert!(
+            pocket_d >= 2.5 && pocket_d <= 3.3,
+            "5.2 m surge into z=2.0 m creek pocket must equilibrate near 3.2 m, got {} m",
+            pocket_d
         );
     }
 }
