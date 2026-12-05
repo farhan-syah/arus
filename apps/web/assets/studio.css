@@ -118,11 +118,12 @@ button, input, select, textarea {
 /* MapLibre native controls — docked bottom-right clear of top-right layer panel and bottom bars */
 .maplibregl-ctrl-top-right {
   top: auto !important;
-  bottom: 78px !important;
+  bottom: 24px !important;
   right: 12px !important;
+  z-index: 25 !important;
 }
 body.has-forecast-bar .maplibregl-ctrl-top-right {
-  bottom: 94px !important;
+  bottom: 24px !important;
 }
 .maplibregl-ctrl-bottom-left { bottom: 62px !important; left: 12px !important; }
 .maplibregl-ctrl-bottom-right { display: none !important; }
@@ -3103,7 +3104,7 @@ body.pin-drop-mode .maplibregl-canvas-container {
 .shelter-popup-v { font-weight: 600; font-family: "JetBrains Mono", monospace; font-size: 11px; }
 .maplibregl-marker { z-index: 10; }
 .maplibregl-control-container { position: absolute; inset: 0; pointer-events: none; z-index: 15 !important; }
-.maplibregl-popup { z-index: 40 !important; }
+.maplibregl-popup { z-index: 50 !important; }
 #arus-weather-canvas {
   position: absolute;
   inset: 0;
