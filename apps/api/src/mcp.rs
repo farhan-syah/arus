@@ -1055,10 +1055,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_storm_systems",
-            "description": "List tracked synoptic storm systems (cyclones, depressions, low-pressure centers) with 0..+120h tracks and major moisture-convergence (IVT/MFC) corridors. Call for 3–5 day basin outlook or cyclone/depression tracking queries.",
+            "description": "List tracked synoptic storm systems (cyclones, depressions, low-pressure centers) with 0..+120h tracks, official agency names/wind, and major moisture-convergence (IVT/MFC) corridors. Call for 3–5 day basin outlook or cyclone/depression tracking queries.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "name": {
+                        "type": "string",
+                        "maxLength": 80,
+                        "description": "Optional case-insensitive substring match against official storm name or track_id."
+                    },
                     "lat": { "type": "number", "minimum": -90, "maximum": 90 },
                     "lon": { "type": "number", "minimum": -180, "maximum": 180 },
                     "radius_km": { "type": "number", "minimum": 200, "maximum": 4000, "default": 1500 },
@@ -1609,6 +1614,8 @@ struct SynopticFix {
     #[serde(default)]
     min_mslp_hpa: Option<f64>,
     #[serde(default)]
+    max_wind_kmh: Option<f64>,
+    #[serde(default)]
     peak_ivt_kg_m_s: Option<f64>,
 }
 
@@ -1617,6 +1624,16 @@ struct SynopticVortex {
     track_id: String,
     #[serde(default)]
     intensity_class: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    agency: Option<String>,
+    #[serde(default)]
+    official_wind_kmh: Option<f64>,
+    #[serde(default)]
+    formation_chance: Option<String>,
+    #[serde(default)]
+    peak_wind_kmh: Option<f64>,
     #[serde(default)]
     min_mslp_hpa: Option<f64>,
     #[serde(default)]
@@ -1642,6 +1659,8 @@ struct MoistureZone {
 struct SynopticFile {
     #[serde(default)]
     run_utc: Option<String>,
+    #[serde(default)]
+    agencies_updated_utc: Option<String>,
     #[serde(default)]
     vortices: Vec<SynopticVortex>,
     #[serde(default)]
@@ -1776,6 +1795,10 @@ fn evaluate_vortex_for_point(
         .iter()
         .filter_map(|(f, _, _)| f.min_mslp_hpa)
         .fold(v.min_mslp_hpa, |acc, x| Some(acc.map_or(x, |a| a.min(x))));
+    let peak_wind = active
+        .iter()
+        .filter_map(|(f, _, _)| f.max_wind_kmh)
+        .fold(v.peak_wind_kmh, |acc, x| Some(acc.map_or(x, |a| a.max(x))));
     let peak_ivt = active
         .iter()
         .filter_map(|(f, _, _)| f.peak_ivt_kg_m_s)
@@ -1784,6 +1807,18 @@ fn evaluate_vortex_for_point(
     let closest_utc = format_utc_rfc3339(run_secs + i64::from(closest_fix.step_h) * 3600);
     let mut obj = Map::new();
     obj.insert("track_id".to_owned(), json!(v.track_id));
+    if let Some(ref nm) = v.name {
+        obj.insert("name".to_owned(), json!(nm));
+    }
+    if let Some(ref ag) = v.agency {
+        obj.insert("agency".to_owned(), json!(ag));
+    }
+    if let Some(ow) = v.official_wind_kmh {
+        obj.insert("official_wind_kmh".to_owned(), json!(round1(ow)));
+    }
+    if let Some(ref fc) = v.formation_chance {
+        obj.insert("formation_chance".to_owned(), json!(fc));
+    }
     obj.insert("intensity_class".to_owned(), json!(v.intensity_class));
     obj.insert("regime".to_owned(), json!(regime));
     obj.insert("current_lat".to_owned(), json!(round2(cur_fix.lat)));
@@ -1795,6 +1830,7 @@ fn evaluate_vortex_for_point(
     obj.insert("closest_approach_lead_h".to_owned(), json!(round1(closest_lead_h)));
     obj.insert("motion".to_owned(), json!(motion));
     obj.insert("min_mslp_hpa".to_owned(), json!(min_mslp.map(round1)));
+    obj.insert("peak_wind_kmh".to_owned(), json!(peak_wind.map(round1)));
     obj.insert("intensity_trend".to_owned(), json!(intensity_trend));
     obj.insert("peak_ivt_kg_m_s".to_owned(), json!(peak_ivt.map(round1)));
 
@@ -1813,17 +1849,28 @@ fn evaluate_vortex_for_point(
                     "lat": round2(f.lat),
                     "lon": round2(f.lon),
                     "min_mslp_hpa": f.min_mslp_hpa.map(round1),
+                    "max_wind_kmh": f.max_wind_kmh.map(round1),
                 }));
             }
         }
         obj.insert("waypoints".to_owned(), Value::Array(waypoints));
     }
 
+    let name_tag = match (&v.name, &v.agency) {
+        (Some(n), Some(a)) => format!(" {n} ({a})"),
+        (Some(n), None) => format!(" {n}"),
+        _ => String::new(),
+    };
+    let wind_tag = v
+        .official_wind_kmh
+        .or(peak_wind)
+        .map(|w| format!(", {:.0} km/h", w))
+        .unwrap_or_default();
     let mslp_str = min_mslp
         .map(|p| format!(", min {:.0} hPa", p))
         .unwrap_or_default();
     let driver_line = format!(
-        "synoptic {regime} {} {:.0} km {} ({motion}{mslp_str})",
+        "synoptic {regime} {}{name_tag} {:.0} km {} ({motion}{wind_tag}{mslp_str})",
         v.intensity_class,
         cur_dist,
         compass_8(cur_bearing),
@@ -3072,33 +3119,48 @@ fn tool_get_system_status(state: &ApiState) -> Result<Value, String> {
     };
 
     // Synoptic storm systems (weather-global/synoptic.json)
-    let (syn_ok, syn_issued, syn_mtime, syn_age, syn_freshness, syn_stale) = if let Some(ref wd) =
-        global_dir
-        && let Some(loaded) = load_synoptic_cached(wd)
-    {
-        let issued = loaded
-            .data
-            .run_utc
-            .clone()
-            .or_else(|| loaded.mtime_utc.clone());
-        meta.record_source(
-            "synoptic-systems",
-            issued.as_deref(),
-            loaded.mtime_utc.as_deref(),
-            loaded.mtime_epoch_s,
-            STALE_SYNOPTIC_CADENCE_MIN,
-            STALE_SYNOPTIC_MIN,
-        );
-        let eff = issued
-            .as_deref()
-            .and_then(parse_utc_rfc3339_secs)
-            .or(loaded.mtime_epoch_s);
-        let age = eff.map(|s| ((server_secs - s) / 60).max(0));
-        let fr = classify_freshness(age, STALE_SYNOPTIC_CADENCE_MIN, STALE_SYNOPTIC_MIN);
-        (true, issued, loaded.mtime_utc.clone(), age, fr, fr == "delayed")
-    } else {
-        (false, None, None, None, "unavailable", false)
-    };
+    let (syn_ok, syn_issued, syn_agencies_utc, syn_mtime, syn_age, syn_freshness, syn_stale) =
+        if let Some(ref wd) = global_dir
+            && let Some(loaded) = load_synoptic_cached(wd)
+        {
+            let issued = loaded
+                .data
+                .agencies_updated_utc
+                .clone()
+                .or_else(|| loaded.data.run_utc.clone())
+                .or_else(|| loaded.mtime_utc.clone());
+            meta.record_source(
+                "synoptic-systems",
+                issued.as_deref(),
+                loaded.mtime_utc.as_deref(),
+                loaded.mtime_epoch_s,
+                STALE_SYNOPTIC_CADENCE_MIN,
+                STALE_SYNOPTIC_MIN,
+            );
+            meta.enrich_source_extras(
+                "synoptic-systems",
+                None,
+                loaded.data.run_utc.as_deref(),
+                None,
+            );
+            let eff = issued
+                .as_deref()
+                .and_then(parse_utc_rfc3339_secs)
+                .or(loaded.mtime_epoch_s);
+            let age = eff.map(|s| ((server_secs - s) / 60).max(0));
+            let fr = classify_freshness(age, STALE_SYNOPTIC_CADENCE_MIN, STALE_SYNOPTIC_MIN);
+            (
+                true,
+                issued,
+                loaded.data.agencies_updated_utc.clone(),
+                loaded.mtime_utc.clone(),
+                age,
+                fr,
+                fr == "delayed",
+            )
+        } else {
+            (false, None, None, None, None, "unavailable", false)
+        };
 
     // Live flood basins
     let basins = dir
@@ -3188,6 +3250,23 @@ fn tool_get_system_status(state: &ApiState) -> Result<Value, String> {
         m.insert("last_changed_utc".to_owned(), json!(lc));
     }
 
+    let mut syn_sub = make_sub(
+        "synoptic_systems",
+        "synoptic",
+        if syn_ok { "experimental" } else { "unavailable" },
+        "Global 0..+120h tracked cyclones, depressions, lows, official agency names, and IVT/MFC moisture corridors.",
+        syn_issued,
+        syn_mtime,
+        syn_age,
+        syn_freshness,
+        syn_stale,
+    );
+    if let Value::Object(ref mut m) = syn_sub
+        && let Some(ref au) = syn_agencies_utc
+    {
+        m.insert("agencies_updated_utc".to_owned(), json!(au));
+    }
+
     let subsystems = vec![
         make_sub(
             "radar_nowcast",
@@ -3246,17 +3325,7 @@ fn tool_get_system_status(state: &ApiState) -> Result<Value, String> {
             false,
         ),
         relief_sub,
-        make_sub(
-            "synoptic_systems",
-            "synoptic",
-            if syn_ok { "experimental" } else { "unavailable" },
-            "Global 0..+120h tracked cyclones, depressions, lows, and IVT/MFC moisture corridors.",
-            syn_issued,
-            syn_mtime,
-            syn_age,
-            syn_freshness,
-            syn_stale,
-        ),
+        syn_sub,
         make_sub(
             "live_flood_basins",
             "hydraulics",
@@ -5300,6 +5369,10 @@ fn tool_build_map_link(state: &ApiState, args: Value) -> Result<Value, String> {
 }
 
 fn tool_list_storm_systems(state: &ApiState, args: Value) -> Result<Value, String> {
+    let name_filter_lc = args
+        .get("name")
+        .and_then(value_as_nonempty_str)
+        .map(|s| s.to_ascii_lowercase());
     let spatial = match (
         args.get("lat").and_then(|v| v.as_f64()),
         args.get("lon").and_then(|v| v.as_f64()),
@@ -5344,7 +5417,11 @@ fn tool_list_storm_systems(state: &ApiState, args: Value) -> Result<Value, Strin
     let min_class = args
         .get("min_class")
         .and_then(|v| v.as_str())
-        .unwrap_or("depression")
+        .unwrap_or(if name_filter_lc.is_some() {
+            "all"
+        } else {
+            "depression"
+        })
         .to_ascii_lowercase();
     let min_rank = match min_class.as_str() {
         "cyclone" => 3,
@@ -5396,14 +5473,20 @@ fn tool_list_storm_systems(state: &ApiState, args: Value) -> Result<Value, Strin
             "meta": meta.build(),
         }));
     };
+    let syn_fresh_utc = syn
+        .data
+        .agencies_updated_utc
+        .as_deref()
+        .or(syn.data.run_utc.as_deref());
     meta.record_source(
         "synoptic-systems",
-        syn.data.run_utc.as_deref(),
+        syn_fresh_utc,
         syn.mtime_utc.as_deref(),
         syn.mtime_epoch_s,
         STALE_SYNOPTIC_CADENCE_MIN,
         STALE_SYNOPTIC_MIN,
     );
+    meta.enrich_source_extras("synoptic-systems", None, syn.data.run_utc.as_deref(), None);
 
     let run_secs = syn
         .data
@@ -5422,6 +5505,12 @@ fn tool_list_storm_systems(state: &ApiState, args: Value) -> Result<Value, Strin
         .vortices
         .iter()
         .filter(|v| vortex_class_rank(&v.intensity_class) >= min_rank)
+        .filter(|v| {
+            let Some(ref needle) = name_filter_lc else {
+                return true;
+            };
+            matches_region_text(needle, &[v.name.as_deref(), Some(v.track_id.as_str())])
+        })
         .filter_map(|v| {
             let eval = evaluate_vortex_for_point(
                 v,
@@ -5508,6 +5597,7 @@ fn tool_list_storm_systems(state: &ApiState, args: Value) -> Result<Value, Strin
 
     Ok(json!({
         "run_utc": syn.data.run_utc,
+        "agencies_updated_utc": syn.data.agencies_updated_utc,
         "total_matched": total_matched,
         "vortices": vortices_out,
         "moisture_zones": moisture_zones_out,
@@ -7094,27 +7184,37 @@ mod tests {
         let now_iso = format_utc_rfc3339(now_s).ok_or_else(|| "fmt now".to_owned())?;
 
         let syn = json!({
-            "schema_version": 1,
+            "schema_version": "synoptic-v1",
             "run_utc": now_iso,
+            "agencies_updated_utc": now_iso,
             "steps_h": [0, 24, 48],
             "vortices": [
                 {
                     "track_id": "syn-N08E108-h000",
+                    "name": "Invest 93B",
+                    "agency": "JTWC",
+                    "official_wind_kmh": 55,
+                    "formation_chance": "MEDIUM",
+                    "peak_wind_kmh": 62.0,
                     "intensity_class": "depression",
                     "min_mslp_hpa": 1002.0,
                     "peak_ivt_kg_m_s": 620.0,
                     "fixes": [
-                        { "step_h": 0, "lat": 8.0, "lon": 108.0, "min_mslp_hpa": 1006.0, "peak_ivt_kg_m_s": 550.0 },
-                        { "step_h": 24, "lat": 6.5, "lon": 105.0, "min_mslp_hpa": 1002.0, "peak_ivt_kg_m_s": 620.0 }
+                        { "step_h": 0, "lat": 8.0, "lon": 108.0, "min_mslp_hpa": 1006.0, "max_wind_kmh": 54.0, "peak_ivt_kg_m_s": 550.0 },
+                        { "step_h": 24, "lat": 6.5, "lon": 105.0, "min_mslp_hpa": 1002.0, "max_wind_kmh": 62.0, "peak_ivt_kg_m_s": 620.0 }
                     ]
                 },
                 {
                     "track_id": "syn-N50E170-h000",
+                    "name": "Bertrand",
+                    "agency": "JTWC",
+                    "official_wind_kmh": 148,
+                    "peak_wind_kmh": 172.0,
                     "intensity_class": "cyclone",
                     "min_mslp_hpa": 940.0,
                     "peak_ivt_kg_m_s": 480.0,
                     "fixes": [
-                        { "step_h": 0, "lat": 50.0, "lon": 170.0, "min_mslp_hpa": 940.0 }
+                        { "step_h": 0, "lat": 50.0, "lon": 170.0, "min_mslp_hpa": 940.0, "max_wind_kmh": 172.0 }
                     ]
                 }
             ],
@@ -7153,6 +7253,19 @@ mod tests {
         )?;
         assert_eq!(list["total_matched"], 1);
         assert_eq!(list["vortices"][0]["track_id"], "syn-N08E108-h000");
+        assert_eq!(list["vortices"][0]["name"], "Invest 93B");
+        assert_eq!(list["vortices"][0]["agency"], "JTWC");
+        assert_eq!(list["vortices"][0]["official_wind_kmh"], 55.0);
+        assert_eq!(list["vortices"][0]["formation_chance"], "MEDIUM");
+        assert_eq!(list["vortices"][0]["peak_wind_kmh"], 62.0);
+        assert_eq!(list["vortices"][0]["waypoints"][0]["max_wind_kmh"], 54.0);
+        assert_eq!(list["agencies_updated_utc"], now_iso);
+
+        // Name filter works without coordinates
+        let by_name = run_tool(&state, "list_storm_systems", json!({ "name": "bertrand" }))?;
+        assert_eq!(by_name["total_matched"], 1);
+        assert_eq!(by_name["vortices"][0]["name"], "Bertrand");
+        assert_eq!(by_name["vortices"][0]["official_wind_kmh"], 148.0);
         assert_eq!(list["vortices"][0]["waypoints"].as_array().map(Vec::len), Some(2));
         assert_eq!(list["moisture_zones"].as_array().map(Vec::len), Some(1));
 
