@@ -33,10 +33,20 @@ pub struct GaugeDescriptor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MatchQuality {
+    AuditedOverride,
     High,
     Medium,
     Low,
     Unmatched,
+}
+
+/// Curated override pinning a gauge to a verified branch (and optional reach cell) near confluences.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GaugeSnapOverride {
+    pub gauge_id: String,
+    pub branch_id: String,
+    #[serde(default)]
+    pub cell_index: Option<usize>,
 }
 
 /// Result of associating one gauge to an extracted multi-branch river network.
@@ -96,6 +106,107 @@ pub fn evaluate_gauge_stage(
     }
 }
 
+const MISSING_ELEV_SCORE: f64 = 0.50;
+const MISSING_AREA_SCORE: f64 = 0.45;
+
+fn score_gauge_cell(
+    g: &GaugeDescriptor,
+    dist_m: f64,
+    cell_scale: f64,
+    floodplain_elevation_m: f64,
+    contributing_area_m2: f64,
+) -> (f64, Option<f64>, f64) {
+    let dist_score = (-dist_m / (2.0 * cell_scale)).exp();
+    let elev_diff = g
+        .reference_elevation_m
+        .map(|ref_z| (floodplain_elevation_m - ref_z).abs());
+    let elev_score = match elev_diff {
+        Some(dz) => (-dz / 15.0).exp(),
+        None => MISSING_ELEV_SCORE,
+    };
+    let area_km2 = contributing_area_m2 / 1.0e6;
+    let area_score = match g.expected_area_km2 {
+        Some(exp_a) if exp_a > 0.0 && area_km2 > 0.0 => {
+            let log_err = (area_km2 / exp_a).log10().abs();
+            (-log_err / 0.5).exp()
+        }
+        _ => MISSING_AREA_SCORE,
+    };
+    let conf = (0.50 * dist_score + 0.30 * area_score + 0.20 * elev_score).clamp(0.0, 1.0);
+    (conf, elev_diff, area_km2)
+}
+
+/// Applies audited confluence overrides to an existing set of gauge matches.
+pub fn apply_gauge_snap_overrides(
+    matches: &mut [GaugeMatch],
+    gauges: &[GaugeDescriptor],
+    overrides: &[GaugeSnapOverride],
+    network: &ExtractedRiverNetwork,
+    terrain: &TerrainGrid,
+) {
+    let grid = terrain.grid();
+    let dx = grid.dx_m;
+    let dy = grid.dy_m;
+    for ov in overrides {
+        let Some((b_idx, branch)) = network
+            .branches
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.id == ov.branch_id)
+        else {
+            continue;
+        };
+        if branch.cells.is_empty() {
+            continue;
+        }
+        let Some(m) = matches.iter_mut().find(|m| m.gauge_id == ov.gauge_id) else {
+            continue;
+        };
+        let gauge = gauges.iter().find(|g| g.id == ov.gauge_id);
+        let c_idx = match ov.cell_index {
+            Some(idx) if idx < branch.cells.len() => idx,
+            _ => {
+                if let Some(g) = gauge {
+                    branch
+                        .cells
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| {
+                            let da = (g.x_m - (a.column as f64 + 0.5) * dx)
+                                .hypot(g.y_m - (a.row as f64 + 0.5) * dy);
+                            let db = (g.x_m - (b.column as f64 + 0.5) * dx)
+                                .hypot(g.y_m - (b.row as f64 + 0.5) * dy);
+                            da.total_cmp(&db)
+                        })
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(0)
+                } else {
+                    0
+                }
+            }
+        };
+        let cell = &branch.cells[c_idx];
+        let dist_m = gauge
+            .map(|g| {
+                (g.x_m - (cell.column as f64 + 0.5) * dx)
+                    .hypot(g.y_m - (cell.row as f64 + 0.5) * dy)
+            })
+            .unwrap_or(0.0);
+        let elev_diff = gauge
+            .and_then(|g| g.reference_elevation_m)
+            .map(|ref_z| (cell.floodplain_elevation_m - ref_z).abs());
+        m.branch_index = Some(b_idx);
+        m.branch_id = Some(branch.id.clone());
+        m.cell_index = Some(c_idx);
+        m.grid_cell = Some(cell.grid_cell);
+        m.distance_m = dist_m;
+        m.elevation_diff_m = elev_diff;
+        m.contributing_area_km2 = cell.contributing_area_m2 / 1.0e6;
+        m.confidence = 1.0;
+        m.quality = MatchQuality::AuditedOverride;
+    }
+}
+
 /// Associates gauges to an [`ExtractedRiverNetwork`] using distance, elevation, and drainage-area
 /// consistency. Candidates farther than `max_search_distance_m` are rejected as `Unmatched`.
 pub fn match_gauges_to_network(
@@ -122,25 +233,13 @@ pub fn match_gauges_to_network(
                     if dist_m > max_dist {
                         continue;
                     }
-                    let dist_score = (-dist_m / (2.0 * cell_scale)).exp();
-                    let elev_diff = g
-                        .reference_elevation_m
-                        .map(|ref_z| (cell.floodplain_elevation_m - ref_z).abs());
-                    let elev_score = match elev_diff {
-                        Some(dz) => (-dz / 15.0).exp(),
-                        None => 1.0,
-                    };
-                    let area_km2 = cell.contributing_area_m2 / 1.0e6;
-                    let area_score = match g.expected_area_km2 {
-                        Some(exp_a) if exp_a > 0.0 && area_km2 > 0.0 => {
-                            let log_err = (area_km2 / exp_a).log10().abs();
-                            (-log_err / 0.5).exp()
-                        }
-                        _ => 1.0,
-                    };
-                    // Weighted composite score favoring proximity, drainage-area agreement, and elevation.
-                    let conf = (0.50 * dist_score + 0.30 * area_score + 0.20 * elev_score)
-                        .clamp(0.0, 1.0);
+                    let (conf, elev_diff, area_km2) = score_gauge_cell(
+                        g,
+                        dist_m,
+                        cell_scale,
+                        cell.floodplain_elevation_m,
+                        cell.contributing_area_m2,
+                    );
                     let replace = match best {
                         None => true,
                         Some((best_conf, _, _, _, _, _)) => conf > best_conf,
@@ -257,24 +356,13 @@ pub fn match_gauges_to_catchment_network(
                     if dist_m > max_search_distance_m {
                         continue;
                     }
-                    let dist_score = (-dist_m / (2.0 * cell_scale)).exp();
-                    let elev_diff = g
-                        .reference_elevation_m
-                        .map(|ref_z| (cell.floodplain_elevation_m - ref_z).abs());
-                    let elev_score = match elev_diff {
-                        Some(dz) => (-dz / 15.0).exp(),
-                        None => 1.0,
-                    };
-                    let area_km2 = cell.contributing_area_m2 / 1.0e6;
-                    let area_score = match g.expected_area_km2 {
-                        Some(exp_a) if exp_a > 0.0 && area_km2 > 0.0 => {
-                            let log_err = (area_km2 / exp_a).log10().abs();
-                            (-log_err / 0.5).exp()
-                        }
-                        _ => 1.0,
-                    };
-                    let conf = (0.50 * dist_score + 0.30 * area_score + 0.20 * elev_score)
-                        .clamp(0.0, 1.0);
+                    let (conf, elev_diff, area_km2) = score_gauge_cell(
+                        g,
+                        dist_m,
+                        cell_scale,
+                        cell.floodplain_elevation_m,
+                        cell.contributing_area_m2,
+                    );
                     let replace = match best {
                         None => true,
                         Some((best_conf, _, _, _, _, _)) => conf > best_conf,
@@ -470,7 +558,7 @@ mod tests {
             },
         ];
 
-        let matches = match_gauges_to_catchment_network(
+        let mut matches = match_gauges_to_catchment_network(
             &gauges,
             &net,
             &terrain,
@@ -478,8 +566,21 @@ mod tests {
             Some(&mask_a),
             1_500.0,
         );
-        assert_eq!(matches[0].quality, MatchQuality::High);
+        // Without elevation/area metadata, distance-only matches cap at Medium (never falsely High).
+        assert_eq!(matches[0].quality, MatchQuality::Medium);
+        assert!(matches[0].confidence < 0.75);
         assert_eq!(matches[1].quality, MatchQuality::Unmatched);
         assert_eq!(matches[2].quality, MatchQuality::Unmatched);
+
+        // An audited override promotes the match to AuditedOverride.
+        let branch_id = matches[0].branch_id.clone().unwrap();
+        let ov = vec![GaugeSnapOverride {
+            gauge_id: "g_valid".to_owned(),
+            branch_id,
+            cell_index: None,
+        }];
+        apply_gauge_snap_overrides(&mut matches, &gauges, &ov, &net, &terrain);
+        assert_eq!(matches[0].quality, MatchQuality::AuditedOverride);
+        assert!((matches[0].confidence - 1.0).abs() < 1e-9);
     }
 }

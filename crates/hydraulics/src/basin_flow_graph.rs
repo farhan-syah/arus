@@ -1,0 +1,1087 @@
+//! Precomputed basin flow graph artifact (`basin-flow-graph.v1`) and fast in-memory query index.
+//!
+//! Exports DEM-derived river network DAGs, audited gauge snaps, watershed-divide proximity, and
+//! representative catchment rainfall sample points into a compact, region-agnostic artifact that
+//! API/MCP servers load once and query in sub-millisecond time.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use arus_geo::TerrainGrid;
+use serde::{Deserialize, Serialize};
+
+use crate::gauge_match::{
+    GaugeDescriptor, GaugeSnapOverride, MatchQuality, apply_gauge_snap_overrides,
+    match_gauges_to_catchment_network,
+};
+use crate::reach_extract::ExtractedRiverNetwork;
+
+/// Current schema version string for `basin-flow-graph.v1.json`.
+pub const BASIN_FLOW_GRAPH_SCHEMA_VERSION: &str = "basin-flow-graph.v1";
+
+/// Default tile size in degrees for spatial lookup (~5.5 km at the equator).
+pub const DEFAULT_TILE_DEG: f64 = 0.05;
+
+/// Distance threshold (km) below which a query point is flagged `near_divide: true`.
+pub const NEAR_DIVIDE_THRESHOLD_KM: f64 = 2.0;
+
+/// Default tail elevation threshold (m) below which a reach is flagged `tidal_backwater_zone`.
+pub const DEFAULT_TIDAL_ELEV_THRESHOLD_M: f64 = 2.5;
+
+/// Geographic bounding box in WGS84 degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CoverageBbox {
+    pub south: f64,
+    pub west: f64,
+    pub north: f64,
+    pub east: f64,
+}
+
+impl CoverageBbox {
+    pub fn contains(&self, lat: f64, lon: f64) -> bool {
+        lat >= self.south && lat <= self.north && lon >= self.west && lon <= self.east
+    }
+
+    pub fn expand(&mut self, lat: f64, lon: f64) {
+        self.south = self.south.min(lat);
+        self.north = self.north.max(lat);
+        self.west = self.west.min(lon);
+        self.east = self.east.max(lon);
+    }
+}
+
+/// Affine mapping from 2D grid `(col, row)` cell centers to WGS84 `(lat, lon)` degrees.
+///
+/// Row 0 is the northern edge (`north_lat - 0.5 * dlat_deg`), matching standard raster DEM layout.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GridGeoTransform {
+    pub west_lon: f64,
+    pub north_lat: f64,
+    pub dlon_deg: f64,
+    pub dlat_deg: f64,
+}
+
+impl GridGeoTransform {
+    pub fn cell_center_lat_lon(&self, col: usize, row: usize) -> (f64, f64) {
+        let lat = self.north_lat - (row as f64 + 0.5) * self.dlat_deg;
+        let lon = self.west_lon + (col as f64 + 0.5) * self.dlon_deg;
+        (lat, lon)
+    }
+
+    pub fn lat_lon_to_xy_m(&self, lat: f64, lon: f64, dx_m: f64, dy_m: f64) -> (f64, f64) {
+        let col_f = (lon - self.west_lon) / self.dlon_deg;
+        let row_f = (self.north_lat - lat) / self.dlat_deg;
+        (col_f * dx_m, row_f * dy_m)
+    }
+}
+
+/// Basin summary metadata in `basin-flow-graph.v1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BasinFlowBasin {
+    pub basin_id: String,
+    pub name: String,
+    pub outlet_lat: f64,
+    pub outlet_lon: f64,
+    pub area_km2: f64,
+    /// `[west, south, east, north]` in degrees.
+    pub bbox: [f64; 4],
+}
+
+/// Pre-snapped hydrometric gauge attached to a reach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BasinFlowGauge {
+    pub station_id: String,
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub dist_from_reach_head_km: f64,
+    pub snap_distance_km: f64,
+    pub match_quality: MatchQuality,
+}
+
+/// Optional Layer 1.1 hydraulic travel-time window (always `None` in Layer 1.0).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HydraulicTravelWindow {
+    pub min_h: f64,
+    pub max_h: f64,
+    pub basis: String,
+    #[serde(default)]
+    pub n_events: Option<u32>,
+    pub valid_for_in_channel_only: bool,
+    pub does_not_predict_peak_stage: bool,
+}
+
+/// One directed confluence-to-confluence reach in `basin-flow-graph.v1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BasinFlowReach {
+    pub reach_id: String,
+    pub basin_id: String,
+    pub name: String,
+    pub strahler_order: u32,
+    #[serde(default)]
+    pub downstream_reach_id: Option<String>,
+    #[serde(default)]
+    pub confluence_lat: Option<f64>,
+    #[serde(default)]
+    pub confluence_lon: Option<f64>,
+    #[serde(default)]
+    pub confluence_label: Option<String>,
+    pub dem_d8_distance_km: f64,
+    pub head_elev_m: f64,
+    pub tail_elev_m: f64,
+    pub mean_slope: f64,
+    pub local_area_km2: f64,
+    pub upstream_area_km2: f64,
+    pub regulated_by_dam: bool,
+    pub tidal_backwater_zone: bool,
+    /// Representative area-weighted `[lat, lon, weight]` points (weights sum to 1.0).
+    pub rain_sample_points: Vec<[f64; 3]>,
+    #[serde(default)]
+    pub gauges: Vec<BasinFlowGauge>,
+    #[serde(default)]
+    pub travel_window_h: Option<HydraulicTravelWindow>,
+}
+
+/// One spatial tile entry mapping a `(lat_idx, lon_idx)` bucket to a reach and divide metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TileReachEntry {
+    pub reach_id: String,
+    pub basin_id: String,
+    /// Representative latitude of this reach inside the tile.
+    pub rep_lat: f64,
+    /// Representative longitude of this reach inside the tile.
+    pub rep_lon: f64,
+    /// Distance (km) to the nearest neighboring basin across a watershed divide (`None` if > 10 km).
+    #[serde(default)]
+    pub divide_distance_km: Option<f64>,
+    #[serde(default)]
+    pub alt_reach_id: Option<String>,
+    #[serde(default)]
+    pub alt_basin_id: Option<String>,
+}
+
+/// Complete serializable `basin-flow-graph.v1` artifact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BasinFlowGraph {
+    pub schema_version: String,
+    pub generated_utc: String,
+    pub dem_source: String,
+    pub dem_resolution_m: u32,
+    pub coverage_bbox: CoverageBbox,
+    pub tile_deg: f64,
+    pub basins: Vec<BasinFlowBasin>,
+    pub reaches: Vec<BasinFlowReach>,
+    pub tile_index: BTreeMap<String, Vec<TileReachEntry>>,
+}
+
+/// Input bundle describing one extracted watershed to merge into a [`BasinFlowGraph`].
+pub struct BasinExtractionInput<'a> {
+    pub basin_id: String,
+    pub basin_name: String,
+    pub network: &'a ExtractedRiverNetwork,
+    pub terrain: &'a TerrainGrid,
+    pub geo: GridGeoTransform,
+    pub catchment_mask: Option<&'a [bool]>,
+    pub gauges: &'a [GaugeDescriptor],
+    pub gauge_overrides: &'a [GaugeSnapOverride],
+    pub max_gauge_snap_m: f64,
+    /// Optional reach names keyed by `ExtractedBranch::id`.
+    pub reach_names: &'a HashMap<String, String>,
+    /// Branch IDs containing major dams/reservoirs (propagated downstream within the basin).
+    pub dam_branch_ids: &'a HashSet<String>,
+    pub tidal_elev_threshold_m: f64,
+}
+
+/// Global builder configuration for [`build_basin_flow_graph`].
+#[derive(Debug, Clone)]
+pub struct BasinFlowGraphBuildConfig {
+    pub generated_utc: String,
+    pub dem_source: String,
+    pub dem_resolution_m: u32,
+    pub tile_deg: f64,
+    pub max_rain_samples_per_reach: usize,
+}
+
+impl Default for BasinFlowGraphBuildConfig {
+    fn default() -> Self {
+        Self {
+            generated_utc: "1970-01-01T00:00:00Z".to_owned(),
+            dem_source: "DEM".to_owned(),
+            dem_resolution_m: 30,
+            tile_deg: DEFAULT_TILE_DEG,
+            max_rain_samples_per_reach: 6,
+        }
+    }
+}
+
+/// Builds a compact, region-agnostic [`BasinFlowGraph`] from one or more extracted river networks.
+pub fn build_basin_flow_graph(
+    inputs: &[BasinExtractionInput<'_>],
+    cfg: &BasinFlowGraphBuildConfig,
+) -> BasinFlowGraph {
+    let tile_deg = if cfg.tile_deg.is_finite() && cfg.tile_deg > 0.0 {
+        cfg.tile_deg
+    } else {
+        DEFAULT_TILE_DEG
+    };
+    let max_samples = cfg.max_rain_samples_per_reach.clamp(1, 16);
+
+    let mut coverage_bbox = CoverageBbox {
+        south: f64::INFINITY,
+        west: f64::INFINITY,
+        north: f64::NEG_INFINITY,
+        east: f64::NEG_INFINITY,
+    };
+    let mut basins = Vec::with_capacity(inputs.len());
+    let mut reaches = Vec::new();
+    // Map tile_key -> (reach_id, basin_id) -> (sum_lat, sum_lon, count)
+    let mut raw_tiles: BTreeMap<String, HashMap<(String, String), (f64, f64, usize)>> =
+        BTreeMap::new();
+
+    for input in inputs {
+        let net = input.network;
+        let terrain = input.terrain;
+        let grid = terrain.grid();
+        let cols = grid.columns;
+        let cell_area_km2 = (grid.dx_m * grid.dy_m) / 1.0e6;
+
+        // 1. Match gauges and apply audited confluence overrides.
+        let mut gauge_matches = match_gauges_to_catchment_network(
+            input.gauges,
+            net,
+            terrain,
+            Some(&input.basin_id),
+            input.catchment_mask,
+            input.max_gauge_snap_m,
+        );
+        apply_gauge_snap_overrides(
+            &mut gauge_matches,
+            input.gauges,
+            input.gauge_overrides,
+            net,
+            terrain,
+        );
+        let gauge_by_id: HashMap<&str, &GaugeDescriptor> =
+            input.gauges.iter().map(|g| (g.id.as_str(), g)).collect();
+
+        // 2. Propagate dam regulation downstream along the branch DAG.
+        let mut dam_flags = vec![false; net.branches.len()];
+        for (idx, br) in net.branches.iter().enumerate() {
+            if input.dam_branch_ids.contains(&br.id) {
+                let mut cur = Some(idx);
+                let mut steps = 0usize;
+                while let Some(bi) = cur {
+                    if dam_flags[bi] || steps > net.branches.len() {
+                        break;
+                    }
+                    dam_flags[bi] = true;
+                    cur = net.branches[bi].downstream_branch;
+                    steps += 1;
+                }
+            }
+        }
+
+        // 3. Assign globally unique reach IDs scoped by basin_id.
+        let reach_ids: Vec<String> = net
+            .branches
+            .iter()
+            .map(|b| format!("{}:{}", input.basin_id, b.id))
+            .collect();
+
+        // 4. Accumulate subcatchment cell tiles and basin bbox.
+        let mut basin_bbox = CoverageBbox {
+            south: f64::INFINITY,
+            west: f64::INFINITY,
+            north: f64::NEG_INFINITY,
+            east: f64::NEG_INFINITY,
+        };
+        let mut local_cells_per_branch: Vec<usize> = vec![0; net.branches.len()];
+        for (cell_idx, slot) in net.cell_to_branch.iter().enumerate() {
+            let Some((b_idx, _)) = slot else {
+                continue;
+            };
+            local_cells_per_branch[*b_idx] += 1;
+            let row = cell_idx / cols;
+            let col = cell_idx % cols;
+            let (lat, lon) = input.geo.cell_center_lat_lon(col, row);
+            basin_bbox.expand(lat, lon);
+            coverage_bbox.expand(lat, lon);
+            let tk = tile_key(lat, lon, tile_deg);
+            let entry = raw_tiles
+                .entry(tk)
+                .or_default()
+                .entry((reach_ids[*b_idx].clone(), input.basin_id.clone()))
+                .or_insert((0.0, 0.0, 0));
+            entry.0 += lat;
+            entry.1 += lon;
+            entry.2 += 1;
+        }
+
+        // 5. Build BasinFlowReach per branch.
+        let mut outlet_lat = 0.0;
+        let mut outlet_lon = 0.0;
+        let mut basin_area_km2 = 0.0f64;
+
+        for (b_idx, br) in net.branches.iter().enumerate() {
+            if br.cells.is_empty() {
+                continue;
+            }
+            let first = &br.cells[0];
+            let last = br.cells.last().expect("non-empty branch");
+            let head_elev_m = first.floodplain_elevation_m;
+            let tail_elev_m = last.floodplain_elevation_m;
+            let dist_km = ((last.distance_from_headwater_m - first.distance_from_headwater_m)
+                .max(0.0))
+                / 1000.0;
+            let mean_slope = if dist_km > 1e-6 {
+                ((head_elev_m - tail_elev_m) / (dist_km * 1000.0)).max(0.0)
+            } else {
+                0.0
+            };
+            let upstream_area_km2 = last.contributing_area_m2 / 1.0e6;
+            let local_area_km2 = (local_cells_per_branch[b_idx] as f64) * cell_area_km2;
+            basin_area_km2 = basin_area_km2.max(upstream_area_km2);
+
+            let (tail_lat, tail_lon) = input.geo.cell_center_lat_lon(last.column, last.row);
+            if br.downstream_branch.is_none() {
+                outlet_lat = tail_lat;
+                outlet_lon = tail_lon;
+            }
+
+            let (downstream_reach_id, confluence_lat, confluence_lon, confluence_label) =
+                match br.downstream_branch {
+                    Some(ds_idx) if ds_idx < net.branches.len() => {
+                        let ds_br = &net.branches[ds_idx];
+                        let ds_name = input
+                            .reach_names
+                            .get(&ds_br.id)
+                            .cloned()
+                            .unwrap_or_else(|| ds_br.id.clone());
+                        let (clat, clon) = br
+                            .confluence_cell
+                            .and_then(|ci| ds_br.cells.get(ci))
+                            .map(|c| input.geo.cell_center_lat_lon(c.column, c.row))
+                            .unwrap_or((tail_lat, tail_lon));
+                        (
+                            Some(reach_ids[ds_idx].clone()),
+                            Some(clat),
+                            Some(clon),
+                            Some(format!("Confluence with {ds_name}")),
+                        )
+                    }
+                    _ => (None, None, None, None),
+                };
+
+            let rain_sample_points = sample_reach_rain_points(br, &input.geo, max_samples);
+
+            // Attach snapped gauges ordered downstream along the reach.
+            let mut branch_gauges: Vec<BasinFlowGauge> = gauge_matches
+                .iter()
+                .filter(|m| m.branch_index == Some(b_idx) && m.quality != MatchQuality::Unmatched)
+                .filter_map(|m| {
+                    let g = gauge_by_id.get(m.gauge_id.as_str())?;
+                    let c_idx = m.cell_index?;
+                    let cell = br.cells.get(c_idx)?;
+                    let (glat, glon) = input.geo.cell_center_lat_lon(cell.column, cell.row);
+                    let dist_from_head = ((cell.distance_from_headwater_m
+                        - first.distance_from_headwater_m)
+                        .max(0.0))
+                        / 1000.0;
+                    Some(BasinFlowGauge {
+                        station_id: g.id.clone(),
+                        name: g.name.clone(),
+                        lat: glat,
+                        lon: glon,
+                        dist_from_reach_head_km: round3(dist_from_head),
+                        snap_distance_km: round3(m.distance_m / 1000.0),
+                        match_quality: m.quality,
+                    })
+                })
+                .collect();
+            branch_gauges.sort_by(|a, b| {
+                a.dist_from_reach_head_km
+                    .total_cmp(&b.dist_from_reach_head_km)
+            });
+
+            let reach_name = input
+                .reach_names
+                .get(&br.id)
+                .cloned()
+                .unwrap_or_else(|| br.id.clone());
+
+            reaches.push(BasinFlowReach {
+                reach_id: reach_ids[b_idx].clone(),
+                basin_id: input.basin_id.clone(),
+                name: reach_name,
+                strahler_order: br.strahler_order,
+                downstream_reach_id,
+                confluence_lat: confluence_lat.map(round5),
+                confluence_lon: confluence_lon.map(round5),
+                confluence_label,
+                dem_d8_distance_km: round3(dist_km),
+                head_elev_m: round2(head_elev_m),
+                tail_elev_m: round2(tail_elev_m),
+                mean_slope: (mean_slope * 1.0e6).round() / 1.0e6,
+                local_area_km2: round2(local_area_km2),
+                upstream_area_km2: round2(upstream_area_km2),
+                regulated_by_dam: dam_flags[b_idx],
+                tidal_backwater_zone: tail_elev_m <= input.tidal_elev_threshold_m,
+                rain_sample_points,
+                gauges: branch_gauges,
+                travel_window_h: None,
+            });
+        }
+
+        if basin_bbox.south.is_finite() {
+            basins.push(BasinFlowBasin {
+                basin_id: input.basin_id.clone(),
+                name: input.basin_name.clone(),
+                outlet_lat: round5(outlet_lat),
+                outlet_lon: round5(outlet_lon),
+                area_km2: round2(basin_area_km2),
+                bbox: [
+                    round5(basin_bbox.west),
+                    round5(basin_bbox.south),
+                    round5(basin_bbox.east),
+                    round5(basin_bbox.north),
+                ],
+            });
+        }
+    }
+
+    if !coverage_bbox.south.is_finite() {
+        coverage_bbox = CoverageBbox {
+            south: 0.0,
+            west: 0.0,
+            north: 0.0,
+            east: 0.0,
+        };
+    }
+
+    // 6. Finalize tile_index with watershed-divide distance and nearest cross-basin alternative.
+    let tile_centroids: BTreeMap<String, Vec<(String, String, f64, f64, usize)>> = raw_tiles
+        .into_iter()
+        .map(|(tk, map)| {
+            let mut list: Vec<(String, String, f64, f64, usize)> = map
+                .into_iter()
+                .map(|((rid, bid), (slat, slon, cnt))| {
+                    (rid, bid, slat / cnt as f64, slon / cnt as f64, cnt)
+                })
+                .collect();
+            // Sort by descending cell count (dominant reach first), deterministic tie-break.
+            list.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| a.0.cmp(&b.0)));
+            (tk, list)
+        })
+        .collect();
+
+    let mut tile_index: BTreeMap<String, Vec<TileReachEntry>> = BTreeMap::new();
+    for (tk, entries) in &tile_centroids {
+        let Some((ti, tj)) = parse_tile_key(tk) else {
+            continue;
+        };
+        let mut out_entries = Vec::with_capacity(entries.len());
+        for (rid, bid, rlat, rlon, _) in entries {
+            let mut best_alt: Option<(f64, String, String)> = None;
+            for di in -1..=1 {
+                for dj in -1..=1 {
+                    let nkey = format!("{}_{}", ti + di, tj + dj);
+                    let Some(neighbors) = tile_centroids.get(&nkey) else {
+                        continue;
+                    };
+                    for (n_rid, n_bid, n_lat, n_lon, _) in neighbors {
+                        if n_bid == bid {
+                            continue;
+                        }
+                        let d_km = haversine_km(*rlat, *rlon, *n_lat, *n_lon);
+                        if d_km <= 10.0 {
+                            let replace = match &best_alt {
+                                None => true,
+                                Some((best_d, _, _)) => d_km < *best_d,
+                            };
+                            if replace {
+                                best_alt = Some((d_km, n_rid.clone(), n_bid.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            let (divide_distance_km, alt_reach_id, alt_basin_id) = match best_alt {
+                Some((d, ar, ab)) => (Some(round3(d)), Some(ar), Some(ab)),
+                None => (None, None, None),
+            };
+            out_entries.push(TileReachEntry {
+                reach_id: rid.clone(),
+                basin_id: bid.clone(),
+                rep_lat: round5(*rlat),
+                rep_lon: round5(*rlon),
+                divide_distance_km,
+                alt_reach_id,
+                alt_basin_id,
+            });
+        }
+        tile_index.insert(tk.clone(), out_entries);
+    }
+
+    BasinFlowGraph {
+        schema_version: BASIN_FLOW_GRAPH_SCHEMA_VERSION.to_owned(),
+        generated_utc: cfg.generated_utc.clone(),
+        dem_source: cfg.dem_source.clone(),
+        dem_resolution_m: cfg.dem_resolution_m,
+        coverage_bbox,
+        tile_deg,
+        basins,
+        reaches,
+        tile_index,
+    }
+}
+
+/// Snap result for a `(lat, lon)` or `station_id` query against [`BasinFlowIndex`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BasinSnapResult {
+    pub basin_id: String,
+    pub basin_name: String,
+    pub reach_id: String,
+    pub reach_name: String,
+    pub snap_distance_km: f64,
+    pub divide_distance_km: Option<f64>,
+    pub near_divide: bool,
+    pub alternative_basin_id: Option<String>,
+    pub alternative_basin_name: Option<String>,
+    pub alternative_reach_id: Option<String>,
+    pub alternative_reach_name: Option<String>,
+}
+
+/// One node in a traced downstream river chain.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DownstreamChainNode {
+    pub order: usize,
+    pub reach_id: String,
+    pub river_name: String,
+    pub cumulative_dem_d8_km: f64,
+    pub mean_slope: f64,
+    pub regulated_by_dam: bool,
+    pub tidal_backwater_zone: bool,
+    pub confluence_label: Option<String>,
+    pub gauges: Vec<BasinFlowGauge>,
+    pub hydraulic_travel_window_h: Option<HydraulicTravelWindow>,
+}
+
+/// Complete trace output returned by [`BasinFlowIndex`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DownstreamTraceResult {
+    pub snap: BasinSnapResult,
+    pub upstream_area_km2: f64,
+    pub upstream_rain_samples: Vec<[f64; 3]>,
+    pub downstream_chain: Vec<DownstreamChainNode>,
+    pub constraints: Vec<String>,
+}
+
+/// Fast in-memory query index built once from [`BasinFlowGraph`] and cached in `ApiState`.
+#[derive(Debug, Clone)]
+pub struct BasinFlowIndex {
+    graph: BasinFlowGraph,
+    basin_by_id: HashMap<String, usize>,
+    reach_by_id: HashMap<String, usize>,
+    upstream_reaches: HashMap<String, Vec<usize>>,
+    station_to_reach: HashMap<String, (usize, usize)>,
+}
+
+impl BasinFlowIndex {
+    pub fn from_graph(graph: BasinFlowGraph) -> Self {
+        let mut basin_by_id = HashMap::with_capacity(graph.basins.len());
+        for (i, b) in graph.basins.iter().enumerate() {
+            basin_by_id.insert(b.basin_id.clone(), i);
+        }
+        let mut reach_by_id = HashMap::with_capacity(graph.reaches.len());
+        let mut upstream_reaches: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut station_to_reach = HashMap::new();
+        for (i, r) in graph.reaches.iter().enumerate() {
+            reach_by_id.insert(r.reach_id.clone(), i);
+            if let Some(ds) = &r.downstream_reach_id {
+                upstream_reaches.entry(ds.clone()).or_default().push(i);
+            }
+            for (gi, g) in r.gauges.iter().enumerate() {
+                station_to_reach.insert(g.station_id.clone(), (i, gi));
+            }
+        }
+        Self {
+            graph,
+            basin_by_id,
+            reach_by_id,
+            upstream_reaches,
+            station_to_reach,
+        }
+    }
+
+    pub fn graph(&self) -> &BasinFlowGraph {
+        &self.graph
+    }
+
+    /// Traces downstream from a WGS84 `(lat, lon)` coordinate. Returns `None` outside coverage.
+    pub fn trace_from_lat_lon(
+        &self,
+        lat: f64,
+        lon: f64,
+        max_nodes: usize,
+    ) -> Option<DownstreamTraceResult> {
+        if !self.graph.coverage_bbox.contains(lat, lon) {
+            return None;
+        }
+        let ti = (lat / self.graph.tile_deg).floor() as i64;
+        let tj = (lon / self.graph.tile_deg).floor() as i64;
+
+        let mut best: Option<(f64, &TileReachEntry)> = None;
+        for di in -1..=1 {
+            for dj in -1..=1 {
+                let key = format!("{}_{}", ti + di, tj + dj);
+                let Some(entries) = self.graph.tile_index.get(&key) else {
+                    continue;
+                };
+                for e in entries {
+                    let d = haversine_km(lat, lon, e.rep_lat, e.rep_lon);
+                    let replace = match best {
+                        None => true,
+                        Some((best_d, _)) => d < best_d,
+                    };
+                    if replace {
+                        best = Some((d, e));
+                    }
+                }
+            }
+        }
+
+        let (snap_dist_km, entry) = best?;
+        let start_idx = *self.reach_by_id.get(&entry.reach_id)?;
+        let start_reach = &self.graph.reaches[start_idx];
+        let basin_name = self.basin_name(&start_reach.basin_id);
+        let near_divide = entry
+            .divide_distance_km
+            .is_some_and(|d| d < NEAR_DIVIDE_THRESHOLD_KM);
+        let alt_basin_name = entry
+            .alt_basin_id
+            .as_deref()
+            .map(|id| self.basin_name(id));
+        let alt_reach_name = entry
+            .alt_reach_id
+            .as_deref()
+            .and_then(|id| self.reach_by_id.get(id))
+            .map(|&idx| self.graph.reaches[idx].name.clone());
+
+        let snap = BasinSnapResult {
+            basin_id: start_reach.basin_id.clone(),
+            basin_name,
+            reach_id: start_reach.reach_id.clone(),
+            reach_name: start_reach.name.clone(),
+            snap_distance_km: round3(snap_dist_km),
+            divide_distance_km: entry.divide_distance_km,
+            near_divide,
+            alternative_basin_id: entry.alt_basin_id.clone(),
+            alternative_basin_name: alt_basin_name,
+            alternative_reach_id: entry.alt_reach_id.clone(),
+            alternative_reach_name: alt_reach_name,
+        };
+
+        Some(self.build_trace(start_idx, snap, max_nodes))
+    }
+
+    /// Traces downstream from a pre-snapped `station_id`. Returns `None` if unknown.
+    pub fn trace_from_station_id(
+        &self,
+        station_id: &str,
+        max_nodes: usize,
+    ) -> Option<DownstreamTraceResult> {
+        let &(reach_idx, gauge_idx) = self.station_to_reach.get(station_id)?;
+        let reach = &self.graph.reaches[reach_idx];
+        let gauge = &reach.gauges[gauge_idx];
+        let snap = BasinSnapResult {
+            basin_id: reach.basin_id.clone(),
+            basin_name: self.basin_name(&reach.basin_id),
+            reach_id: reach.reach_id.clone(),
+            reach_name: reach.name.clone(),
+            snap_distance_km: gauge.snap_distance_km,
+            divide_distance_km: None,
+            near_divide: false,
+            alternative_basin_id: None,
+            alternative_basin_name: None,
+            alternative_reach_id: None,
+            alternative_reach_name: None,
+        };
+        Some(self.build_trace(reach_idx, snap, max_nodes))
+    }
+
+    /// Aggregates area-weighted rainfall sample points across `reach_id` and all upstream reaches.
+    pub fn upstream_rain_sample_points(&self, start_reach_idx: usize) -> Vec<[f64; 3]> {
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(start_reach_idx);
+        queue.push_back(start_reach_idx);
+
+        let mut weighted_pts: Vec<[f64; 3]> = Vec::new();
+        let mut total_w = 0.0f64;
+
+        while let Some(idx) = queue.pop_front() {
+            let r = &self.graph.reaches[idx];
+            let area_w = r.local_area_km2.max(1.0);
+            for &[lat, lon, w] in &r.rain_sample_points {
+                let aw = area_w * w.max(0.0);
+                if aw > 0.0 {
+                    weighted_pts.push([lat, lon, aw]);
+                    total_w += aw;
+                }
+            }
+            if let Some(parents) = self.upstream_reaches.get(&r.reach_id) {
+                for &p in parents {
+                    if visited.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+
+        if total_w > 0.0 {
+            for pt in &mut weighted_pts {
+                pt[2] /= total_w;
+            }
+        }
+        weighted_pts
+    }
+
+    fn build_trace(
+        &self,
+        start_idx: usize,
+        snap: BasinSnapResult,
+        max_nodes: usize,
+    ) -> DownstreamTraceResult {
+        let cap = max_nodes.clamp(1, 40);
+        let mut chain = Vec::new();
+        let mut visited = HashSet::new();
+        let mut cur = Some(start_idx);
+        let mut cum_km = 0.0f64;
+        let mut any_dam = false;
+        let mut any_tidal = false;
+
+        while let Some(idx) = cur {
+            if chain.len() >= cap || !visited.insert(idx) {
+                break;
+            }
+            let r = &self.graph.reaches[idx];
+            any_dam |= r.regulated_by_dam;
+            any_tidal |= r.tidal_backwater_zone;
+            chain.push(DownstreamChainNode {
+                order: chain.len() + 1,
+                reach_id: r.reach_id.clone(),
+                river_name: r.name.clone(),
+                cumulative_dem_d8_km: round3(cum_km),
+                mean_slope: r.mean_slope,
+                regulated_by_dam: r.regulated_by_dam,
+                tidal_backwater_zone: r.tidal_backwater_zone,
+                confluence_label: r.confluence_label.clone(),
+                gauges: r.gauges.clone(),
+                hydraulic_travel_window_h: if r.regulated_by_dam || r.tidal_backwater_zone {
+                    None
+                } else {
+                    r.travel_window_h.clone()
+                },
+            });
+            cum_km += r.dem_d8_distance_km;
+            cur = r
+                .downstream_reach_id
+                .as_deref()
+                .and_then(|id| self.reach_by_id.get(id).copied());
+        }
+
+        let mut constraints = Vec::new();
+        if snap.near_divide {
+            constraints.push("near_watershed_divide".to_owned());
+        }
+        if any_dam {
+            constraints.push("regulated_by_dam".to_owned());
+        }
+        if any_tidal {
+            constraints.push("tidal_backwater_zone".to_owned());
+        }
+        constraints.push("overbank_slowing_unmodeled".to_owned());
+
+        let upstream_area_km2 = self.graph.reaches[start_idx].upstream_area_km2;
+        let upstream_rain_samples = self.upstream_rain_sample_points(start_idx);
+
+        DownstreamTraceResult {
+            snap,
+            upstream_area_km2,
+            upstream_rain_samples,
+            downstream_chain: chain,
+            constraints,
+        }
+    }
+
+    fn basin_name(&self, basin_id: &str) -> String {
+        self.basin_by_id
+            .get(basin_id)
+            .map(|&i| self.graph.basins[i].name.clone())
+            .unwrap_or_else(|| basin_id.to_owned())
+    }
+}
+
+fn sample_reach_rain_points(
+    br: &crate::reach_extract::ExtractedBranch,
+    geo: &GridGeoTransform,
+    max_samples: usize,
+) -> Vec<[f64; 3]> {
+    let n = br.cells.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let k = max_samples.min(n).max(1);
+    let mut out = Vec::with_capacity(k);
+    let w = 1.0 / k as f64;
+    for i in 0..k {
+        let idx = if k == 1 {
+            n / 2
+        } else {
+            (i * (n - 1)) / (k - 1)
+        };
+        let c = &br.cells[idx];
+        let (lat, lon) = geo.cell_center_lat_lon(c.column, c.row);
+        out.push([round5(lat), round5(lon), round4(w)]);
+    }
+    // Normalize exact sum to 1.0 after rounding.
+    let sum_w: f64 = out.iter().map(|p| p[2]).sum();
+    if sum_w > 0.0 {
+        let last = out.len() - 1;
+        let prev_sum: f64 = out[..last].iter().map(|p| p[2]).sum();
+        out[last][2] = round4((1.0 - prev_sum).max(0.0));
+    }
+    out
+}
+
+fn tile_key(lat: f64, lon: f64, tile_deg: f64) -> String {
+    let ti = (lat / tile_deg).floor() as i64;
+    let tj = (lon / tile_deg).floor() as i64;
+    format!("{ti}_{tj}")
+}
+
+fn parse_tile_key(key: &str) -> Option<(i64, i64)> {
+    let (a, b) = key.split_once('_')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const EARTH_R_KM: f64 = 6371.0;
+    let p1 = lat1.to_radians();
+    let p2 = lat2.to_radians();
+    let dp = (lat2 - lat1).to_radians();
+    let dl = (lon2 - lon1).to_radians();
+    let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * EARTH_R_KM * a.sqrt().min(1.0).asin()
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
+fn round5(v: f64) -> f64 {
+    (v * 100000.0).round() / 100000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use arus_domain::{GridSpec, SpatialReference};
+
+    use super::*;
+    use crate::reach_extract::{HydraulicGeometryConfig, extract_river_network};
+
+    fn make_y_basin() -> (TerrainGrid, ExtractedRiverNetwork, GridGeoTransform) {
+        let cols = 12;
+        let rows = 9;
+        let mut cells = vec![None; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let d = if c < 6 {
+                    ((r as f64 - 2.0).abs()).min((r as f64 - 6.0).abs())
+                } else {
+                    (r as f64 - 4.0).abs()
+                };
+                // Slopes down to 1.5 m at the outlet so outlet triggers tidal_backwater_zone.
+                let z = (30.0 - 2.5 * c as f64 + 3.0 * d).max(1.5);
+                cells[r * cols + c] = Some(z);
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: cols,
+                rows,
+                dx_m: 1_000.0,
+                dy_m: 1_000.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "y-basin",
+            cells,
+        )
+        .unwrap();
+        let cfg = HydraulicGeometryConfig {
+            min_drainage_area_km2: 10.0,
+            ..HydraulicGeometryConfig::default()
+        };
+        let net = extract_river_network(&terrain, &cfg).unwrap();
+        let geo = GridGeoTransform {
+            west_lon: 101.8,
+            north_lat: 5.0,
+            dlon_deg: 0.01,
+            dlat_deg: 0.01,
+        };
+        (terrain, net, geo)
+    }
+
+    #[test]
+    fn builds_graph_traces_downstream_propagates_dams_and_roundtrips_json() {
+        let (terrain, net, geo) = make_y_basin();
+        let first_branch_id = net.branches[0].id.clone();
+        let mut dam_ids = HashSet::new();
+        dam_ids.insert(first_branch_id.clone());
+        let mut names = HashMap::new();
+        names.insert(first_branch_id.clone(), "North Tributary".to_owned());
+
+        let gauges = vec![GaugeDescriptor {
+            id: "STN-001".to_owned(),
+            name: "Lower Trunk Gauge".to_owned(),
+            x_m: 9_500.0,
+            y_m: 4_500.0,
+            reference_elevation_m: Some(7.5),
+            expected_area_km2: Some(85.0),
+            catchment_id: Some("basin-a".to_owned()),
+        }];
+
+        let input = BasinExtractionInput {
+            basin_id: "basin-a".to_owned(),
+            basin_name: "River Alpha".to_owned(),
+            network: &net,
+            terrain: &terrain,
+            geo,
+            catchment_mask: None,
+            gauges: &gauges,
+            gauge_overrides: &[],
+            max_gauge_snap_m: 5_000.0,
+            reach_names: &names,
+            dam_branch_ids: &dam_ids,
+            tidal_elev_threshold_m: DEFAULT_TIDAL_ELEV_THRESHOLD_M,
+        };
+
+        let graph = build_basin_flow_graph(
+            &[input],
+            &BasinFlowGraphBuildConfig {
+                generated_utc: "2026-12-06T12:00:00Z".to_owned(),
+                dem_source: "FABDEM-30m".to_owned(),
+                dem_resolution_m: 30,
+                ..BasinFlowGraphBuildConfig::default()
+            },
+        );
+
+        assert_eq!(graph.schema_version, BASIN_FLOW_GRAPH_SCHEMA_VERSION);
+        assert_eq!(graph.basins.len(), 1);
+        assert!(graph.reaches.len() >= 3);
+
+        // JSON round-trip preserves structure cleanly.
+        let json = serde_json::to_string(&graph).unwrap();
+        let parsed: BasinFlowGraph = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.reaches.len(), graph.reaches.len());
+
+        let index = BasinFlowIndex::from_graph(parsed);
+
+        // Trace from station_id works and includes upstream rain weights summing to 1.0.
+        let stn_trace = index
+            .trace_from_station_id("STN-001", 25)
+            .expect("station trace");
+        assert_eq!(stn_trace.snap.basin_id, "basin-a");
+        assert!(!stn_trace.downstream_chain.is_empty());
+        assert!(stn_trace.constraints.iter().any(|c| c == "regulated_by_dam"));
+        assert!(
+            stn_trace
+                .constraints
+                .iter()
+                .any(|c| c == "tidal_backwater_zone")
+        );
+        let w_sum: f64 = stn_trace.upstream_rain_samples.iter().map(|p| p[2]).sum();
+        assert!((w_sum - 1.0).abs() < 1e-3, "rain weights sum={w_sum}");
+
+        // Out-of-coverage coordinate returns None.
+        assert!(index.trace_from_lat_lon(35.0, 139.0, 25).is_none());
+    }
+
+    #[test]
+    fn flags_near_divide_between_adjacent_basins() {
+        let (terrain_a, net_a, geo_a) = make_y_basin();
+        let (terrain_b, net_b, _) = make_y_basin();
+        // Place Basin B directly adjacent to the south edge of Basin A (sharing a divide).
+        let geo_b = GridGeoTransform {
+            west_lon: geo_a.west_lon,
+            north_lat: geo_a.north_lat - 9.0 * geo_a.dlat_deg,
+            dlon_deg: geo_a.dlon_deg,
+            dlat_deg: geo_a.dlat_deg,
+        };
+        let empty_names = HashMap::new();
+        let empty_dams = HashSet::new();
+        let inputs = [
+            BasinExtractionInput {
+                basin_id: "basin-north".to_owned(),
+                basin_name: "North Basin".to_owned(),
+                network: &net_a,
+                terrain: &terrain_a,
+                geo: geo_a,
+                catchment_mask: None,
+                gauges: &[],
+                gauge_overrides: &[],
+                max_gauge_snap_m: 2_000.0,
+                reach_names: &empty_names,
+                dam_branch_ids: &empty_dams,
+                tidal_elev_threshold_m: DEFAULT_TIDAL_ELEV_THRESHOLD_M,
+            },
+            BasinExtractionInput {
+                basin_id: "basin-south".to_owned(),
+                basin_name: "South Basin".to_owned(),
+                network: &net_b,
+                terrain: &terrain_b,
+                geo: geo_b,
+                catchment_mask: None,
+                gauges: &[],
+                gauge_overrides: &[],
+                max_gauge_snap_m: 2_000.0,
+                reach_names: &empty_names,
+                dam_branch_ids: &empty_dams,
+                tidal_elev_threshold_m: DEFAULT_TIDAL_ELEV_THRESHOLD_M,
+            },
+        ];
+
+        let graph = build_basin_flow_graph(
+            &inputs,
+            &BasinFlowGraphBuildConfig {
+                tile_deg: 0.02,
+                ..BasinFlowGraphBuildConfig::default()
+            },
+        );
+        let index = BasinFlowIndex::from_graph(graph);
+
+        // Query right along the shared divide (lat = 4.91).
+        let trace = index
+            .trace_from_lat_lon(4.912, 101.85, 25)
+            .expect("divide trace");
+        assert!(trace.snap.near_divide, "expected near_divide=true");
+        assert!(trace.snap.alternative_basin_id.is_some());
+        assert!(
+            trace
+                .constraints
+                .iter()
+                .any(|c| c == "near_watershed_divide")
+        );
+    }
+}

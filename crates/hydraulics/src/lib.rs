@@ -4,6 +4,7 @@
 //! checked capabilities, CPU `F64` execution, exact binary checkpoints, coupled
 //! surface-channel execution, manifest-driven specs, and demonstrations.
 
+pub mod basin_flow_graph;
 pub mod capabilities;
 pub mod codec;
 pub mod coupled;
@@ -28,6 +29,13 @@ pub mod surface;
 pub mod surface_f32;
 pub mod watershed_catalog;
 
+pub use basin_flow_graph::{
+    BASIN_FLOW_GRAPH_SCHEMA_VERSION, BasinExtractionInput, BasinFlowBasin, BasinFlowGauge,
+    BasinFlowGraph, BasinFlowGraphBuildConfig, BasinFlowIndex, BasinFlowReach, BasinSnapResult,
+    CoverageBbox, DEFAULT_TIDAL_ELEV_THRESHOLD_M, DEFAULT_TILE_DEG, DownstreamChainNode,
+    DownstreamTraceResult, GridGeoTransform, HydraulicTravelWindow, NEAR_DIVIDE_THRESHOLD_KM,
+    TileReachEntry, build_basin_flow_graph,
+};
 pub use capabilities::{all_component_capabilities, check_surface_admission, surface_capabilities};
 pub use codec::{decode_snapshot, encode_snapshot, package_from_bytes};
 pub use coupled::{
@@ -61,8 +69,9 @@ pub use pools::{
     StructureLawSpec, StructureTransferSummary,
 };
 pub use gauge_match::{
-    GaugeDescriptor, GaugeMatch, GaugeStageEvaluation, MatchQuality, evaluate_gauge_stage,
-    match_gauges_to_catchment_network, match_gauges_to_network,
+    GaugeDescriptor, GaugeMatch, GaugeSnapOverride, GaugeStageEvaluation, MatchQuality,
+    apply_gauge_snap_overrides, evaluate_gauge_stage, match_gauges_to_catchment_network,
+    match_gauges_to_network,
 };
 pub use hand::{
     HandGrid, compute_hand_grid, project_overbank_to_hand, project_overbank_to_hand_connected,
