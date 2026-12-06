@@ -88,6 +88,11 @@ pub struct RiverNetworkSpec {
     /// before stepping. Leave empty on forecast horizons for strictly open-loop physics.
     #[serde(default)]
     pub initial_stage_anchors: Vec<BranchStageAnchor>,
+    /// Optional local Highest Astronomical Tide (HAT) crest in metres MSL for coastal bank
+    /// elevation flooring. Required when stepping short (e.g. 1-hour) slices at low tide so
+    /// daily tidal elevation is never misclassified as overbank flooding.
+    #[serde(default)]
+    pub coastal_hat_m: Option<f64>,
 }
 
 /// Observed initial water-surface elevation anchor at one network node for `t = 0` assimilation.
@@ -830,11 +835,17 @@ pub fn run_river_network_cancellable(
                 .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))))
         })
         .unwrap_or(spec.downstream_stage_m);
-    let local_hat_m = if max_outlet_stage_m.is_finite() {
-        (max_outlet_stage_m + 0.15).max(0.5)
-    } else {
-        0.5
-    };
+    let local_hat_m = spec
+        .coastal_hat_m
+        .filter(|v| v.is_finite())
+        .map(|v| v.max(0.5))
+        .unwrap_or_else(|| {
+            if max_outlet_stage_m.is_finite() {
+                (max_outlet_stage_m + 0.15).max(0.5)
+            } else {
+                0.5
+            }
+        });
     let mut surface_frames: Vec<SurfaceFrameSnapshot> = Vec::new();
     let frame_stride = spec.surface_frame_stride_steps.filter(|&s| s >= 1);
     let capture_surface_frame = |t_s: f64,
@@ -1607,6 +1618,7 @@ mod tests {
             surface_frame_stride_steps: Some(2),
             run_surface_rain_m_per_s: None,
             initial_stage_anchors: Vec::new(),
+            coastal_hat_m: None,
         };
 
         let report = run_river_network(&spec).expect("multi-branch network run succeeds");
@@ -1787,6 +1799,7 @@ mod tests {
             surface_frame_stride_steps: None,
             run_surface_rain_m_per_s: None,
             initial_stage_anchors: Vec::new(),
+            coastal_hat_m: None,
         };
 
         // Pre-set cancellation flag aborts immediately before executing any steps.
@@ -1941,6 +1954,7 @@ mod tests {
             surface_frame_stride_steps: None,
             run_surface_rain_m_per_s: None,
             initial_stage_anchors: Vec::new(),
+            coastal_hat_m: None,
         };
 
         let report = run_river_network(&spec).expect("2-way backwater junction run succeeds");
