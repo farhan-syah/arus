@@ -875,7 +875,7 @@ pub fn run_river_network_cancellable(
                     };
                     let bank_elev_m = (c.bed_elevation_m + bankfull_d)
                         .max(branch.cells[ci].floodplain_elevation_m)
-                        .max(2.4);
+                        .max(2.85);
                     let stage_m = c.bed_elevation_m + cs.depth_m;
                     let over = (stage_m - bank_elev_m).max(0.0) as f32;
                     if over >= 0.05 {
