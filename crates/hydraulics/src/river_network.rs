@@ -1051,9 +1051,12 @@ pub fn run_river_network_cancellable(
                         })?
                         .next;
                 }
-                let cur_out = reach.ledger().boundary_out_m3;
-                let dv_out = (cur_out - prev_boundary_out[b_idx]).max(0.0);
-                prev_boundary_out[b_idx] = cur_out;
+                let led = reach.ledger();
+                let cur_net_out = led.boundary_out_m3 - led.boundary_in_m3;
+                let dv_out = (cur_net_out - prev_boundary_out[b_idx]).max(0.0);
+                if cur_net_out > prev_boundary_out[b_idx] {
+                    prev_boundary_out[b_idx] = cur_net_out;
+                }
                 if let (Some(parent_b), Some(conf_c)) =
                     (branch.downstream_branch, branch.confluence_cell)
                 {
@@ -1143,13 +1146,15 @@ pub fn run_river_network_cancellable(
                     let BranchSlot::Coupled { reach_id } = &slots[b_idx] else {
                         continue;
                     };
-                    let cur_out = batch
+                    let led = batch
                         .reach(reach_id)
                         .ok_or_else(|| ModelError::Engine("missing coupled reach".to_owned()))?
-                        .ledger()
-                        .boundary_out_m3;
-                    let dv_out = (cur_out - prev_boundary_out[b_idx]).max(0.0);
-                    prev_boundary_out[b_idx] = cur_out;
+                        .ledger();
+                    let cur_net_out = led.boundary_out_m3 - led.boundary_in_m3;
+                    let dv_out = (cur_net_out - prev_boundary_out[b_idx]).max(0.0);
+                    if cur_net_out > prev_boundary_out[b_idx] {
+                        prev_boundary_out[b_idx] = cur_net_out;
+                    }
                     if let (Some(parent_b), Some(conf_c)) =
                         (branch.downstream_branch, branch.confluence_cell)
                     {
