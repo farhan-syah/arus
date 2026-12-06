@@ -1088,10 +1088,49 @@ pub fn extract_river_network(
         }
     }
 
-    // 2) Cross-junction confluence continuity for width and bed elevation.
+    // 1b) Apply valley-consistent bankfull floor BEFORE cross-junction continuity so junction propagation
+    //     sees the true incised bankfull depth on every tributary and mainstem cell.
+    for br in &mut branches {
+        for cell in &mut br.cells {
+            cell.spec.bed_elevation_m = cell.spec.bed_elevation_m.max(-15.0);
+            let valley_bf = (cell.floodplain_elevation_m - cell.spec.bed_elevation_m).max(1.2);
+            if cell.bankfull_depth_m < valley_bf {
+                cell.bankfull_depth_m = valley_bf.min(12.0);
+            }
+        }
+    }
+
+    // 2) Fixed-point cross-junction & intra-branch confluence continuity for width, bankfull depth, and bed elevation.
     let n_br = branches.len();
     for _ in 0..n_br.min(32) {
         let mut changed = false;
+        for br in &mut branches {
+            for cell in &mut br.cells {
+                cell.spec.bed_elevation_m = cell.spec.bed_elevation_m.max(-15.0);
+                let valley_bf = (cell.floodplain_elevation_m - cell.spec.bed_elevation_m).max(1.2);
+                if cell.bankfull_depth_m < valley_bf {
+                    let next_bf = valley_bf.min(12.0);
+                    if next_bf > cell.bankfull_depth_m + 1e-6 {
+                        cell.bankfull_depth_m = next_bf;
+                        changed = true;
+                    }
+                }
+            }
+            let n = br.cells.len();
+            for i in 1..n {
+                if br.cells[i].bankfull_depth_m < br.cells[i - 1].bankfull_depth_m - 1e-6 {
+                    br.cells[i].bankfull_depth_m = br.cells[i - 1].bankfull_depth_m;
+                    changed = true;
+                }
+            }
+            if n >= 2 {
+                let min_head_bf = br.cells[1].bankfull_depth_m.min(12.0);
+                if br.cells[0].bankfull_depth_m < min_head_bf - 1e-6 {
+                    br.cells[0].bankfull_depth_m = min_head_bf;
+                    changed = true;
+                }
+            }
+        }
         for b_idx in 0..n_br {
             let (Some(ds_idx), Some(ci)) = (
                 branches[b_idx].downstream_branch,
@@ -1117,7 +1156,7 @@ pub fn extract_river_network(
                 }
                 changed = true;
             }
-            if ds_cells[ci].bankfull_depth_m < trib_bf {
+            if ds_cells[ci].bankfull_depth_m < trib_bf - 1e-6 {
                 ds_cells[ci].bankfull_depth_m = trib_bf.min(12.0);
                 for k in (ci + 1)..ds_cells.len() {
                     if ds_cells[k].bankfull_depth_m < ds_cells[k - 1].bankfull_depth_m {
@@ -1144,30 +1183,10 @@ pub fn extract_river_network(
         }
     }
 
-    // 3) Recompute valley-consistent bankfull_depth_m, enforce monotonic downstream & no-pinch
-    //    confluence continuity, plus width-consistent conductance and safe maximum_depth_m.
+    // 3) Recompute width-consistent conductance and safe maximum_depth_m.
     for br in &mut branches {
         for cell in &mut br.cells {
             cell.spec.bed_elevation_m = cell.spec.bed_elevation_m.max(-15.0);
-            let valley_bf = (cell.floodplain_elevation_m - cell.spec.bed_elevation_m).max(1.2);
-            if cell.bankfull_depth_m < valley_bf {
-                cell.bankfull_depth_m = valley_bf.min(12.0);
-            }
-        }
-        // Prevent single-cell bankfull pinches (e.g. coarse confluence cell dipping 2x below neighbors)
-        let n = br.cells.len();
-        for i in 1..n {
-            if br.cells[i].bankfull_depth_m < br.cells[i - 1].bankfull_depth_m {
-                br.cells[i].bankfull_depth_m = br.cells[i - 1].bankfull_depth_m;
-            }
-        }
-        if n >= 2 {
-            let min_head_bf = (br.cells[1].bankfull_depth_m * 0.85).min(12.0);
-            if br.cells[0].bankfull_depth_m < min_head_bf {
-                br.cells[0].bankfull_depth_m = min_head_bf;
-            }
-        }
-        for cell in &mut br.cells {
             cell.spec.conductance_m2_per_s = config.riverbed_k_m_per_s
                 * cell.spec.length_m
                 * cell.spec.width_m

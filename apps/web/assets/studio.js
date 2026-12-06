@@ -4220,9 +4220,9 @@ function buildRiverCrossSectionSvg({ wwName, nearGauge, riverXs = null, overbank
     const rainLift = Math.min((bf - normVal) * 0.45, Math.max(0, Number(rainMmHr) || 0) * 0.025);
     curVal = overbankM >= 0.05 ? bf + overbankM : Math.min(bf - 0.05, normVal + rainLift);
     unitSuffix = ' m';
-    if (overbankM >= 0.50) {
+    if (overbankM >= 0.05) {
       stLabel = 'Danger'; stColor = '#dc2626'; waterTopCol = 'rgba(239,68,68,0.72)'; waterBotCol = 'rgba(185,28,28,0.88)';
-    } else if (overbankM >= 0.15) {
+    } else if (curVal >= warnVal) {
       stLabel = 'Warning'; stColor = '#ea580c'; waterTopCol = 'rgba(249,115,22,0.68)'; waterBotCol = 'rgba(194,65,12,0.86)';
     } else if (curVal >= alertVal) {
       stLabel = 'Alert'; stColor = '#ca8a04'; waterTopCol = 'rgba(234,179,8,0.62)'; waterBotCol = 'rgba(161,98,7,0.84)';
@@ -4309,11 +4309,15 @@ function buildRiverCrossSectionSvg({ wwName, nearGauge, riverXs = null, overbank
   const frameMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : Date.now();
   const isNearNow = Math.abs(frameMs - Date.now()) <= 90 * 60_000;
   const pillPrefix = nearGauge ? (nearGauge._isFcstStage ? 'FCST' : (isNearNow ? 'NOW' : 'LIVE')) : 'EST';
-  const pillW = 96;
-  const pillY = Math.max(topY + 2, Math.min(bedY - 20, yCur - 19));
-  const rainTxt = `${obsRain !== null ? 'Obs ' : ''}Rain ${fmtRain(rainMmHr, 1)}`;
   const topDimY = Math.max(10, crestY - 11);
   const botDimY = bedY + 14;
+  const pillW = 96;
+  const rawPillY = Math.max(topY + 2, Math.min(bedY - 20, yCur - 19));
+  // Avoid overlapping the Top width label when water is near/above bankfull
+  const pillY = (hasRealXs && rawPillY < topDimY + 8)
+    ? Math.min(bedY - 20, Math.max(topDimY + 9, yCur + 5))
+    : rawPillY;
+  const rainTxt = `${obsRain !== null ? 'Obs ' : ''}Rain ${fmtRain(rainMmHr, 1)}`;
 
   return `
     <div class="sv-xs-head">

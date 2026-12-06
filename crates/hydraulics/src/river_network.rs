@@ -978,6 +978,28 @@ pub fn run_river_network_cancellable(
             );
             let target_s = step_idx as f64 * dt + (sub_idx + 1) as f64 * sub_dt;
 
+            // Snapshot current cell stages (WSE = z_bed + h) across all branches so tributary outlets
+            // couple hydraulically to their receiving mainstem stage (backwater WSE continuity).
+            let mut branch_stages: Vec<Vec<f64>> = Vec::with_capacity(nb);
+            for (bi, br) in spec.network.branches.iter().enumerate() {
+                let st_res = match &slots[bi] {
+                    BranchSlot::Standalone(r) => r.state(),
+                    BranchSlot::Coupled { reach_id } => coupled_batch
+                        .as_ref()
+                        .and_then(|b| b.reach(reach_id))
+                        .ok_or_else(|| ModelError::Engine("missing coupled reach".to_owned()))?
+                        .state(),
+                }
+                .map_err(|e| ModelError::Engine(e.to_string()))?;
+                let mut stages = Vec::with_capacity(br.cells.len());
+                for (ci, ec) in br.cells.iter().enumerate() {
+                    let bed = ec.spec.bed_elevation_m;
+                    let st_m = st_res.get(ci).and_then(|s| s.stage_m).unwrap_or(bed);
+                    stages.push(st_m);
+                }
+                branch_stages.push(stages);
+            }
+
             // 3a. Standalone headwater branches in topological order
             for (b_idx, branch) in spec.network.branches.iter().enumerate() {
                 check_cancelled(cancel)?;
@@ -1020,10 +1042,19 @@ pub fn run_river_network_cancellable(
                     });
                 }
                 let last_cell = &branch.cells[m - 1].spec;
-                let rd = if branch.downstream_branch.is_none() {
-                    (outlet_stage_m - last_cell.bed_elevation_m).max(0.1)
+                let rd = if let (Some(parent_b), Some(conf_c)) =
+                    (branch.downstream_branch, branch.confluence_cell)
+                {
+                    let parent_stage = branch_stages
+                        .get(parent_b)
+                        .and_then(|s| s.get(conf_c))
+                        .copied()
+                        .unwrap_or(last_cell.bed_elevation_m + last_cell.initial_depth_m);
+                    (parent_stage - last_cell.bed_elevation_m)
+                        .max(0.15)
+                        .min(last_cell.maximum_depth_m * 0.95)
                 } else {
-                    last_cell.initial_depth_m.max(0.25)
+                    (outlet_stage_m - last_cell.bed_elevation_m).max(0.1)
                 };
                 while reach.time() < target_s - 1e-3 {
                     check_cancelled(cancel)?;
@@ -1107,10 +1138,19 @@ pub fn run_river_network_cancellable(
                         });
                     }
                     let last_cell = &branch.cells[m - 1].spec;
-                    let rd = if branch.downstream_branch.is_none() {
-                        (outlet_stage_m - last_cell.bed_elevation_m).max(0.1)
+                    let rd = if let (Some(parent_b), Some(conf_c)) =
+                        (branch.downstream_branch, branch.confluence_cell)
+                    {
+                        let parent_stage = branch_stages
+                            .get(parent_b)
+                            .and_then(|s| s.get(conf_c))
+                            .copied()
+                            .unwrap_or(last_cell.bed_elevation_m + last_cell.initial_depth_m);
+                        (parent_stage - last_cell.bed_elevation_m)
+                            .max(0.15)
+                            .min(last_cell.maximum_depth_m * 0.95)
                     } else {
-                        last_cell.initial_depth_m.max(0.25)
+                        (outlet_stage_m - last_cell.bed_elevation_m).max(0.1)
                     };
                     reach_forcings.push(SurfaceChannelReachForcing {
                         reach_id: reach_id.clone(),
