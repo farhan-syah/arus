@@ -163,6 +163,11 @@ struct Ff1Spec {
     /// Mask open-sea cells (z <= 0.15 m connected to domain edge) out of land flood depth output.
     #[serde(default = "default_mask_ocean")]
     mask_ocean: bool,
+    /// Optional local coastal storm-surge crest elevation (m MSL) above astronomical HAT.
+    /// When `mask_ocean` is `true`, tailwater below this crest acts only as a downstream
+    /// backwater/outfall-head boundary; ocean inflow occurs only when tailwater exceeds it.
+    #[serde(default)]
+    coastal_surge_crest_m: Option<f32>,
     z_m: Vec<f32>,
     stops: Vec<RainStop>,
 }
@@ -1419,11 +1424,12 @@ fn solve_bates_local_inertial(spec: &Ff1Spec) -> Result<Ff1Output, String> {
                     let w_exit_frac = if is_channel[idx] { ch_f[idx] } else { 1.0 };
                     match tw_opt {
                         Some(tw) => {
-                            // On real coastal tiles (mask_ocean=true), normal daily astronomical tide (<= 2.35 m MSL)
-                            // acts strictly as a downstream backwater/outfall-head boundary (locking outflow & gravity
-                            // drainage when eta <= tw) and only injects ocean surge when tw > 2.35 m MSL.
+                            // On real coastal tiles (mask_ocean=true), normal daily astronomical tide
+                            // (<= local HAT crest) acts strictly as a downstream backwater/outfall-head
+                            // boundary and only injects ocean surge when tailwater exceeds the local HAT crest.
+                            let surge_crest = spec.coastal_surge_crest_m.unwrap_or(2.35);
                             let eff_crest = if spec.mask_ocean {
-                                eta.max(2.35)
+                                eta.max(surge_crest)
                             } else {
                                 eta
                             };
@@ -1839,6 +1845,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z,
             stops: vec![RainStop {
                 start_s: 0.0,
@@ -1889,6 +1896,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: vec![10.0; cols * rows],
             stops: vec![RainStop {
                 start_s: 0.0,
@@ -1928,6 +1936,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: vec![10.0; 256],
             stops: vec![RainStop {
                 start_s: 0.0,
@@ -2002,6 +2011,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: vec![1.4; cols * rows],
             stops: vec![], // Zero rain!
         };
@@ -2050,6 +2060,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z,
             stops: vec![],
         };
@@ -2126,6 +2137,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z,
             stops: vec![RainStop { start_s: 0.0, end_s: 600.0, rain_mm_hr: 100.0, corner_rain_mm_hr: None }],
         };
@@ -2174,6 +2186,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z.clone(),
             stops: vec![RainStop { start_s: 0.0, end_s: 900.0, rain_mm_hr: 300.0, corner_rain_mm_hr: None }],
         };
@@ -2237,6 +2250,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z,
             stops: vec![], // Zero rain — purely 1D->2D river spill + outfall-locked urban plain
         };
@@ -2280,6 +2294,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: true,
+            coastal_surge_crest_m: None,
             z_m: z,
             stops: vec![],
         };
@@ -2324,6 +2339,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: dyn_s1,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: vec![10.0; 100],
             stops: vec![RainStop { start_s: 3.5 * 86400.0, end_s: 3.5 * 86400.0 + 3600.0, rain_mm_hr: 45.0, corner_rain_mm_hr: None }],
         };
@@ -2373,6 +2389,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: true,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z,
             stops: vec![RainStop {
                 start_s: 0.0,
@@ -2435,6 +2452,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z.clone(),
             stops: vec![],
         };
@@ -2513,6 +2531,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z,
             stops: vec![],
         };
@@ -2604,6 +2623,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z,
             stops: vec![],
         };
@@ -2705,6 +2725,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z.clone(),
             stops: vec![],
         };
@@ -2811,6 +2832,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z,
             stops: vec![],
         };
@@ -2884,6 +2906,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z,
             stops: vec![],
         };
@@ -2949,6 +2972,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z_b,
             stops: vec![],
         };
@@ -3018,6 +3042,7 @@ mod tests {
             outfall_invert_z_m: None,
             dynamic_s1: false,
             mask_ocean: false,
+            coastal_surge_crest_m: None,
             z_m: z.clone(),
             stops: vec![RainStop {
                 start_s: 0.0,
