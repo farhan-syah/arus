@@ -98,7 +98,7 @@ pub struct BasinFlowGauge {
     pub match_quality: MatchQuality,
 }
 
-/// Optional Layer 1.1 hydraulic travel-time window (always `None` in Layer 1.0).
+/// Optional hydraulic travel-time window (populated only when calibrated and unregulated).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HydraulicTravelWindow {
     pub min_h: f64,
@@ -233,9 +233,11 @@ pub fn build_basin_flow_graph(
     };
     let mut basins = Vec::with_capacity(inputs.len());
     let mut reaches = Vec::new();
-    // Map tile_key -> (reach_id, basin_id) -> (sum_lat, sum_lon, count)
-    let mut raw_tiles: BTreeMap<String, HashMap<(String, String), (f64, f64, usize)>> =
-        BTreeMap::new();
+    // Map tile_key -> (reach_id, basin_id) -> (sum_lat, sum_lon, count, min_lat, max_lat, min_lon, max_lon)
+    let mut raw_tiles: BTreeMap<
+        String,
+        HashMap<(String, String), (f64, f64, usize, f64, f64, f64, f64)>,
+    > = BTreeMap::new();
 
     for input in inputs {
         let net = input.network;
@@ -310,15 +312,28 @@ pub fn build_basin_flow_graph(
                 .entry(tk)
                 .or_default()
                 .entry((reach_ids[*b_idx].clone(), input.basin_id.clone()))
-                .or_insert((0.0, 0.0, 0));
+                .or_insert((
+                    0.0,
+                    0.0,
+                    0,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                ));
             entry.0 += lat;
             entry.1 += lon;
             entry.2 += 1;
+            entry.3 = entry.3.min(lat);
+            entry.4 = entry.4.max(lat);
+            entry.5 = entry.5.min(lon);
+            entry.6 = entry.6.max(lon);
         }
 
         // 5. Build BasinFlowReach per branch.
         let mut outlet_lat = 0.0;
         let mut outlet_lon = 0.0;
+        let mut best_outlet_area_km2 = -1.0f64;
         let mut basin_area_km2 = 0.0f64;
 
         for (b_idx, br) in net.branches.iter().enumerate() {
@@ -327,8 +342,17 @@ pub fn build_basin_flow_graph(
             }
             let first = &br.cells[0];
             let last = br.cells.last().expect("non-empty branch");
-            let head_elev_m = first.floodplain_elevation_m;
-            let tail_elev_m = last.floodplain_elevation_m;
+            let head_elev_m = net
+                .filled_elevation_m
+                .get(first.grid_cell)
+                .and_then(|v| *v)
+                .unwrap_or(first.floodplain_elevation_m);
+            let tail_elev_m = net
+                .filled_elevation_m
+                .get(last.grid_cell)
+                .and_then(|v| *v)
+                .unwrap_or(last.floodplain_elevation_m)
+                .min(head_elev_m);
             let dist_km = ((last.distance_from_headwater_m - first.distance_from_headwater_m)
                 .max(0.0))
                 / 1000.0;
@@ -342,7 +366,8 @@ pub fn build_basin_flow_graph(
             basin_area_km2 = basin_area_km2.max(upstream_area_km2);
 
             let (tail_lat, tail_lon) = input.geo.cell_center_lat_lon(last.column, last.row);
-            if br.downstream_branch.is_none() {
+            if br.downstream_branch.is_none() && upstream_area_km2 > best_outlet_area_km2 {
+                best_outlet_area_km2 = upstream_area_km2;
                 outlet_lat = tail_lat;
                 outlet_lon = tail_lon;
             }
@@ -457,14 +482,28 @@ pub fn build_basin_flow_graph(
         };
     }
 
-    // 6. Finalize tile_index with watershed-divide distance and nearest cross-basin alternative.
-    let tile_centroids: BTreeMap<String, Vec<(String, String, f64, f64, usize)>> = raw_tiles
+    // 6. Finalize tile_index with watershed-divide boundary distance and nearest cross-basin alternative.
+    #[allow(clippy::type_complexity)]
+    let tile_centroids: BTreeMap<
+        String,
+        Vec<(String, String, f64, f64, usize, f64, f64, f64, f64)>,
+    > = raw_tiles
         .into_iter()
         .map(|(tk, map)| {
-            let mut list: Vec<(String, String, f64, f64, usize)> = map
+            let mut list: Vec<(String, String, f64, f64, usize, f64, f64, f64, f64)> = map
                 .into_iter()
-                .map(|((rid, bid), (slat, slon, cnt))| {
-                    (rid, bid, slat / cnt as f64, slon / cnt as f64, cnt)
+                .map(|((rid, bid), (slat, slon, cnt, min_la, max_la, min_lo, max_lo))| {
+                    (
+                        rid,
+                        bid,
+                        slat / cnt as f64,
+                        slon / cnt as f64,
+                        cnt,
+                        min_la,
+                        max_la,
+                        min_lo,
+                        max_lo,
+                    )
                 })
                 .collect();
             // Sort by descending cell count (dominant reach first), deterministic tie-break.
@@ -479,7 +518,7 @@ pub fn build_basin_flow_graph(
             continue;
         };
         let mut out_entries = Vec::with_capacity(entries.len());
-        for (rid, bid, rlat, rlon, _) in entries {
+        for (rid, bid, rlat, rlon, _, min_la, max_la, min_lo, max_lo) in entries {
             let mut best_alt: Option<(f64, String, String)> = None;
             for di in -1..=1 {
                 for dj in -1..=1 {
@@ -487,11 +526,15 @@ pub fn build_basin_flow_graph(
                     let Some(neighbors) = tile_centroids.get(&nkey) else {
                         continue;
                     };
-                    for (n_rid, n_bid, n_lat, n_lon, _) in neighbors {
+                    for (n_rid, n_bid, _, _, _, n_min_la, n_max_la, n_min_lo, n_max_lo) in neighbors
+                    {
                         if n_bid == bid {
                             continue;
                         }
-                        let d_km = haversine_km(*rlat, *rlon, *n_lat, *n_lon);
+                        let d_km = bbox_gap_km(
+                            *min_la, *max_la, *min_lo, *max_lo, *n_min_la, *n_max_la, *n_min_lo,
+                            *n_max_lo,
+                        );
                         if d_km <= 10.0 {
                             let replace = match &best_alt {
                                 None => true,
@@ -586,7 +629,10 @@ pub struct BasinFlowIndex {
 }
 
 impl BasinFlowIndex {
-    pub fn from_graph(graph: BasinFlowGraph) -> Self {
+    pub fn from_graph(mut graph: BasinFlowGraph) -> Self {
+        if !graph.tile_deg.is_finite() || graph.tile_deg <= 0.0 {
+            graph.tile_deg = DEFAULT_TILE_DEG;
+        }
         let mut basin_by_id = HashMap::with_capacity(graph.basins.len());
         for (i, b) in graph.basins.iter().enumerate() {
             basin_by_id.insert(b.basin_id.clone(), i);
@@ -874,6 +920,38 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * EARTH_R_KM * a.sqrt().min(1.0).asin()
 }
 
+/// Minimum surface distance (km) between two axis-aligned lat/lon bounding boxes.
+#[allow(clippy::too_many_arguments)]
+fn bbox_gap_km(
+    min_la1: f64,
+    max_la1: f64,
+    min_lo1: f64,
+    max_lo1: f64,
+    min_la2: f64,
+    max_la2: f64,
+    min_lo2: f64,
+    max_lo2: f64,
+) -> f64 {
+    let mid_la = 0.5 * (0.5 * (min_la1 + max_la1) + 0.5 * (min_la2 + max_la2));
+    let dla = if max_la1 < min_la2 {
+        min_la2 - max_la1
+    } else if max_la2 < min_la1 {
+        min_la1 - max_la2
+    } else {
+        0.0
+    };
+    let dlo = if max_lo1 < min_lo2 {
+        min_lo2 - max_lo1
+    } else if max_lo2 < min_lo1 {
+        min_lo1 - max_lo2
+    } else {
+        0.0
+    };
+    let dy_km = dla * 111.32;
+    let dx_km = dlo * 111.32 * mid_la.to_radians().cos().abs();
+    dx_km.hypot(dy_km)
+}
+
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
@@ -1062,14 +1140,9 @@ mod tests {
             },
         ];
 
-        let graph = build_basin_flow_graph(
-            &inputs,
-            &BasinFlowGraphBuildConfig {
-                tile_deg: 0.02,
-                ..BasinFlowGraphBuildConfig::default()
-            },
-        );
-        let index = BasinFlowIndex::from_graph(graph);
+        // Uses default 0.05 deg tiles — boundary gap detects divides across adjacent tile edges.
+        let mut graph = build_basin_flow_graph(&inputs, &BasinFlowGraphBuildConfig::default());
+        let index = BasinFlowIndex::from_graph(graph.clone());
 
         // Query right along the shared divide (lat = 4.91).
         let trace = index
@@ -1083,5 +1156,10 @@ mod tests {
                 .iter()
                 .any(|c| c == "near_watershed_divide")
         );
+
+        // Malformed tile_deg <= 0.0 must clamp safely without overflow.
+        graph.tile_deg = 0.0;
+        let safe_index = BasinFlowIndex::from_graph(graph);
+        assert!(safe_index.trace_from_lat_lon(4.912, 101.85, 10).is_some());
     }
 }

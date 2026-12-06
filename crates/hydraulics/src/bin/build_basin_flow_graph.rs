@@ -105,7 +105,10 @@ fn load_dem_f32(
     label: &str,
 ) -> Result<TerrainGrid, String> {
     let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let expected = columns * rows * 4;
+    let expected = columns
+        .checked_mul(rows)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| format!("{}: grid dimensions {columns}x{rows} overflow", path.display()))?;
     if bytes.len() != expected {
         return Err(format!(
             "{}: expected {} bytes ({}x{} f32), got {}",
