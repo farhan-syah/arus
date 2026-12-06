@@ -1003,8 +1003,8 @@ pub fn run_river_network_cancellable(
                         + junction_inflow_q[b_idx][i]
                         + tr.groundwater_to_river_m3 / dt;
                     let q_out_raw = tr.river_to_groundwater_m3 / dt;
-                    let q_in = if q_in_raw > 1.0e-4 { q_in_raw } else { 0.0 };
-                    let q_out = if q_out_raw > 1.0e-4 { q_out_raw } else { 0.0 };
+                    let q_in = if q_in_raw > 1.0e-2 { q_in_raw } else { 0.0 };
+                    let q_out = if q_out_raw > 1.0e-2 { q_out_raw } else { 0.0 };
                     lateral_inputs.push(ChannelLateralInput::Inflow {
                         boundary_id: format!("in-{}", c.id),
                         amount: WaterAmount::Rate {
@@ -1093,8 +1093,8 @@ pub fn run_river_network_cancellable(
                             + junction_inflow_q[b_idx][i]
                             + tr.groundwater_to_river_m3 / dt;
                         let q_out_raw = tr.river_to_groundwater_m3 / dt;
-                        let q_in = if q_in_raw > 1.0e-4 { q_in_raw } else { 0.0 };
-                        let q_out = if q_out_raw > 1.0e-4 { q_out_raw } else { 0.0 };
+                        let q_in = if q_in_raw > 1.0e-2 { q_in_raw } else { 0.0 };
+                        let q_out = if q_out_raw > 1.0e-2 { q_out_raw } else { 0.0 };
                         lateral_inputs.push(ChannelLateralInput::Inflow {
                             boundary_id: format!("in-{}", c.id),
                             amount: WaterAmount::Rate {
