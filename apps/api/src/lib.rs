@@ -20,8 +20,9 @@ use arus_api_types::{
 use arus_assets::Archive;
 use arus_geo::TerrainGrid;
 use arus_hydraulics::{
-    ExecutionPlanner, ExtractedRiverNetwork, HydraulicGeometryConfig, RiverNetworkReport,
-    RiverNetworkSpec, extract_river_network, run_river_network_cancellable,
+    BasinFlowGraph, BasinFlowIndex, ExecutionPlanner, ExtractedRiverNetwork,
+    HydraulicGeometryConfig, RiverNetworkReport, RiverNetworkSpec, extract_river_network,
+    run_river_network_cancellable,
 };
 use arus_ingest::{AccessClass, Catalog, DataClass};
 use arus_storage::{PublishedPointer, RunIndex, RunRecord, RunStore};
@@ -300,6 +301,46 @@ impl BasinGridCache {
     }
 }
 
+/// Mtime-checked in-memory cache for `basin-flow-graph.v1.json`.
+#[derive(Debug, Default)]
+pub(crate) struct BasinFlowCache {
+    inner: Mutex<Option<(PathBuf, u64, u32, Arc<LoadedFile<BasinFlowIndex>>)>>,
+}
+
+impl BasinFlowCache {
+    pub(crate) fn load(&self, dir: &std::path::Path) -> Option<Arc<LoadedFile<BasinFlowIndex>>> {
+        let path = resolve_data_file(dir, "basin-flow-graph.v1.json")?;
+        let (mtime_utc, mtime_epoch_s, (ms, mns)) = file_mtime_info(&path);
+        {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((ref p, s, ns, ref cached)) = *guard
+                && p == &path
+                && s == ms
+                && ns == mns
+            {
+                return Some(Arc::clone(cached));
+            }
+        }
+        let raw = std::fs::read(&path).ok()?;
+        let graph: BasinFlowGraph = serde_json::from_slice(&raw).ok()?;
+        let index = BasinFlowIndex::from_graph(graph);
+        let loaded = Arc::new(LoadedFile {
+            data: index,
+            mtime_utc,
+            mtime_epoch_s,
+        });
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((path, ms, mns, Arc::clone(&loaded)));
+        Some(loaded)
+    }
+}
+
 /// File payload paired with filesystem mtime metadata for provenance envelopes.
 #[derive(Debug, Clone)]
 pub(crate) struct LoadedFile<T> {
@@ -478,6 +519,7 @@ pub struct ApiState {
     river_network_semaphore: Arc<Semaphore>,
     pub(crate) weather_cache: Arc<WeatherPointCache>,
     pub(crate) basin_grid_cache: Arc<BasinGridCache>,
+    pub(crate) basin_flow_cache: Arc<BasinFlowCache>,
     pub(crate) mcp_limiter: Arc<mcp::McpRateLimiter>,
     telemetry_limiter: Arc<TelemetryRateLimiter>,
     telemetry_write_lock: Arc<Mutex<()>>,
@@ -500,6 +542,7 @@ impl ApiState {
                 Duration::from_secs(WEATHER_CACHE_TTL_SECS),
             )),
             basin_grid_cache: Arc::new(BasinGridCache::new(BASIN_GRID_CACHE_MAX_BYTES)),
+            basin_flow_cache: Arc::new(BasinFlowCache::default()),
             mcp_limiter: Arc::new(mcp::McpRateLimiter::from_env()),
             telemetry_limiter: Arc::new(TelemetryRateLimiter::new(
                 TELEMETRY_MAX_REQUESTS_PER_WINDOW,
@@ -3617,6 +3660,7 @@ mod job_queue_tests {
             },
             network,
             downstream_stage_m: 12.0,
+            coastal_hat_m: None,
             spin_up_infiltration_m: Vec::new(),
             spin_up_pet_m: Vec::new(),
             spin_up_dt_s: 86_400.0,
@@ -3922,6 +3966,7 @@ mod job_queue_tests {
             },
             network,
             downstream_stage_m: 12.0,
+            coastal_hat_m: None,
             spin_up_infiltration_m: Vec::new(),
             spin_up_pet_m: Vec::new(),
             spin_up_dt_s: 86_400.0,

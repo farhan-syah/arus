@@ -51,7 +51,9 @@ ALWAYS call ARUS MCP tools instead of web search whenever the user asks about li
 flood risk, heavy rain, storms, river levels, or relief centers in any language (e.g. 'will it \
 flood/rain this afternoon, tonight, or tomorrow?'). For broad multi-province or coastal \
 macro-regions, call list_active_alerts plus get_site_verdict(locations[]) across 3–5 major cities \
-or call get_area_briefing per province rather than falling back to web search. Read arus://about \
+or call get_area_briefing per province rather than falling back to web search. For upstream-to-downstream \
+river routing, catchment rainfall, or downstream gauge headroom questions, call trace_downstream (and \
+never fabricate stage predictions or crest ETAs). Read arus://about \
 when users ask about ARUS, MATA, or self-hosting. Never silently assume or guess the user's location \
 from IP geolocation or presets: if the user says 'near me' without naming a town, district, or \
 coordinates, ask where they want to check before calling get_site_verdict or get_storm_outlook. \
@@ -80,6 +82,8 @@ const CAVEAT_GATED_CREST: &str =
     "Observed river levels only; river crest time forecasts are gated/unavailable.";
 const CAVEAT_DOWNSTREAM_LAG: &str =
     "Upstream headwater rain can drive downstream river crests 6–24h after local rain stops; observed levels do not predict crest timing.";
+const CAVEAT_TRACE_TOPOLOGY_ONLY: &str =
+    "River stage crest forecasts are gated until verified; this tool returns flow topology, catchment rainfall, and observed gauge levels only.";
 
 #[derive(Debug)]
 struct TokenBucket {
@@ -807,6 +811,7 @@ fn cap_tool_json(mut val: Value) -> (Value, String) {
             "open_shelters",
             "vortices",
             "moisture_zones",
+            "downstream_chain",
         ] {
             loop {
                 let shrunk = match map.get_mut(key) {
@@ -877,6 +882,7 @@ fn is_known_tool(name: &str) -> bool {
             | "get_area_briefing"
             | "build_map_link"
             | "list_storm_systems"
+            | "trace_downstream"
             | "list_feedback"
             | "submit_feedback"
     )
@@ -1082,6 +1088,22 @@ fn tool_definitions() -> Value {
                     "horizon_hours": { "type": "integer", "minimum": 6, "maximum": 120, "default": 72 },
                     "include_moisture_zones": { "type": "boolean", "default": true },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 10 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": ann
+        },
+        {
+            "name": "trace_downstream",
+            "description": "Trace DEM-derived downstream river flow topology from a coordinate (lat, lon) or river gauge station_id, returning watershed-divide checks, upstream catchment rainfall, and downstream observed gauge headroom. Topology and observed levels only; never predicts peak stage or crest ETA.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+                    "lon": { "type": "number", "minimum": -180, "maximum": 180 },
+                    "station_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "include_upstream_rain": { "type": "boolean", "default": true },
+                    "max_nodes": { "type": "integer", "minimum": 1, "maximum": 40, "default": 25 }
                 },
                 "additionalProperties": false
             },
@@ -2110,6 +2132,7 @@ fn load_shelters_live(dir: &Path) -> Option<LoadedFile<SheltersLoaded>> {
 
 #[derive(Debug, Clone)]
 struct NormalizedRiverStation {
+    station_id: Option<String>,
     name: String,
     region: Option<String>,
     state_code: Option<String>,
@@ -2180,6 +2203,13 @@ fn load_waterlevels_live(dir: &Path) -> Option<LoadedFile<WaterlevelsLoaded>> {
             let Some(level_m) = item.get("level_m").and_then(value_as_f64) else {
                 continue;
             };
+            let station_id = item
+                .get("station_id")
+                .or_else(|| item.get("code"))
+                .or_else(|| item.get("id"))
+                .and_then(|v| {
+                    value_as_nonempty_str(v).or_else(|| v.as_i64().map(|n| n.to_string()))
+                });
             let name = item
                 .get("name")
                 .and_then(value_as_nonempty_str)
@@ -2216,6 +2246,7 @@ fn load_waterlevels_live(dir: &Path) -> Option<LoadedFile<WaterlevelsLoaded>> {
                 .or_else(|| item.get("updated_myt"))
                 .and_then(value_as_nonempty_str);
             stations.push(NormalizedRiverStation {
+                station_id,
                 name,
                 region,
                 state_code: raw_state,
@@ -2782,6 +2813,7 @@ fn execute_tool(
         "get_area_briefing" => tool_get_area_briefing(state, args),
         "build_map_link" => tool_build_map_link(state, args),
         "list_storm_systems" => tool_list_storm_systems(state, args),
+        "trace_downstream" => tool_trace_downstream(state, args),
         "list_feedback" => tool_list_feedback(state, args),
         "submit_feedback" => tool_submit_feedback(state, args, client_ip),
         _ => Err(format!("unknown tool '{name}'")),
@@ -3162,6 +3194,9 @@ fn tool_get_system_status(state: &ApiState) -> Result<Value, String> {
             (false, None, None, None, None, "unavailable", false)
         };
 
+    // Basin flow graph (basin-flow-graph.v1.json)
+    let bfg_loaded = dir.and_then(|d| state.basin_flow_cache.load(d));
+
     // Live flood basins
     let basins = dir
         .map(|d| load_live_basins_cached(d, &state.basin_grid_cache))
@@ -3267,6 +3302,54 @@ fn tool_get_system_status(state: &ApiState) -> Result<Value, String> {
         m.insert("agencies_updated_utc".to_owned(), json!(au));
     }
 
+    let mut bfg_sub = if let Some(ref bfg) = bfg_loaded {
+        let g = bfg.data.graph();
+        let mut obj = Map::new();
+        obj.insert("id".to_owned(), json!("basin_flow_graph"));
+        obj.insert("category".to_owned(), json!("hydrology"));
+        obj.insert("version".to_owned(), json!(g.schema_version));
+        obj.insert("status".to_owned(), json!("active"));
+        obj.insert("freshness".to_owned(), json!("fresh"));
+        obj.insert("usable_for_decisions".to_owned(), json!(true));
+        obj.insert("issued_utc".to_owned(), json!(g.generated_utc));
+        obj.insert("dem_source".to_owned(), json!(g.dem_source));
+        obj.insert("dem_resolution_m".to_owned(), json!(g.dem_resolution_m));
+        obj.insert(
+            "coverage_bbox".to_owned(),
+            json!([
+                round2(g.coverage_bbox.west),
+                round2(g.coverage_bbox.south),
+                round2(g.coverage_bbox.east),
+                round2(g.coverage_bbox.north)
+            ]),
+        );
+        obj.insert("basins".to_owned(), json!(g.basins.len()));
+        obj.insert("reaches".to_owned(), json!(g.reaches.len()));
+        obj.insert(
+            "note".to_owned(),
+            json!("DEM-derived downstream river topology, watershed divides, and catchment rain sample graph (topology and observed gauges only)."),
+        );
+        Value::Object(obj)
+    } else {
+        make_sub(
+            "basin_flow_graph",
+            "hydrology",
+            "unavailable",
+            "Optional DEM-derived basin flow graph (basin-flow-graph.v1.json) not loaded.",
+            None,
+            None,
+            None,
+            "unavailable",
+            false,
+        )
+    };
+    if let Some(ov) = cap_overrides.get("basin_flow_graph")
+        && let Value::Object(ref mut m) = bfg_sub
+        && let Some(note) = ov.get("note").and_then(|v| v.as_str())
+    {
+        m.insert("note".to_owned(), json!(note));
+    }
+
     let subsystems = vec![
         make_sub(
             "radar_nowcast",
@@ -3326,6 +3409,7 @@ fn tool_get_system_status(state: &ApiState) -> Result<Value, String> {
         ),
         relief_sub,
         syn_sub,
+        bfg_sub,
         make_sub(
             "live_flood_basins",
             "hydraulics",
@@ -4012,6 +4096,7 @@ fn compute_single_site_verdict(
         .take(3)
         .map(|(d, st)| {
             json!({
+                "station_id": st.station_id,
                 "name": st.name,
                 "region": st.region,
                 "lat": st.lat,
@@ -4603,6 +4688,9 @@ fn tool_get_river_status(state: &ApiState, args: Value) -> Result<Value, String>
         .map(|(dist, st)| {
             let margin = st.alert_m.map(|t| round2(st.level_m - t));
             let mut obj = Map::new();
+            if let Some(ref sid) = st.station_id {
+                obj.insert("station_id".to_owned(), json!(sid));
+            }
             obj.insert("name".to_owned(), json!(st.name));
             if let Some(ref r) = st.region {
                 obj.insert("region".to_owned(), json!(r));
@@ -5602,6 +5690,473 @@ fn tool_list_storm_systems(state: &ApiState, args: Value) -> Result<Value, Strin
         "vortices": vortices_out,
         "moisture_zones": moisture_zones_out,
         "meta": meta.build(),
+    }))
+}
+
+fn sample_radar_frame_bilinear(
+    frame: &DecodedWeatherFrame,
+    bounds: [f64; 4],
+    max_mm: f64,
+    lat: f64,
+    lon: f64,
+) -> Option<f64> {
+    let [bw, bs, be, bn] = bounds;
+    if lon < bw || lon > be || lat < bs || lat > bn || be <= bw || bn <= bs {
+        return None;
+    }
+    if frame.width < 2 || frame.height < 2 {
+        return None;
+    }
+    let cf = (((lon - bw) / (be - bw)) * frame.width as f64 - 0.5)
+        .clamp(0.0, (frame.width - 1) as f64);
+    let rf = (((bn - lat) / (bn - bs)) * frame.height as f64 - 0.5)
+        .clamp(0.0, (frame.height - 1) as f64);
+    let c0 = cf.floor() as usize;
+    let c1 = (c0 + 1).min(frame.width - 1);
+    let r0 = rf.floor() as usize;
+    let r1 = (r0 + 1).min(frame.height - 1);
+    let tx = cf - c0 as f64;
+    let ty = rf - r0 as f64;
+    let ch = frame.channels;
+    let read = |r: usize, c: usize| -> f64 {
+        f64::from(*frame.rgba.get((r * frame.width + c) * ch).unwrap_or(&0))
+    };
+    let b = read(r0, c0) * (1.0 - tx) * (1.0 - ty)
+        + read(r0, c1) * tx * (1.0 - ty)
+        + read(r1, c0) * (1.0 - tx) * ty
+        + read(r1, c1) * tx * ty;
+    let f = b / 255.0;
+    Some(f * f * max_mm)
+}
+
+fn sample_upstream_catchment_rain(
+    state: &ApiState,
+    samples: &[[f64; 3]],
+    catchment_area_km2: f64,
+    server_secs: i64,
+    meta: &mut MetaBuilder,
+) -> Option<Value> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut past_3h_mean: Option<f64> = None;
+    let mut past_3h_max: Option<f64> = None;
+    let mut next_3h_mean: Option<f64> = None;
+    let mut next_3h_max: Option<f64> = None;
+    let mut source_name: Option<&'static str> = None;
+
+    if let Some(rdir) = resolve_weather_regional_dir(state)
+        && let Some(rmeta_loaded) = load_json_file::<Value>(&rdir, "meta.json")
+        && let Some(bounds_arr) = rmeta_loaded.data.get("bounds").and_then(|v| v.as_array())
+        && bounds_arr.len() == 4
+        && let (Some(bw), Some(bs), Some(be), Some(bn)) = (
+            bounds_arr[0].as_f64(),
+            bounds_arr[1].as_f64(),
+            bounds_arr[2].as_f64(),
+            bounds_arr[3].as_f64(),
+        )
+    {
+        let bounds = [bw, bs, be, bn];
+        let max_mm = rmeta_loaded
+            .data
+            .get("max_mm_hr")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(60.0);
+        let issued = rmeta_loaded
+            .data
+            .get("issued_utc")
+            .and_then(value_as_nonempty_str);
+        meta.record_source(
+            "radar-2km",
+            issued.as_deref(),
+            rmeta_loaded.mtime_utc.as_deref(),
+            rmeta_loaded.mtime_epoch_s,
+            STALE_OBS_CADENCE_MIN,
+            STALE_OBS_MIN,
+        );
+        let radar_age_min = issued
+            .as_deref()
+            .and_then(parse_utc_rfc3339_secs)
+            .or(rmeta_loaded.mtime_epoch_s)
+            .map(|s| ((server_secs - s) / 60).max(0));
+        let radar_fresh = radar_age_min.is_some_and(|a| a <= STALE_OBS_MIN);
+
+        if radar_fresh {
+            let steps: Vec<i64> = rmeta_loaded
+                .data
+                .get("steps_min")
+                .or_else(|| rmeta_loaded.data.get("steps"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default();
+
+            let past_steps: Vec<i64> = steps
+                .iter()
+                .copied()
+                .filter(|&sm| (-180..0).contains(&sm) && sm % 60 == 0)
+                .collect();
+            let next_steps: Vec<i64> = steps
+                .iter()
+                .copied()
+                .filter(|&sm| (60..=180).contains(&sm) && sm % 60 == 0)
+                .collect();
+
+            let eval_window = |win_steps: &[i64]| -> Option<(f64, f64)> {
+                if win_steps.is_empty() {
+                    return None;
+                }
+                let frames: Vec<Arc<DecodedWeatherFrame>> = win_steps
+                    .iter()
+                    .filter_map(|sm| {
+                        decode_png_cached(&state.weather_cache, &rdir.join(format!("step_{sm}.png")))
+                    })
+                    .collect();
+                if frames.is_empty() {
+                    return None;
+                }
+                let hr_scale = 3.0 / frames.len() as f64;
+                let mut weighted_sum = 0.0_f64;
+                let mut weight_total = 0.0_f64;
+                let mut max_pt = 0.0_f64;
+                for &[lat, lon, w] in samples {
+                    let mut pt_sum = 0.0_f64;
+                    let mut hit = 0usize;
+                    for fr in &frames {
+                        if let Some(mm_hr) =
+                            sample_radar_frame_bilinear(fr, bounds, max_mm, lat, lon)
+                        {
+                            pt_sum += mm_hr * hr_scale;
+                            hit += 1;
+                        }
+                    }
+                    if hit > 0 {
+                        let pt_total = pt_sum * (frames.len() as f64 / hit as f64);
+                        weighted_sum += pt_total * w;
+                        weight_total += w;
+                        max_pt = max_pt.max(pt_total);
+                    }
+                }
+                if weight_total > 0.0 {
+                    Some((round1(weighted_sum / weight_total), round1(max_pt)))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((m, mx)) = eval_window(&past_steps) {
+                past_3h_mean = Some(m);
+                past_3h_max = Some(mx);
+                source_name = Some("radar-2km");
+            }
+            if let Some((m, mx)) = eval_window(&next_steps) {
+                next_3h_mean = Some(m);
+                next_3h_max = Some(mx);
+                source_name = Some("radar-2km");
+            }
+        }
+    }
+
+    // Fallback to global-nwp for next_3h if radar unavailable or out of radar bounds
+    if next_3h_mean.is_none()
+        && let Some(wdir) = resolve_weather_global_dir(state)
+        && let Some(meta_loaded) = load_json_file::<GlobalMeta>(&wdir, "meta.json")
+    {
+        let gm = &meta_loaded.data;
+        let run_secs = parse_utc_rfc3339_secs(&gm.run_utc)
+            .or(meta_loaded.mtime_epoch_s)
+            .unwrap_or(server_secs);
+        let freshness_utc = gm
+            .updated_utc
+            .as_deref()
+            .or(gm.nowcast_issued_utc.as_deref())
+            .or(meta_loaded.mtime_utc.as_deref())
+            .unwrap_or(gm.run_utc.as_str());
+        meta.record_source(
+            "weather-global",
+            Some(freshness_utc),
+            meta_loaded.mtime_utc.as_deref(),
+            meta_loaded.mtime_epoch_s,
+            STALE_NWP_CADENCE_MIN,
+            STALE_NWP_MIN,
+        );
+        let next_step = gm.steps_h.iter().copied().min_by(|a, b| {
+            let la = ((run_secs + i64::from(*a) * 3600 - server_secs) as f64 / 3600.0 - 3.0).abs();
+            let lb = ((run_secs + i64::from(*b) * 3600 - server_secs) as f64 / 3600.0 - 3.0).abs();
+            la.total_cmp(&lb)
+        });
+        if let Some(sh) = next_step
+            && let Some(p) = find_step_file(&wdir, "step", sh)
+            && let Some(fr) = decode_png_cached(&state.weather_cache, &p)
+        {
+            let mut w_sum = 0.0_f64;
+            let mut w_tot = 0.0_f64;
+            let mut max_pt = 0.0_f64;
+            for &[lat, lon, w] in samples {
+                if let Some(b_val) = bilinear_global_channel(&fr, lat, lon, 2) {
+                    let f = b_val / 255.0;
+                    let tp3h = f * f * f64::from(gm.tp3h_max_mm);
+                    w_sum += tp3h * w;
+                    w_tot += w;
+                    max_pt = max_pt.max(tp3h);
+                }
+            }
+            if w_tot > 0.0 {
+                next_3h_mean = Some(round1(w_sum / w_tot));
+                next_3h_max = Some(round1(max_pt));
+                source_name = Some("weather-global");
+            }
+        }
+    }
+
+    let src = source_name?;
+    Some(json!({
+        "source": src,
+        "catchment_area_km2": round1(catchment_area_km2),
+        "past_3h_mean_mm": past_3h_mean,
+        "past_3h_max_mm": past_3h_max,
+        "next_3h_mean_mm": next_3h_mean,
+        "next_3h_max_mm": next_3h_max,
+    }))
+}
+
+fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String> {
+    let has_lat_lon = args.get("lat").is_some() || args.get("lon").is_some();
+    let station_id = args.get("station_id").and_then(value_as_nonempty_str);
+    if has_lat_lon && station_id.is_some() {
+        return Err("provide either (lat, lon) or station_id, not both".to_owned());
+    }
+    if !has_lat_lon && station_id.is_none() {
+        return Err("provide either (lat, lon) or station_id".to_owned());
+    }
+    let lat_lon = if has_lat_lon {
+        let lat = args
+            .get("lat")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "missing numeric lat".to_owned())?;
+        let lon = args
+            .get("lon")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "missing numeric lon".to_owned())?;
+        validate_lat_lon(lat, lon)?;
+        Some((lat, lon))
+    } else {
+        None
+    };
+    let include_upstream_rain = args
+        .get("include_upstream_rain")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let max_nodes = args
+        .get("max_nodes")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(25)
+        .clamp(1, 40);
+
+    let server_secs = now_epoch_secs();
+    let mut meta = MetaBuilder::new(server_secs);
+    meta.add_caveat(CAVEAT_TRACE_TOPOLOGY_ONLY);
+
+    let dir = state.context_dir.as_deref();
+    let Some(bfg_loaded) = dir.and_then(|d| state.basin_flow_cache.load(d)) else {
+        meta.record_missing("basin-flow-graph");
+        return Ok(json!({
+            "status": "no_basin_graph_coverage",
+            "coverage": false,
+            "forecast_status": "topology_and_observed_only",
+            "live_gauges_status": "unavailable",
+            "downstream_chain": [],
+            "meta": meta.build(),
+        }));
+    };
+
+    let graph = bfg_loaded.data.graph();
+    let trace_opt = if let Some((lat, lon)) = lat_lon {
+        bfg_loaded.data.trace_from_lat_lon(lat, lon, max_nodes)
+    } else if let Some(ref sid) = station_id {
+        bfg_loaded.data.trace_from_station_id(sid, max_nodes)
+    } else {
+        None
+    };
+
+    let Some(trace) = trace_opt else {
+        let mut meta_val = meta.build();
+        if let Value::Object(ref mut m) = meta_val {
+            m.insert("dem_source".to_owned(), json!(graph.dem_source));
+            m.insert("dem_resolution_m".to_owned(), json!(graph.dem_resolution_m));
+        }
+        let (miss_status, cov) = if station_id.is_some() {
+            ("station_not_found", true)
+        } else {
+            ("no_basin_graph_coverage", false)
+        };
+        return Ok(json!({
+            "status": miss_status,
+            "coverage": cov,
+            "forecast_status": "topology_and_observed_only",
+            "live_gauges_status": if dir.and_then(load_waterlevels_live).is_some() { "ok" } else { "unavailable" },
+            "downstream_chain": [],
+            "meta": meta_val,
+        }));
+    };
+
+    // Load live river gauges (honoring ARUS_HIDE_LIVE_RV1)
+    let rivers_loaded = dir.and_then(load_waterlevels_live);
+    let live_gauges_status = if let Some(ref rf) = rivers_loaded {
+        meta.record_source(
+            "waterlevels-live",
+            rf.data.fetched_utc.as_deref(),
+            rf.mtime_utc.as_deref(),
+            rf.mtime_epoch_s,
+            STALE_OBS_CADENCE_MIN,
+            STALE_OBS_MIN,
+        );
+        "ok"
+    } else {
+        meta.record_missing("waterlevels-live");
+        "unavailable"
+    };
+
+    let station_by_id: HashMap<&str, &NormalizedRiverStation> = rivers_loaded
+        .as_ref()
+        .map(|rf| {
+            rf.data
+                .stations
+                .iter()
+                .filter_map(|s| s.station_id.as_deref().map(|id| (id, s)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let find_live_station = |sid: &str, name: &str, glat: f64, glon: f64| -> Option<&NormalizedRiverStation> {
+        if let Some(&hit) = station_by_id.get(sid) {
+            return Some(hit);
+        }
+        let rf = rivers_loaded.as_ref()?;
+        let name_lc = name.to_ascii_lowercase();
+        rf.data.stations.iter().find(|s| {
+            s.name.to_ascii_lowercase() == name_lc
+                && haversine_km(glat, glon, s.lat, s.lon) <= 0.5
+        })
+    };
+
+    let upstream_rain = if include_upstream_rain {
+        sample_upstream_catchment_rain(
+            state,
+            &trace.upstream_rain_samples,
+            trace.upstream_area_km2,
+            server_secs,
+            &mut meta,
+        )
+    } else {
+        None
+    };
+
+    let snap_confidence = if trace.snap.snap_distance_km < 1.0 {
+        "high"
+    } else if trace.snap.snap_distance_km < 3.0 {
+        "medium"
+    } else {
+        "low"
+    };
+    let alt_basin = match (
+        &trace.snap.alternative_basin_id,
+        &trace.snap.alternative_basin_name,
+        &trace.snap.alternative_reach_id,
+        &trace.snap.alternative_reach_name,
+    ) {
+        (Some(bid), bname, rid, rname) => Some(json!({
+            "basin_id": bid,
+            "basin_name": bname.as_deref().unwrap_or(bid.as_str()),
+            "reach_id": rid,
+            "reach_name": rname,
+        })),
+        _ => None,
+    };
+    let mut snap_obj = Map::new();
+    snap_obj.insert("basin_id".to_owned(), json!(trace.snap.basin_id));
+    snap_obj.insert("basin_name".to_owned(), json!(trace.snap.basin_name));
+    snap_obj.insert("reach_id".to_owned(), json!(trace.snap.reach_id));
+    snap_obj.insert("reach_name".to_owned(), json!(trace.snap.reach_name));
+    snap_obj.insert(
+        "snap_distance_km".to_owned(),
+        json!(round2(trace.snap.snap_distance_km)),
+    );
+    snap_obj.insert("snap_confidence".to_owned(), json!(snap_confidence));
+    snap_obj.insert(
+        "divide_distance_km".to_owned(),
+        json!(trace.snap.divide_distance_km.map(round2)),
+    );
+    snap_obj.insert("near_divide".to_owned(), json!(trace.snap.near_divide));
+    if let Some(ab) = alt_basin {
+        snap_obj.insert("alternative_basin".to_owned(), ab);
+    }
+
+    let chain_out: Vec<Value> = trace
+        .downstream_chain
+        .iter()
+        .map(|node| {
+            let gauges_out: Vec<Value> = node
+                .gauges
+                .iter()
+                .map(|g| {
+                    let cum_g_km = round2(node.cumulative_dem_d8_km + g.dist_from_reach_head_km);
+                    let mut gobj = Map::new();
+                    gobj.insert("station_id".to_owned(), json!(g.station_id));
+                    gobj.insert("name".to_owned(), json!(g.name));
+                    gobj.insert("cumulative_dem_d8_km".to_owned(), json!(cum_g_km));
+                    gobj.insert("match_quality".to_owned(), json!(g.match_quality));
+                    if let Some(live) = find_live_station(&g.station_id, &g.name, g.lat, g.lon) {
+                        gobj.insert("status".to_owned(), json!(live.status));
+                        gobj.insert("level_m".to_owned(), json!(round2(live.level_m)));
+                        gobj.insert(
+                            "headroom_to_alert_m".to_owned(),
+                            json!(live.alert_m.map(|a| round2(a - live.level_m))),
+                        );
+                        gobj.insert(
+                            "headroom_to_danger_m".to_owned(),
+                            json!(live.danger_m.map(|d| round2(d - live.level_m))),
+                        );
+                        gobj.insert("delta_1h_m".to_owned(), json!(live.delta_1h_m));
+                        gobj.insert("delta_3h_m".to_owned(), json!(live.delta_3h_m));
+                        gobj.insert("trend".to_owned(), json!(live.trend));
+                        gobj.insert("updated_utc".to_owned(), json!(live.updated_utc));
+                    }
+                    Value::Object(gobj)
+                })
+                .collect();
+
+            json!({
+                "order": node.order,
+                "reach_id": node.reach_id,
+                "river_name": node.river_name,
+                "cumulative_dem_d8_km": round2(node.cumulative_dem_d8_km),
+                "mean_slope": node.mean_slope,
+                "regulated_by_dam": node.regulated_by_dam,
+                "tidal_backwater_zone": node.tidal_backwater_zone,
+                "confluence_label": node.confluence_label,
+                "gauges": gauges_out,
+                "hydraulic_travel_window_h": node.hydraulic_travel_window_h,
+            })
+        })
+        .collect();
+
+    let mut meta_val = meta.build();
+    if let Value::Object(ref mut m) = meta_val {
+        m.insert("dem_source".to_owned(), json!(graph.dem_source));
+        m.insert("dem_resolution_m".to_owned(), json!(graph.dem_resolution_m));
+    }
+
+    Ok(json!({
+        "status": "ok",
+        "coverage": true,
+        "forecast_status": "topology_and_observed_only",
+        "live_gauges_status": live_gauges_status,
+        "snap": Value::Object(snap_obj),
+        "upstream_rain": upstream_rain,
+        "downstream_chain": chain_out,
+        "constraints": trace.constraints,
+        "meta": meta_val,
     }))
 }
 
@@ -7276,6 +7831,261 @@ mod tests {
                 .as_array()
                 .is_some_and(|arr| arr.iter().any(|s| s["id"] == "synoptic_systems" && s["status"] == "experimental"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_trace_downstream_topology_rain_gauges_and_safety() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let ctx = dir.path().join("context");
+        let rdir = ctx.join("radar-2km");
+        std::fs::create_dir_all(&rdir).map_err(|e| e.to_string())?;
+        let now_s = now_epoch_secs();
+        let now_iso = format_utc_rfc3339(now_s).ok_or_else(|| "fmt now".to_owned())?;
+
+        // Minimal valid basin-flow-graph.v1.json with 2 reaches, 1 gauge, near-divide tile
+        let bfg = json!({
+            "schema_version": "basin-flow-graph.v1",
+            "generated_utc": now_iso,
+            "dem_source": "FABDEM-30m",
+            "dem_resolution_m": 30,
+            "coverage_bbox": { "south": 4.0, "west": 101.0, "north": 6.5, "east": 103.0 },
+            "tile_deg": 0.05,
+            "basins": [
+                {
+                    "basin_id": "basin-alpha",
+                    "name": "Alpha River",
+                    "outlet_lat": 6.20,
+                    "outlet_lon": 102.20,
+                    "area_km2": 2140.0,
+                    "bbox": [101.5, 4.5, 102.5, 6.25]
+                },
+                {
+                    "basin_id": "basin-beta",
+                    "name": "Beta River",
+                    "outlet_lat": 4.20,
+                    "outlet_lon": 102.50,
+                    "area_km2": 1500.0,
+                    "bbox": [101.5, 4.0, 102.5, 4.7]
+                }
+            ],
+            "reaches": [
+                {
+                    "reach_id": "r-001",
+                    "basin_id": "basin-alpha",
+                    "name": "Upper Alpha",
+                    "strahler_order": 4,
+                    "downstream_reach_id": "r-002",
+                    "confluence_lat": 5.50,
+                    "confluence_lon": 102.10,
+                    "confluence_label": "Confluence with Main Alpha",
+                    "dem_d8_distance_km": 24.5,
+                    "head_elev_m": 120.0,
+                    "tail_elev_m": 60.0,
+                    "mean_slope": 0.0024,
+                    "local_area_km2": 600.0,
+                    "upstream_area_km2": 600.0,
+                    "regulated_by_dam": false,
+                    "tidal_backwater_zone": false,
+                    "rain_sample_points": [[4.70, 101.85, 0.5], [4.85, 101.95, 0.5]],
+                    "gauges": [
+                        {
+                            "station_id": "G1001",
+                            "name": "Upper Alpha Bridge",
+                            "lat": 4.80,
+                            "lon": 101.92,
+                            "dist_from_reach_head_km": 10.2,
+                            "snap_distance_km": 0.15,
+                            "match_quality": "high"
+                        }
+                    ],
+                    "travel_window_h": null
+                },
+                {
+                    "reach_id": "r-002",
+                    "basin_id": "basin-alpha",
+                    "name": "Main Alpha",
+                    "strahler_order": 5,
+                    "downstream_reach_id": null,
+                    "dem_d8_distance_km": 40.0,
+                    "head_elev_m": 60.0,
+                    "tail_elev_m": 1.8,
+                    "mean_slope": 0.0014,
+                    "local_area_km2": 1540.0,
+                    "upstream_area_km2": 2140.0,
+                    "regulated_by_dam": false,
+                    "tidal_backwater_zone": true,
+                    "rain_sample_points": [[5.80, 102.15, 1.0]],
+                    "gauges": [],
+                    "travel_window_h": null
+                }
+            ],
+            "tile_index": {
+                "94_2037": [
+                    {
+                        "reach_id": "r-001",
+                        "basin_id": "basin-alpha",
+                        "rep_lat": 4.72,
+                        "rep_lon": 101.87,
+                        "divide_distance_km": 1.1,
+                        "alt_reach_id": "r-002",
+                        "alt_basin_id": "basin-beta"
+                    }
+                ]
+            }
+        });
+        std::fs::write(
+            ctx.join("basin-flow-graph.v1.json"),
+            serde_json::to_vec(&bfg).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Radar steps (-60, 0, +60) for upstream_rain
+        let rmeta = json!({
+            "issued_utc": now_iso,
+            "bounds": [101.0, 4.0, 103.0, 6.5],
+            "max_mm_hr": 60.0,
+            "steps_min": [-60, 0, 60]
+        });
+        std::fs::write(
+            rdir.join("meta.json"),
+            serde_json::to_vec(&rmeta).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        for sm in [-60, 0, 60] {
+            write_solid_png(
+                &rdir.join(format!("step_{sm}.png")),
+                4,
+                4,
+                png::ColorType::Grayscale,
+                &[128],
+            )?;
+        }
+
+        // Live waterlevels matching station_id G1001
+        let rivers = json!({
+            "updated_utc": now_iso,
+            "stations": [{
+                "station_id": "G1001",
+                "name": "Upper Alpha Bridge",
+                "region": "Alpha State",
+                "lat": 4.80,
+                "lon": 101.92,
+                "level_m": 105.20,
+                "alert_m": 108.10,
+                "danger_m": 109.70,
+                "status": "Normal",
+                "trend": "rising",
+                "delta_1h_m": 0.45,
+                "delta_3h_m": 1.60,
+                "updated_utc": now_iso
+            }]
+        });
+        std::fs::write(
+            ctx.join("waterlevels-live.json"),
+            serde_json::to_vec(&rivers).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let state = ApiState::open(dir.path())
+            .map_err(|e| e.to_string())?
+            .with_context_dir(ctx.clone());
+
+        // 1. Trace by (lat, lon) near watershed divide
+        let res = run_tool(&state, "trace_downstream", json!({ "lat": 4.72, "lon": 101.87 }))?;
+        assert_eq!(res["status"], "ok");
+        assert_eq!(res["coverage"], true);
+        assert_eq!(res["forecast_status"], "topology_and_observed_only");
+        assert_eq!(res["live_gauges_status"], "ok");
+        assert_eq!(res["snap"]["near_divide"], true);
+        assert_eq!(res["snap"]["alternative_basin"]["basin_id"], "basin-beta");
+        assert_eq!(res["upstream_rain"]["source"], "radar-2km");
+        assert!(res["upstream_rain"]["past_3h_mean_mm"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(res["upstream_rain"]["next_3h_mean_mm"].as_f64().unwrap_or(0.0) > 0.0);
+        assert_eq!(res["downstream_chain"].as_array().map(Vec::len), Some(2));
+        let g0 = &res["downstream_chain"][0]["gauges"][0];
+        assert_eq!(g0["station_id"], "G1001");
+        assert_eq!(g0["headroom_to_alert_m"], 2.9);
+        assert_eq!(g0["headroom_to_danger_m"], 4.5);
+        assert_eq!(g0["delta_3h_m"], 1.6);
+        assert!(res["downstream_chain"][0]["hydraulic_travel_window_h"].is_null());
+
+        // Ensure zero fabricated forecast keys exist anywhere in the topology-only payload
+        let raw_text = serde_json::to_string(&res).map_err(|e| e.to_string())?;
+        for forbidden in [
+            "predicted_stage_m",
+            "predicted_status",
+            "eta_to_alert_h",
+            "eta_to_danger_h",
+            "peak_discharge_m3_s",
+        ] {
+            assert!(!raw_text.contains(forbidden), "forbidden key {forbidden} present");
+        }
+
+        // 2. Trace by station_id & unknown station_id -> station_not_found
+        let by_sid = run_tool(&state, "trace_downstream", json!({ "station_id": "G1001" }))?;
+        assert_eq!(by_sid["status"], "ok");
+        assert_eq!(by_sid["snap"]["reach_id"], "r-001");
+        let bad_sid = run_tool(
+            &state,
+            "trace_downstream",
+            json!({ "station_id": "DOES_NOT_EXIST_999" }),
+        )?;
+        assert_eq!(bad_sid["status"], "station_not_found");
+        assert_eq!(bad_sid["coverage"], true);
+
+        // 2b. When radar has only [0, 60] (no negative steps), past_3h_* must be null (never fabricated from t=0)
+        let rmeta_no_past = json!({
+            "issued_utc": now_iso,
+            "bounds": [101.0, 4.0, 103.0, 6.5],
+            "max_mm_hr": 60.0,
+            "steps_min": [0, 60]
+        });
+        std::fs::write(
+            rdir.join("meta.json"),
+            serde_json::to_vec(&rmeta_no_past).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let no_past = run_tool(&state, "trace_downstream", json!({ "lat": 4.72, "lon": 101.87 }))?;
+        assert!(no_past["upstream_rain"]["past_3h_mean_mm"].is_null());
+        assert!(no_past["upstream_rain"]["past_3h_max_mm"].is_null());
+        assert!(no_past["upstream_rain"]["next_3h_mean_mm"].as_f64().unwrap_or(0.0) > 0.0);
+
+        // 2c. Stale radar (>30 min) is skipped instead of served
+        let stale_iso = format_utc_rfc3339(now_s - 3600).ok_or_else(|| "fmt stale".to_owned())?;
+        let rmeta_stale = json!({
+            "issued_utc": stale_iso,
+            "bounds": [101.0, 4.0, 103.0, 6.5],
+            "max_mm_hr": 60.0,
+            "steps_min": [-60, 0, 60]
+        });
+        std::fs::write(
+            rdir.join("meta.json"),
+            serde_json::to_vec(&rmeta_stale).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let stale_res = run_tool(&state, "trace_downstream", json!({ "lat": 4.72, "lon": 101.87 }))?;
+        assert!(stale_res["upstream_rain"].is_null());
+
+        // 3. Out-of-coverage coordinate
+        let ooc = run_tool(&state, "trace_downstream", json!({ "lat": 25.0, "lon": 120.0 }))?;
+        assert_eq!(ooc["status"], "no_basin_graph_coverage");
+        assert_eq!(ooc["coverage"], false);
+
+        // 4. get_system_status registers basin_flow_graph subsystem
+        let st = run_tool(&state, "get_system_status", json!({}))?;
+        assert!(st["subsystems"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|s| s["id"] == "basin_flow_graph" && s["status"] == "active")
+        }));
+
+        // 5. Missing waterlevels degrades cleanly (topology intact, live_gauges_status=unavailable)
+        std::fs::remove_file(ctx.join("waterlevels-live.json")).map_err(|e| e.to_string())?;
+        let degraded = run_tool(&state, "trace_downstream", json!({ "station_id": "G1001" }))?;
+        assert_eq!(degraded["status"], "ok");
+        assert_eq!(degraded["live_gauges_status"], "unavailable");
+        assert!(degraded["downstream_chain"][0]["gauges"][0].get("level_m").is_none());
+
         Ok(())
     }
 }
