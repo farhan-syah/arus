@@ -1066,22 +1066,33 @@ pub fn run_river_network_cancellable(
 
                     let q_signed = if dh > 0.0 {
                         // Tributary drains into mainstem.
-                        if h_t < 0.08 {
+                        if h_t < 0.15 {
                             0.0
                         } else {
                             let h_eff = (h_stage_t - z_sill).max(0.0);
                             let q_hyd = 0.60 * w_j * h_eff * (2.0 * 9.81 * dh).sqrt();
-                            let q_in_t = q_long_t.max(0.0)
+                            // Right boundary of a tributary is a Wall (Q_right = 0), so cell-centered
+                            // q_long_t is ~0.5 * Q_in; use upstream neighbor discharge when available.
+                            let q_up_t = if trib_c > 0 {
+                                cur_states[b_idx][trib_c - 1]
+                                    .3
+                                    .max(2.0 * q_long_t)
+                                    .max(0.0)
+                            } else {
+                                (2.0 * q_long_t).max(0.0)
+                            };
+                            let q_in_t = q_up_t
                                 + spec.run_runoff_q_m3_s[step_idx][b_idx][trib_c].max(0.0)
                                 + trib_exfil_q[b_idx][trib_c];
-                            let q_eq =
-                                0.85 * (v_eq / sub_dt + (a_m / (a_t + a_m)) * q_in_t);
-                            let q_avail = 0.35 * v_t / sub_dt + 0.85 * q_in_t;
+                            let q_eq = 0.85 * (v_eq / sub_dt) + q_in_t;
+                            // Strictly bound withdrawal by water already stored in donor cell so
+                            // reversing tidal or receding flood waves can never drain a cell dry mid-step.
+                            let q_avail = 0.35 * v_t / sub_dt;
                             q_hyd.min(q_eq).min(q_avail)
                         }
                     } else {
                         // Mainstem floods upstream into tributary (2-way backwater).
-                        if h_m < 0.08 {
+                        if h_m < 0.15 {
                             0.0
                         } else {
                             let h_eff = (h_stage_m - z_sill).max(0.0);
@@ -1120,15 +1131,8 @@ pub fn run_river_network_cancellable(
                     } else {
                         (parent_b, conf_c, -q_s)
                     };
-                    let (_, _, v_d, q_long_d) = cur_states[d_b][d_c];
-                    let q_in_d = if q_s > 0.0 {
-                        q_long_d.max(0.0)
-                            + spec.run_runoff_q_m3_s[step_idx][d_b][d_c].max(0.0)
-                            + trib_exfil_q[d_b][d_c]
-                    } else {
-                        0.0
-                    };
-                    let cap = (0.35 * v_d / sub_dt + 0.85 * q_in_d).max(0.0);
+                    let (_, _, v_d, _) = cur_states[d_b][d_c];
+                    let cap = (0.35 * v_d / sub_dt).max(0.0);
                     let sum_d = donor_sum[d_b][d_c];
                     let scale = if sum_d > cap && sum_d > 0.0 {
                         cap / sum_d
@@ -1136,7 +1140,8 @@ pub fn run_river_network_cancellable(
                         1.0
                     };
                     let q_eff = mag * scale;
-                    if q_eff <= 1.0e-2 {
+                    let q_floor = (1.0e-2_f64).max(v_d * 1.0e-7);
+                    if q_eff <= q_floor {
                         continue;
                     }
                     if q_s > 0.0 {
@@ -1177,8 +1182,9 @@ pub fn run_river_network_cancellable(
                         + junction_in_q[b_idx][i]
                         + tr.groundwater_to_river_m3 / dt;
                     let q_out_raw = tr.river_to_groundwater_m3 / dt + junction_out_q[b_idx][i];
-                    let q_in = if q_in_raw > 1.0e-2 { q_in_raw } else { 0.0 };
-                    let q_out = if q_out_raw > 1.0e-2 { q_out_raw } else { 0.0 };
+                    let net_q = q_in_raw - q_out_raw;
+                    let q_in = if net_q > 1.0e-2 { net_q } else { 0.0 };
+                    let q_out = if -net_q > 1.0e-2 { -net_q } else { 0.0 };
                     lateral_inputs.push(ChannelLateralInput::Inflow {
                         boundary_id: format!("in-{}", c.id),
                         amount: WaterAmount::Rate {
@@ -1254,8 +1260,9 @@ pub fn run_river_network_cancellable(
                             + tr.groundwater_to_river_m3 / dt;
                         let q_out_raw =
                             tr.river_to_groundwater_m3 / dt + junction_out_q[b_idx][i];
-                        let q_in = if q_in_raw > 1.0e-2 { q_in_raw } else { 0.0 };
-                        let q_out = if q_out_raw > 1.0e-2 { q_out_raw } else { 0.0 };
+                        let net_q = q_in_raw - q_out_raw;
+                        let q_in = if net_q > 1.0e-2 { net_q } else { 0.0 };
+                        let q_out = if -net_q > 1.0e-2 { -net_q } else { 0.0 };
                         lateral_inputs.push(ChannelLateralInput::Inflow {
                             boundary_id: format!("in-{}", c.id),
                             amount: WaterAmount::Rate {
@@ -1980,6 +1987,142 @@ mod tests {
         assert!(
             (trib_depth - 1.0).abs() < 0.12,
             "shallower tributary (bed 1.5 m) must rise from 0.2 m to ~1.0 m depth under 2.5 m mainstem stage, got {trib_depth:.3} m"
+        );
+    }
+
+    #[test]
+    fn two_way_junction_steady_throughput_has_minimal_head_loss() {
+        use crate::reach_extract::{ExtractedBranch, ExtractedJunction, ExtractedReachCell};
+        use crate::river_reach::ReachCellSpec;
+
+        // Reproduces a lowland alluvial confluence (bed 1.33 m -> 1.31 m, width 73 m, L 1700 m)
+        // carrying 60 m^3/s steady throughput at 900s sync: must pass without artificial head pileup.
+        let cols = 4;
+        let rows = 2;
+        let n_2d = cols * rows;
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: cols,
+                rows,
+                dx_m: 1_700.0,
+                dy_m: 1_700.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "steady-confluence-headloss-test",
+            vec![Some(10.0); n_2d],
+        )
+        .unwrap();
+
+        let make_cell = |id: &str, aq: usize, bed: f64, width: f64| ExtractedReachCell {
+            spec: ReachCellSpec {
+                id: id.to_owned(),
+                aquifer_cell: aq,
+                length_m: 1_700.0,
+                width_m: width,
+                side_slope_h_per_v: 0.0,
+                bed_elevation_m: bed,
+                maximum_depth_m: 16.0,
+                manning_n: 0.035,
+                conductance_m2_per_s: 0.0,
+                initial_depth_m: 3.5,
+            },
+            grid_cell: aq,
+            column: aq % cols,
+            row: aq / cols,
+            floodplain_elevation_m: 9.0,
+            bankfull_depth_m: 7.3,
+            contributing_area_m2: 100.0e6,
+            incremental_area_m2: 20.0e6,
+            distance_from_headwater_m: 1_700.0,
+        };
+
+        let trib = ExtractedBranch {
+            id: "trib".to_owned(),
+            strahler_order: 2,
+            downstream_branch: Some(1),
+            confluence_cell: Some(0),
+            cells: vec![
+                make_cell("t0", 0, 1.45, 73.0),
+                make_cell("t1", 1, 1.39, 73.0),
+                make_cell("t2", 2, 1.33, 73.0),
+            ],
+        };
+        let main = ExtractedBranch {
+            id: "main".to_owned(),
+            strahler_order: 3,
+            downstream_branch: None,
+            confluence_cell: None,
+            cells: vec![
+                make_cell("m0", 4, 1.31, 75.0),
+                make_cell("m1", 5, 1.25, 75.0),
+                make_cell("m2", 6, 1.19, 75.0),
+            ],
+        };
+        let network = ExtractedRiverNetwork {
+            branches: vec![trib, main],
+            junctions: vec![ExtractedJunction {
+                grid_cell: 4,
+                downstream_branch: 1,
+                downstream_cell: 0,
+                upstream_branches: vec![0],
+            }],
+            cell_to_branch: vec![None; n_2d],
+            contributing_area_m2: vec![100.0e6; n_2d],
+            filled_elevation_m: vec![Some(10.0); n_2d],
+            outlet_cell: 6,
+        };
+
+        let n_steps = 8;
+        let runoff: Vec<Vec<Vec<f64>>> = (0..n_steps)
+            .map(|_| vec![vec![60.0, 0.0, 0.0], vec![0.0, 0.0, 0.0]])
+            .collect();
+        let spec = RiverNetworkSpec {
+            terrain,
+            groundwater: GroundwaterSpec {
+                aquifer_bottom_m: vec![-10.0; n_2d],
+                specific_yield: vec![0.15; n_2d],
+                hydraulic_conductivity_m_per_s: vec![1e-5; n_2d],
+                surface_leakance_per_s: vec![0.0; n_2d],
+                recharge_fraction: 1.0,
+                initial_head_m: Some(vec![0.0; n_2d]),
+                constant_head_m: None,
+                allow_losing_seepage: false,
+                step_interval_s: 0.0,
+                root_zone: None,
+            },
+            network,
+            downstream_stage_m: 4.7,
+            spin_up_infiltration_m: Vec::new(),
+            spin_up_pet_m: Vec::new(),
+            spin_up_dt_s: 86_400.0,
+            run_infiltration_m: vec![vec![0.0; n_2d]; n_steps],
+            run_pet_m: vec![vec![0.0; n_2d]; n_steps],
+            run_runoff_q_m3_s: runoff,
+            run_dt_s: 3_600.0,
+            junction_sync_dt_s: Some(900.0),
+            downstream_stage_series_m: None,
+            enable_trunk_floodplain_spill: false,
+            probe_cells: Vec::new(),
+            controlled_releases: Vec::new(),
+            initial_checkpoint: None,
+            surface_frame_stride_steps: None,
+            run_surface_rain_m_per_s: None,
+            initial_stage_anchors: Vec::new(),
+            coastal_hat_m: None,
+        };
+
+        let report = run_river_network(&spec).expect("steady throughput confluence succeeds");
+        assert!(report.max_branch_residual_m3 < 1e-2);
+        let h_trib = report.branches[0].final_cells[2].stage_m;
+        let h_main = report.branches[1].final_cells[0].stage_m;
+        let dh = h_trib - h_main;
+        assert!(
+            dh.abs() < 0.15,
+            "confluence head jump must stay < 0.15 m under 60 m^3/s steady flow, got dh={dh:.3} m (trib={h_trib:.3}, main={h_main:.3})"
         );
     }
 }
