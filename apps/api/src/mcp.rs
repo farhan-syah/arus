@@ -958,6 +958,7 @@ fn tool_definitions() -> Value {
                     },
                     "horizon_hours": { "type": "number", "minimum": 0, "maximum": 24, "default": 6 },
                     "tier": { "type": "string", "enum": ["all", "warning", "watch"], "default": "all" },
+                    "ibf_tier": { "type": "string", "enum": ["all", "red", "amber", "yellow"], "default": "all" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
                 },
                 "additionalProperties": false
@@ -1412,6 +1413,15 @@ fn risk_rank(level: &str) -> u8 {
     }
 }
 
+fn ibf_tier_rank(ibf_tier: Option<&str>, legacy_tier: &str) -> u8 {
+    match ibf_tier {
+        Some("red") => 3,
+        Some("amber") => 2,
+        Some("yellow") => 1,
+        _ => risk_rank(legacy_tier),
+    }
+}
+
 fn max_risk<'a>(a: &'a str, b: &'a str) -> &'a str {
     if risk_rank(b) > risk_rank(a) { b } else { a }
 }
@@ -1486,6 +1496,20 @@ struct RawAlertItem {
     peak_12h_mm: Option<f64>,
     #[serde(default)]
     peak_24h_mm: Option<f64>,
+    #[serde(default)]
+    ibf_tier: Option<String>,
+    #[serde(default)]
+    severity: Option<String>,
+    #[serde(default)]
+    ibi_score: Option<f64>,
+    #[serde(default)]
+    runoff_q_mm: Option<f64>,
+    #[serde(default)]
+    api_72h_mm: Option<f64>,
+    #[serde(default)]
+    hydro_escalated: Option<bool>,
+    #[serde(default, alias = "jps_status")]
+    hydro_status: Option<String>,
 }
 
 const fn default_alert_radius() -> f64 {
@@ -1500,6 +1524,20 @@ struct NormalizedAlert {
     lon: f64,
     radius_km: f64,
     tier: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ibf_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    severity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ibi_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runoff_q_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_72h_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hydro_escalated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hydro_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trigger: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3798,6 +3836,13 @@ fn compute_single_site_verdict(
                         lon: a.lon,
                         radius_km: a.radius_km,
                         tier: a.tier.to_ascii_lowercase(),
+                        ibf_tier: a.ibf_tier.as_deref().map(str::to_ascii_lowercase),
+                        severity: a.severity.as_deref().map(str::to_ascii_lowercase),
+                        ibi_score: a.ibi_score.map(round2),
+                        runoff_q_mm: a.runoff_q_mm.map(round2),
+                        api_72h_mm: a.api_72h_mm.map(round2),
+                        hydro_escalated: a.hydro_escalated,
+                        hydro_status: a.hydro_status.as_deref().map(str::to_ascii_lowercase),
                         trigger: a.trigger.clone(),
                         source: frame.source.clone(),
                         label: a.label.clone(),
@@ -4312,6 +4357,14 @@ fn tool_list_active_alerts(state: &ApiState, args: Value) -> Result<Value, Strin
     if !matches!(tier_filter.as_str(), "all" | "warning" | "watch") {
         return Err("tier must be 'all', 'warning', or 'watch'".to_owned());
     }
+    let ibf_tier_filter = args
+        .get("ibf_tier")
+        .and_then(|v| v.as_str())
+        .unwrap_or("all")
+        .to_ascii_lowercase();
+    if !matches!(ibf_tier_filter.as_str(), "all" | "red" | "amber" | "yellow") {
+        return Err("ibf_tier must be 'all', 'red', 'amber', or 'yellow'".to_owned());
+    }
     let limit = args
         .get("limit")
         .and_then(|v| v.as_u64())
@@ -4436,6 +4489,10 @@ fn tool_list_active_alerts(state: &ApiState, args: Value) -> Result<Value, Strin
             if tier_filter != "all" && tier_lc != tier_filter {
                 continue;
             }
+            let ibf_tier_lc = a.ibf_tier.as_deref().map(str::to_ascii_lowercase);
+            if ibf_tier_filter != "all" && ibf_tier_lc.as_deref() != Some(ibf_tier_filter.as_str()) {
+                continue;
+            }
             let alert_state = extract_alert_state(a.state.as_deref(), a.label.as_deref());
             let nearest_ref = ref_points
                 .iter()
@@ -4493,6 +4550,13 @@ fn tool_list_active_alerts(state: &ApiState, args: Value) -> Result<Value, Strin
                 lon: a.lon,
                 radius_km: a.radius_km,
                 tier: tier_lc,
+                ibf_tier: ibf_tier_lc,
+                severity: a.severity.as_deref().map(str::to_ascii_lowercase),
+                ibi_score: a.ibi_score.map(round2),
+                runoff_q_mm: a.runoff_q_mm.map(round2),
+                api_72h_mm: a.api_72h_mm.map(round2),
+                hydro_escalated: a.hydro_escalated,
+                hydro_status: a.hydro_status.as_deref().map(str::to_ascii_lowercase),
                 trigger: a.trigger.clone(),
                 source: frame.source.clone(),
                 label: a.label.clone(),
@@ -4511,8 +4575,8 @@ fn tool_list_active_alerts(state: &ApiState, args: Value) -> Result<Value, Strin
             let replace = match dedup.get(&key) {
                 None => true,
                 Some(prev) => {
-                    let r_new = risk_rank(&cand.tier);
-                    let r_old = risk_rank(&prev.tier);
+                    let r_new = ibf_tier_rank(cand.ibf_tier.as_deref(), &cand.tier);
+                    let r_old = ibf_tier_rank(prev.ibf_tier.as_deref(), &prev.tier);
                     r_new > r_old
                         || (r_new == r_old
                             && cand.peak_mm_hr.unwrap_or(0.0) > prev.peak_mm_hr.unwrap_or(0.0))
@@ -4526,8 +4590,8 @@ fn tool_list_active_alerts(state: &ApiState, args: Value) -> Result<Value, Strin
 
     let mut list: Vec<NormalizedAlert> = dedup.into_values().collect();
     list.sort_by(|a, b| {
-        risk_rank(&b.tier)
-            .cmp(&risk_rank(&a.tier))
+        ibf_tier_rank(b.ibf_tier.as_deref(), &b.tier)
+            .cmp(&ibf_tier_rank(a.ibf_tier.as_deref(), &a.tier))
             .then_with(|| {
                 b.peak_mm_hr
                     .unwrap_or(0.0)
@@ -8085,6 +8149,175 @@ mod tests {
         assert_eq!(degraded["status"], "ok");
         assert_eq!(degraded["live_gauges_status"], "unavailable");
         assert!(degraded["downstream_chain"][0]["gauges"][0].get("level_m").is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_ibf_alert_fields_and_filtering() -> Result<(), String> {
+        let (_tmp, state) = build_fixture_state()?;
+        let ctx = state
+            .context_dir
+            .clone()
+            .ok_or_else(|| "missing context_dir".to_owned())?;
+        let now_s = now_epoch_secs();
+        let now_iso = format_utc_rfc3339(now_s).ok_or_else(|| "fmt now".to_owned())?;
+        let alerts_doc = json!({
+            "version": "alerts-v1",
+            "cycle_id": "ibf-test",
+            "issued_utc": now_iso,
+            "frames": [{
+                "valid_ms": now_s * 1000,
+                "lead_min": 0,
+                "source": "obs",
+                "alerts": [
+                    {
+                        "event_id": "ev-red",
+                        "lat": 4.7,
+                        "lon": 103.3,
+                        "radius_km": 10.0,
+                        "tier": "warning",
+                        "ibf_tier": "RED",
+                        "severity": "DANGER",
+                        "ibi_score": 12.834,
+                        "runoff_q_mm": 38.381,
+                        "api_72h_mm": 252.74,
+                        "hydro_escalated": true,
+                        "jps_status": "DANGER",
+                        "peak_mm_hr": 40.5,
+                        "label": "Alpha Basin, Eastland"
+                    },
+                    {
+                        "event_id": "ev-amber",
+                        "lat": 5.1,
+                        "lon": 102.9,
+                        "radius_km": 10.0,
+                        "tier": "watch",
+                        "ibf_tier": "amber",
+                        "severity": "warning",
+                        "ibi_score": 6.2,
+                        "runoff_q_mm": 18.4,
+                        "api_72h_mm": 120.0,
+                        "hydro_escalated": false,
+                        "hydro_status": "warning",
+                        "peak_mm_hr": 22.0,
+                        "label": "Beta Basin, Eastland"
+                    },
+                    {
+                        "event_id": "ev-yellow",
+                        "lat": 5.5,
+                        "lon": 102.5,
+                        "radius_km": 10.0,
+                        "tier": "watch",
+                        "ibf_tier": "yellow",
+                        "severity": "advisory",
+                        "ibi_score": 3.1,
+                        "peak_mm_hr": 25.0,
+                        "label": "Gamma Basin, Eastland"
+                    },
+                    {
+                        "event_id": "ev-legacy",
+                        "lat": 6.0,
+                        "lon": 102.2,
+                        "radius_km": 10.0,
+                        "tier": "warning",
+                        "peak_mm_hr": 30.0,
+                        "label": "Legacy Basin, Eastland"
+                    }
+                ]
+            }]
+        });
+        std::fs::write(
+            ctx.join("alerts-live.json"),
+            serde_json::to_vec(&alerts_doc).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Default list returns all 4 alerts, sorted with red before legacy warning/amber before yellow.
+        let all = run_tool(&state, "list_active_alerts", json!({ "horizon_hours": 6 }))?;
+        assert_eq!(all["total_matched"], 4);
+        let arr = all["alerts"].as_array().ok_or_else(|| "alerts array".to_owned())?;
+        assert_eq!(arr[0]["event_id"], "ev-red");
+        assert_eq!(arr[0]["ibf_tier"], "red");
+        assert_eq!(arr[0]["severity"], "danger");
+        assert_eq!(arr[0]["ibi_score"], 12.83);
+        assert_eq!(arr[0]["runoff_q_mm"], 38.38);
+        assert_eq!(arr[0]["api_72h_mm"], 252.74);
+        assert_eq!(arr[0]["hydro_escalated"], true);
+        assert_eq!(arr[0]["hydro_status"], "danger");
+        assert!(arr[0].get("jps_status").is_none());
+
+        // Legacy alert omits absent IBF fields cleanly.
+        let legacy = arr
+            .iter()
+            .find(|a| a["event_id"] == "ev-legacy")
+            .ok_or_else(|| "missing legacy".to_owned())?;
+        assert_eq!(legacy["tier"], "warning");
+        assert!(legacy.get("ibf_tier").is_none());
+        assert!(legacy.get("severity").is_none());
+        assert!(legacy.get("ibi_score").is_none());
+        assert!(legacy.get("hydro_escalated").is_none());
+        assert!(legacy.get("hydro_status").is_none());
+
+        // ibf_tier ordering: amber outranks yellow even when yellow has higher peak_mm_hr.
+        let amber_idx = arr
+            .iter()
+            .position(|a| a["event_id"] == "ev-amber")
+            .ok_or_else(|| "missing amber".to_owned())?;
+        let yellow_idx = arr
+            .iter()
+            .position(|a| a["event_id"] == "ev-yellow")
+            .ok_or_else(|| "missing yellow".to_owned())?;
+        assert!(amber_idx < yellow_idx);
+
+        // ibf_tier filter isolates individual tiers.
+        let only_amber = run_tool(
+            &state,
+            "list_active_alerts",
+            json!({ "ibf_tier": "amber", "horizon_hours": 6 }),
+        )?;
+        assert_eq!(only_amber["total_matched"], 1);
+        assert_eq!(only_amber["alerts"][0]["event_id"], "ev-amber");
+        assert_eq!(only_amber["alerts"][0]["hydro_status"], "warning");
+        assert_eq!(only_amber["alerts"][0]["hydro_escalated"], false);
+
+        let only_yellow = run_tool(
+            &state,
+            "list_active_alerts",
+            json!({ "ibf_tier": "yellow", "horizon_hours": 6 }),
+        )?;
+        assert_eq!(only_yellow["total_matched"], 1);
+        assert_eq!(only_yellow["alerts"][0]["event_id"], "ev-yellow");
+        assert_eq!(only_yellow["alerts"][0]["severity"], "advisory");
+
+        // Existing tier filter remains backwards-compatible.
+        let only_warning = run_tool(
+            &state,
+            "list_active_alerts",
+            json!({ "tier": "warning", "horizon_hours": 6 }),
+        )?;
+        assert_eq!(only_warning["total_matched"], 2);
+
+        // Invalid ibf_tier is rejected.
+        assert!(run_tool(&state, "list_active_alerts", json!({ "ibf_tier": "purple" })).is_err());
+
+        // get_site_verdict propagates IBF fields on matched active_alerts.
+        let sv = run_tool(&state, "get_site_verdict", json!({ "lat": 4.7, "lon": 103.3 }))?;
+        let sv_alert = &sv["active_alerts"][0];
+        assert_eq!(sv_alert["ibf_tier"], "red");
+        assert_eq!(sv_alert["severity"], "danger");
+        assert_eq!(sv_alert["ibi_score"], 12.83);
+        assert_eq!(sv_alert["hydro_escalated"], true);
+        assert_eq!(sv_alert["hydro_status"], "danger");
+
+        // get_area_briefing propagates IBF fields via list_active_alerts.
+        let br = run_tool(
+            &state,
+            "get_area_briefing",
+            json!({ "region": "Eastland", "horizon_hours": 6 }),
+        )?;
+        assert_eq!(br["top_alerts"][0]["ibf_tier"], "red");
+        assert_eq!(br["top_alerts"][0]["hydro_status"], "danger");
 
         Ok(())
     }

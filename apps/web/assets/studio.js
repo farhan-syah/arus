@@ -2968,7 +2968,7 @@ function renderSiteVerdict(isFrameTick = false) {
   if (obsRain !== null && obsRain >= 5.0) contributors.push(`Observed Rain (${fmtRain(obsRain, 1)})`);
   else if (pointRain >= 5.0) contributors.push(`Forecast Rain (${fmtRain(pointRain, 1)})`);
   if (ff1Hit && Number.isFinite(ff1Hit.s1Sat)) contributors.push(`Soil Moisture ${Math.round(ff1Hit.s1Sat * 100)}%`);
-  if (activeFfr && ff1DepthM < cut) contributors.push(`Flash Flood ${activeFfr.tier === 'warning' ? 'Warning' : 'Watch'}`);
+  if (activeFfr && ff1DepthM < cut) contributors.push(`Flash Flood ${resolveFlashFloodIbf(activeFfr).label}`);
   const contribText = contributors.length ? contributors.join(' · ') : 'None (Clear)';
 
   const isWaterChannel = locCtx.kind === 'river';
@@ -3070,13 +3070,14 @@ function renderSiteVerdict(isFrameTick = false) {
     msg = shownNetM >= cut
       ? `Shallow ponding up to ${fmtDepth(shownNetM, 2)} above floor (${fmtDepth(shownGroundM, 2)} ground)${peakNote}.`
       : `Forecast peak ${fmtDepth(cf1NetM, 2)} above floor (${fmtDepth(cf1PeakM, 2)} ground).`;
-  } else if (activeFfr && activeFfr.tier === 'warning') {
+  } else if (activeFfr && resolveFlashFloodIbf(activeFfr).ibfTier === 'red') {
     lvl = 'danger';
-    label = 'FLASH FLOOD WARNING';
+    label = 'FLASH FLOOD EMERGENCY';
     msg = `Intense rainfall (${fmtRain(activeFfr.peakMmHr, 1)}). Expect rapid street and drain ponding.`;
   } else if (activeFfr || (pointFfi !== null && pointFfi >= 1.0 && pointRain >= 5.0)) {
     lvl = 'moderate';
-    label = 'FLASH FLOOD WATCH';
+    const ibfLabel = activeFfr ? resolveFlashFloodIbf(activeFfr).label.toUpperCase() : 'ADVISORY';
+    label = `FLASH FLOOD ${ibfLabel}`;
     const rateTxt = activeFfr ? fmtRain(activeFfr.peakMmHr, 1) : fmtRain(pointRain, 1);
     msg = `${pointRain >= 10.0 || (activeFfr && activeFfr.peakMmHr >= 10.0) ? 'Heavy rain' : 'Sustained rain'} (${rateTxt}). Avoid low-lying roads and underpasses.`;
   } else if (pointRain >= 10.0) {
@@ -3134,7 +3135,7 @@ function renderSiteVerdict(isFrameTick = false) {
   if (padBtn) padBtn.style.display = state.profile === 'public' ? 'none' : '';
   const statusDisp = isFlooded
     ? recInfo.label
-    : (activeFfr ? (activeFfr.tier === 'warning' ? 'Flash Risk' : 'Watch') : (pointRain >= 2.0 ? 'Raining' : 'Clear'));
+    : (activeFfr ? resolveFlashFloodIbf(activeFfr).shortLabel : (pointRain >= 2.0 ? 'Raining' : 'Clear'));
   const isFfrOnly = !isFlooded && ff1DepthM < cut && Boolean(activeFfr || (pointFfi !== null && pointFfi >= 0.8));
   const svActionsEl = $('sv-actions');
   const svRiverGaugeEl = $('sv-river-gauge');
@@ -3281,8 +3282,11 @@ function renderSiteVerdict(isFrameTick = false) {
       <div class="mini-stat mini-stat-wide"><div class="mini-k">Drivers</div><div class="mini-v">${_escShelter(contribText)}</div></div>
     `;
   } else if (isFfrOnly) {
-    const ffrColor = (activeFfr?.tier === 'warning' || (pointFfi || 0) >= 1.2) ? '#dc2626' : '#d97706';
-    const ffrTier = (activeFfr?.tier === 'warning' || (pointFfi || 0) >= 1.2) ? 'Warning' : 'Watch';
+    const activeIbf = activeFfr ? resolveFlashFloodIbf(activeFfr) : null;
+    const ffrColor = (activeIbf?.ibfTier === 'red' || (pointFfi || 0) >= 1.2)
+      ? '#dc2626'
+      : (activeIbf?.ibfTier === 'amber' ? '#ea580c' : '#a16207');
+    const ffrTier = activeIbf ? activeIbf.label : ((pointFfi || 0) >= 1.2 ? 'Red Emergency' : 'Yellow Advisory');
     const p3hDisp = activeFfr && Number.isFinite(activeFfr.peakP3h) ? `${activeFfr.peakP3h.toFixed(0)} mm` : '—';
     const radDisp = activeFfr && Number.isFinite(activeFfr.radiusKm) ? `~${Math.round(activeFfr.radiusKm)} km` : 'Local';
     $('sv-stats').innerHTML = `
@@ -9222,14 +9226,22 @@ function renderAlertsButtonAndDropdown(clusters) {
   const totalCount = clusters.length + ffrAlerts.length;
 
   let maxSev = 'none';
+  let maxFromIbfYellow = false;
   for (const c of clusters) {
-    if (severityRank(c.severity) > severityRank(maxSev)) maxSev = c.severity;
+    if (severityRank(c.severity) > severityRank(maxSev)) {
+      maxSev = c.severity;
+      maxFromIbfYellow = false;
+    }
   }
   for (const a of ffrAlerts) {
-    const aSev = a.tier === 'warning' ? 'danger' : 'warning';
-    if (severityRank(aSev) > severityRank(maxSev)) maxSev = aSev;
+    const ibf = resolveFlashFloodIbf(a);
+    const aSev = ibf.severity;
+    if (severityRank(aSev) > severityRank(maxSev)) {
+      maxSev = aSev;
+      maxFromIbfYellow = ibf.ibfTier === 'yellow';
+    }
   }
-  btn.className = `btn btn-xs alert-btn ${maxSev}`;
+  btn.className = `btn btn-xs alert-btn ${maxSev}${maxFromIbfYellow ? ' ibf-yellow' : ''}`;
   badge.textContent = String(totalCount);
   btn.title = totalCount
     ? `${totalCount} active flood & flash-flood alert${totalCount === 1 ? '' : 's'} (max: ${severityLabel(maxSev)})`
@@ -9261,6 +9273,7 @@ function renderAlertsButtonAndDropdown(clusters) {
     hdr.textContent = `Flash Flood Risk (${ffrAlerts.length})`;
     list.appendChild(hdr);
     for (const a of ffrAlerts) {
+      const ibf = resolveFlashFloodIbf(a);
       const row = document.createElement('button');
       row.type = 'button';
       row.className = 'alert-row';
@@ -9268,10 +9281,20 @@ function renderAlertsButtonAndDropdown(clusters) {
       top.className = 'alert-row-top';
       const loc = document.createElement('span');
       loc.textContent = a.label || `${a.lat.toFixed(2)}°, ${a.lon.toFixed(2)}°`;
+      const pills = document.createElement('span');
+      pills.className = 'alert-row-pills';
       const pill = document.createElement('span');
-      pill.className = `alert-pill ${a.tier === 'warning' ? 'danger' : 'warning'}`;
-      pill.textContent = a.tier === 'warning' ? 'Flash Warning' : 'Flash Watch';
-      top.append(loc, pill);
+      pill.className = `alert-pill ibf-${ibf.ibfTier}`;
+      pill.textContent = ibf.label;
+      pills.appendChild(pill);
+      if (ibf.hydroEscalated) {
+        const hPill = document.createElement('span');
+        hPill.className = 'alert-pill ibf-hydro';
+        hPill.textContent = 'Hydro';
+        hPill.title = 'Hydro escalated';
+        pills.appendChild(hPill);
+      }
+      top.append(loc, pills);
 
       const meta = document.createElement('div');
       meta.className = 'alert-row-meta';
@@ -12480,6 +12503,33 @@ function detectFlashFloodAlerts(tex, tex1, texPrev, texNext, alpha, tpMax) {
   return alerts.slice(0, 12);
 }
 
+function resolveFlashFloodIbf(a) {
+  const rawIbf = typeof a?.ibfTier === 'string'
+    ? a.ibfTier.toLowerCase()
+    : (typeof a?.ibf_tier === 'string' ? a.ibf_tier.toLowerCase() : '');
+  const rawSev = typeof a?.severity === 'string' ? a.severity.toLowerCase() : '';
+  const rawTier = typeof a?.tier === 'string' ? a.tier.toLowerCase() : '';
+  let ibfTier = 'yellow';
+  if (rawIbf === 'red' || rawIbf === 'amber' || rawIbf === 'yellow') {
+    ibfTier = rawIbf;
+  } else if (rawSev === 'danger') {
+    ibfTier = 'red';
+  } else if (rawSev === 'warning') {
+    ibfTier = 'amber';
+  } else if (rawSev === 'advisory') {
+    ibfTier = 'yellow';
+  } else if (rawTier === 'warning') {
+    ibfTier = 'red';
+  } else {
+    ibfTier = 'yellow';
+  }
+  const severity = ibfTier === 'red' ? 'danger' : (ibfTier === 'amber' ? 'warning' : 'advisory');
+  const label = ibfTier === 'red' ? 'Red Emergency' : (ibfTier === 'amber' ? 'Amber Warning' : 'Yellow Advisory');
+  const shortLabel = ibfTier === 'red' ? 'Emergency' : (ibfTier === 'amber' ? 'Warning' : 'Advisory');
+  const hydroEscalated = Boolean(a?.hydroEscalated ?? a?.hydro_escalated);
+  return { ibfTier, severity, label, shortLabel, hydroEscalated };
+}
+
 function cleanFlashFloodPlaceName(raw) {
   return String(raw || '')
     .replace(/\s*\((?:RHN|F1|F2|F3|JPS|GSM|RF)\)\s*/gi, ' ')
@@ -12489,12 +12539,18 @@ function cleanFlashFloodPlaceName(raw) {
 }
 
 function buildFlashFloodPopupHtml(a) {
-  const isWarn = a.tier === 'warning';
-  const accent = isWarn ? '#dc2626' : '#d97706';
-  const softBg = isWarn ? '#fef2f2' : '#fffbeb';
-  const softBdr = isWarn ? '#fecaca' : '#fde68a';
-  const title = isWarn ? 'Flash Flood Warning' : 'Flash Flood Watch';
+  const ibf = resolveFlashFloodIbf(a);
+  const accent = ibf.ibfTier === 'red' ? '#dc2626' : (ibf.ibfTier === 'amber' ? '#ea580c' : '#a16207');
+  const softBg = ibf.ibfTier === 'red' ? '#fef2f2' : (ibf.ibfTier === 'amber' ? '#fff7ed' : '#fefce8');
+  const softBdr = ibf.ibfTier === 'red' ? '#fecaca' : (ibf.ibfTier === 'amber' ? '#fed7aa' : '#fde047');
+  const title = `Flash Flood ${ibf.label}`;
   const driverTag = a.triggerLabel || (a.source === 'obs' ? 'Observed Gauge' : (a.source === 'radar-5km' ? '1h Cloudburst' : 'Forecast Rain'));
+  const ibiVal = Number(a.ibiScore ?? a.ibi_score);
+  const tooltipParts = [`FFI ${Number(a.peakFfi || 0).toFixed(2)}`];
+  if (Number.isFinite(ibiVal) && ibiVal > 0) tooltipParts.push(`IBI ${ibiVal.toFixed(2)}`);
+  const hydroPillHtml = ibf.hydroEscalated
+    ? '<span style="font-size:9px;font-weight:700;color:#334155;background:#e2e8f0;border:1px solid #cbd5e1;padding:1px 6px;border-radius:999px;white-space:nowrap;">Hydro escalated</span>'
+    : '';
   const place = cleanFlashFloodPlaceName(a.label) || `${a.lat.toFixed(3)}°, ${a.lon.toFixed(3)}°`;
   const activeMs = typeof getCurrentFrameEpochMs === 'function' ? getCurrentFrameEpochMs() : Date.now();
   const isNearNow = Math.abs(activeMs - Date.now()) <= 30 * 60_000;
@@ -12628,13 +12684,16 @@ function buildFlashFloodPopupHtml(a) {
   const t24 = Math.max(t12, Number(a.peak24h || 0));
 
   return `
-    <div style="font-family:Inter,system-ui,sans-serif;width:min(280px,calc(100vw - 48px));box-sizing:border-box;color:#0f172a;padding-top:2px;" title="FFI ${a.peakFfi.toFixed(2)}">
+    <div style="font-family:Inter,system-ui,sans-serif;width:min(280px,calc(100vw - 48px));box-sizing:border-box;color:#0f172a;padding-top:2px;" title="${_escShelter(tooltipParts.join(' · '))}">
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding-right:16px;margin-bottom:6px;">
         <div style="min-width:0;">
           <div style="font-size:13.5px;font-weight:700;color:${accent};letter-spacing:-0.01em;">⚡ ${title}</div>
           <div style="font-size:11px;color:#475569;margin-top:2px;line-height:1.3;">${_escShelter(place)} · ~${Math.round(a.radiusKm)} km</div>
         </div>
-        <span style="flex-shrink:0;font-size:9.5px;font-weight:600;color:#334155;background:#f1f5f9;border:1px solid #e2e8f0;padding:2px 7px;border-radius:999px;white-space:nowrap;">${_escShelter(driverTag)}</span>
+        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex-shrink:0;">
+          <span style="font-size:9.5px;font-weight:600;color:#334155;background:#f1f5f9;border:1px solid #e2e8f0;padding:2px 7px;border-radius:999px;white-space:nowrap;">${_escShelter(driverTag)}</span>
+          ${hydroPillHtml}
+        </div>
       </div>
 
       ${headlineHtml}
@@ -12675,7 +12734,10 @@ function buildFlashFloodPopupHtml(a) {
 }
 
 function renderFlashFloodMarkers(alerts) {
-  const sig = alerts.map((a) => `${a.tier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}:${a.peakFfi.toFixed(1)}`).join('|');
+  const sig = alerts.map((a) => {
+    const ibf = resolveFlashFloodIbf(a);
+    return `${ibf.ibfTier}:${ibf.hydroEscalated ? 1 : 0}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}:${Number(a.peakFfi || 0).toFixed(1)}`;
+  }).join('|');
   if (sig === overlayState.ffrMarkerKey) return;
   clearFlashFloodMarkers();
   overlayState.ffrMarkerKey = sig;
@@ -12684,10 +12746,11 @@ function renderFlashFloodMarkers(alerts) {
   const boltSvg = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 10-12h-7l1-8z"/></svg>';
 
   for (const a of alerts) {
+    const ibf = resolveFlashFloodIbf(a);
     const el = document.createElement('div');
-    el.className = `ffr-pin ${a.tier === 'warning' ? 'ffr-warning' : 'ffr-watch'}`;
-    el.title = `Flash Flood ${a.tier === 'warning' ? 'Warning' : 'Watch'} · ${fmtRain(a.peakMmHr, 1)}`;
-    el.innerHTML = `${boltSvg}<span>${a.tier === 'warning' ? 'Warning' : 'Watch'}</span>`;
+    el.className = `ffr-pin ffr-${ibf.ibfTier}`;
+    el.title = `Flash Flood ${ibf.label}${ibf.hydroEscalated ? ' · Hydro escalated' : ''} · ${fmtRain(a.peakMmHr, 1)}`;
+    el.innerHTML = `${boltSvg}<span>${ibf.shortLabel}</span>`;
 
     el.addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -13259,6 +13322,12 @@ function pickServerAlertsFrame(targetMs) {
       soilWet: Boolean(a.soil_wet),
       incomingMin: Number(a.incoming_min || 0),
       tier: a.tier === 'warning' ? 'warning' : 'watch',
+      ibfTier: typeof a.ibf_tier === 'string' ? a.ibf_tier : null,
+      severity: typeof a.severity === 'string' ? a.severity : null,
+      ibiScore: Number.isFinite(Number(a.ibi_score)) ? Number(a.ibi_score) : null,
+      runoffQMm: Number.isFinite(Number(a.runoff_q_mm)) ? Number(a.runoff_q_mm) : null,
+      api72hMm: Number.isFinite(Number(a.api_72h_mm)) ? Number(a.api_72h_mm) : null,
+      hydroEscalated: Boolean(a.hydro_escalated),
       source: a.source || chosen.source,
       label: a.label || '',
       code: a.code || '',
@@ -13456,8 +13525,8 @@ function renderFlashFloodOverlay(force) {
     wxAnim.ffrCachedAlerts = alerts;
     wxAnim.ffrLastKey = drawKey;
     wxAnim.ffrDrawKey = drawKey;
-    const prevSig = overlayState.ffrAlerts.map((a) => `${a.code || ''}:${a.tier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}`).join('|');
-    const nextSig = alerts.map((a) => `${a.code || ''}:${a.tier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}`).join('|');
+    const prevSig = overlayState.ffrAlerts.map((a) => `${a.code || ''}:${resolveFlashFloodIbf(a).ibfTier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}`).join('|');
+    const nextSig = alerts.map((a) => `${a.code || ''}:${resolveFlashFloodIbf(a).ibfTier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}`).join('|');
     overlayState.ffrAlerts = alerts;
     if (cntEl) cntEl.textContent = alerts.length > 0 ? String(alerts.length) : '';
     fctx.clearRect(0, 0, w, h);
@@ -13467,17 +13536,19 @@ function renderFlashFloodOverlay(force) {
       const dLon = a.radiusKm / (111.32 * cosLat);
       const edgePt = map.project([a.lon + dLon, a.lat]);
       const radPx = Math.max(18, Math.hypot(edgePt.x - pt.x, edgePt.y - pt.y));
-      const isWarn = a.tier === 'warning';
+      const ibfTier = resolveFlashFloodIbf(a).ibfTier;
+      const isRed = ibfTier === 'red';
+      const isAmber = ibfTier === 'amber';
       fctx.save();
       fctx.beginPath();
       fctx.arc(pt.x, pt.y, radPx, 0, Math.PI * 2);
-      fctx.fillStyle = isWarn ? 'rgba(220, 38, 38, 0.13)' : 'rgba(245, 158, 11, 0.12)';
+      fctx.fillStyle = isRed ? 'rgba(220, 38, 38, 0.13)' : (isAmber ? 'rgba(234, 88, 12, 0.12)' : 'rgba(250, 204, 21, 0.12)');
       fctx.fill();
-      fctx.lineWidth = isWarn ? 2.2 : 1.8;
-      fctx.strokeStyle = isWarn ? 'rgba(220, 38, 38, 0.88)' : 'rgba(217, 119, 6, 0.86)';
-      fctx.setLineDash(isWarn ? [7, 5] : [5, 5]);
+      fctx.lineWidth = isRed ? 2.2 : (isAmber ? 2.0 : 1.6);
+      fctx.strokeStyle = isRed ? 'rgba(220, 38, 38, 0.88)' : (isAmber ? 'rgba(234, 88, 12, 0.86)' : 'rgba(161, 98, 7, 0.82)');
+      fctx.setLineDash(isRed ? [7, 5] : (isAmber ? [6, 5] : [4, 5]));
       fctx.stroke();
-      if (isWarn && radPx >= 28) {
+      if (isRed && radPx >= 28) {
         fctx.beginPath();
         fctx.arc(pt.x, pt.y, radPx * 0.52, 0, Math.PI * 2);
         fctx.setLineDash([]);
@@ -13608,8 +13679,8 @@ function renderFlashFloodOverlay(force) {
 
   wxAnim.ffrLastKey = drawKey;
   wxAnim.ffrDrawKey = drawKey;
-  const prevSig = overlayState.ffrAlerts.map((a) => `${a.tier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}`).join('|');
-  const nextSig = alerts.map((a) => `${a.tier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}`).join('|');
+  const prevSig = overlayState.ffrAlerts.map((a) => `${resolveFlashFloodIbf(a).ibfTier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}`).join('|');
+  const nextSig = alerts.map((a) => `${resolveFlashFloodIbf(a).ibfTier}:${a.lat.toFixed(2)},${a.lon.toFixed(2)}`).join('|');
   overlayState.ffrAlerts = alerts;
   if (cntEl) cntEl.textContent = alerts.length > 0 ? String(alerts.length) : '';
 
@@ -13620,19 +13691,21 @@ function renderFlashFloodOverlay(force) {
     const dLon = a.radiusKm / (111.32 * cosLat);
     const edgePt = map.project([a.lon + dLon, a.lat]);
     const radPx = Math.max(18, Math.hypot(edgePt.x - pt.x, edgePt.y - pt.y));
-    const isWarn = a.tier === 'warning';
+    const ibfTier = resolveFlashFloodIbf(a).ibfTier;
+    const isRed = ibfTier === 'red';
+    const isAmber = ibfTier === 'amber';
 
     fctx.save();
     fctx.beginPath();
     fctx.arc(pt.x, pt.y, radPx, 0, Math.PI * 2);
-    fctx.fillStyle = isWarn ? 'rgba(220, 38, 38, 0.13)' : 'rgba(245, 158, 11, 0.12)';
+    fctx.fillStyle = isRed ? 'rgba(220, 38, 38, 0.13)' : (isAmber ? 'rgba(234, 88, 12, 0.12)' : 'rgba(250, 204, 21, 0.12)');
     fctx.fill();
-    fctx.lineWidth = isWarn ? 2.2 : 1.8;
-    fctx.strokeStyle = isWarn ? 'rgba(220, 38, 38, 0.88)' : 'rgba(217, 119, 6, 0.86)';
-    fctx.setLineDash(isWarn ? [7, 5] : [5, 5]);
+    fctx.lineWidth = isRed ? 2.2 : (isAmber ? 2.0 : 1.6);
+    fctx.strokeStyle = isRed ? 'rgba(220, 38, 38, 0.88)' : (isAmber ? 'rgba(234, 88, 12, 0.86)' : 'rgba(161, 98, 7, 0.82)');
+    fctx.setLineDash(isRed ? [7, 5] : (isAmber ? [6, 5] : [4, 5]));
     fctx.stroke();
 
-    if (isWarn && radPx >= 28) {
+    if (isRed && radPx >= 28) {
       fctx.beginPath();
       fctx.arc(pt.x, pt.y, radPx * 0.52, 0, Math.PI * 2);
       fctx.setLineDash([]);

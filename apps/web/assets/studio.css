@@ -1461,10 +1461,15 @@ a.btn {
   border-color: rgba(2, 132, 199, 0.45);
   color: #0369a1;
 }
+.alert-btn.ibf-yellow {
+  background: rgba(250, 204, 21, 0.22);
+  border-color: rgba(202, 138, 4, 0.6);
+  color: #854d0e;
+}
 .alert-btn.warning {
-  background: rgba(217, 119, 6, 0.16);
-  border-color: rgba(217, 119, 6, 0.55);
-  color: #b45309;
+  background: rgba(234, 88, 12, 0.16);
+  border-color: rgba(234, 88, 12, 0.55);
+  color: #c2410c;
 }
 .alert-btn.danger {
   background: rgba(220, 38, 38, 0.16);
@@ -1548,6 +1553,16 @@ a.btn {
 .alert-pill.danger { background: rgba(220, 38, 38, 0.16); color: #b91c1c; }
 .alert-pill.warning { background: rgba(217, 119, 6, 0.18); color: #b45309; }
 .alert-pill.advisory { background: rgba(2, 132, 199, 0.16); color: #0369a1; }
+.alert-pill.ibf-red { background: rgba(220, 38, 38, 0.16); color: #b91c1c; }
+.alert-pill.ibf-amber { background: rgba(234, 88, 12, 0.16); color: #c2410c; }
+.alert-pill.ibf-yellow { background: rgba(250, 204, 21, 0.28); color: #854d0e; border: 1px solid rgba(202, 138, 4, 0.35); }
+.alert-pill.ibf-hydro { background: rgba(15, 23, 42, 0.08); color: #334155; border: 1px solid rgba(100, 116, 139, 0.30); }
+.alert-row-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
 
 /* Zoom-aware pulsing flood beacons (State -> District -> Region -> Disappear) */
 .flood-beacon {
@@ -3147,11 +3162,24 @@ body.pin-drop-mode .maplibregl-canvas-container {
 .ffr-pin:hover {
   transform: scale(1.08);
 }
-.ffr-pin.ffr-watch {
-  background: #d97706;
+.ffr-pin.ffr-watch,
+.ffr-pin.ffr-yellow {
+  background: #facc15;
+  color: #422006;
+  border-color: #854d0e;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.26);
 }
-.ffr-pin.ffr-warning {
+.ffr-pin.ffr-amber {
+  background: #ea580c;
+  color: #ffffff;
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(234, 88, 12, 0.24), 0 3px 10px rgba(15, 23, 42, 0.34);
+}
+.ffr-pin.ffr-warning,
+.ffr-pin.ffr-red {
   background: #dc2626;
+  color: #ffffff;
+  border-color: #ffffff;
   box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.28), 0 3px 10px rgba(15, 23, 42, 0.40);
 }
 .alert-section-hdr {
