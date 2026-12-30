@@ -7,7 +7,7 @@
 
 # Machine config and session state
 /.cargo/config.toml
-/.agents/prep/
+/.agents/
 /.codex/prep/
 /.local/
 /.aws/

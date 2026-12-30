@@ -5072,26 +5072,9 @@ async function buildRequestPayload(opts = {}) {
   };
 }
 
-function applySimulateViewportBounds(bounds) {
+function applySimulateViewportBounds(_bounds) {
   if (!map) return;
-  if (!Array.isArray(bounds) || bounds.length < 4) {
-    map.setMaxBounds(null);
-    return;
-  }
-  const w = Number(bounds[0]);
-  const s = Number(bounds[1]);
-  const e = Number(bounds[2]);
-  const n = Number(bounds[3]);
-  if (![w, s, e, n].every(Number.isFinite) || e <= w || n <= s) {
-    map.setMaxBounds(null);
-    return;
-  }
-  const padW = (e - w) * 0.35;
-  const padH = (n - s) * 0.35;
-  map.setMaxBounds([
-    [Math.max(-180, w - padW), Math.max(-85, s - padH)],
-    [Math.min(180, e + padW), Math.min(85, n + padH)],
-  ]);
+  map.setMaxBounds(null);
 }
 
 function applyLoadedSimulation(grid, frames, runId, engineLabel, framesBuf = null) {
@@ -5131,8 +5114,8 @@ function applyLoadedSimulation(grid, frames, runId, engineLabel, framesBuf = nul
   seedParticles();
   ensureMapLayers();
   updateDomainOutline(state.grid.metadata.wgs84_bounds);
-  if (state.profile === 'researcher') {
-    applySimulateViewportBounds(state.grid?.metadata?.wgs84_bounds);
+  if (state.profile === 'researcher' && map) {
+    map.setMaxBounds(null);
   }
   lastRasterKey = '';
 
@@ -8908,9 +8891,7 @@ function setUiProfile(profile, persist = false) {
     refreshSavedCountBadge();
     const hasCustomSim = Boolean(state.frames.length && state.activeEngine && state.activeEngine !== 'Live · Cached');
     setSimPhase(hasCustomSim ? 'results' : 'draft');
-    if (hasCustomSim && state.grid?.metadata?.wgs84_bounds) {
-      applySimulateViewportBounds(state.grid.metadata.wgs84_bounds);
-    } else if (map) {
+    if (map) {
       map.setMaxBounds(null);
     }
   }
