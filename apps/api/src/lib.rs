@@ -620,6 +620,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/plan", post(post_execution_plan))
         .route("/api/v1/context", get(get_context))
         .route("/api/v1/boundaries", get(get_boundaries))
+        .route("/api/v1/atlas/hydro", get(get_atlas_hydro))
         .route("/api/v1/live/basins", get(list_live_basins))
         .route("/api/v1/live/shelters", get(get_live_shelters))
         .route("/api/v1/live/rain-obs", get(get_live_rain_obs))
@@ -1886,6 +1887,76 @@ async fn get_live_ff1(State(state): State<ApiState>) -> Response {
         .header(header::CACHE_CONTROL, "public, max-age=120")
         .body(Body::from(body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn etag_matches_if_none_match(header_val: &str, etag: &str) -> bool {
+    header_val
+        .split(',')
+        .map(str::trim)
+        .any(|candidate| candidate == etag || candidate == "*")
+}
+
+async fn get_atlas_hydro(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let Some(dir) = state.context_dir.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let inm = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    enum AtlasHydroOutcome {
+        Missing,
+        NotModified(String),
+        Found { etag: String, bytes: Vec<u8> },
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || -> AtlasHydroOutcome {
+        let Some(path) = resolve_data_file(&dir, "river-atlas/compiled/hydro-corridors.geojson") else {
+            return AtlasHydroOutcome::Missing;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return AtlasHydroOutcome::Missing;
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        let etag = format!("W/\"{:x}-{:x}-{:x}\"", meta.len(), mtime.0, mtime.1);
+        if let Some(ref client_etag) = inm {
+            if etag_matches_if_none_match(client_etag, &etag) {
+                return AtlasHydroOutcome::NotModified(etag);
+            }
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => AtlasHydroOutcome::Found { etag, bytes },
+            Err(_) => AtlasHydroOutcome::Missing,
+        }
+    })
+    .await
+    .unwrap_or(AtlasHydroOutcome::Missing);
+
+    match outcome {
+        AtlasHydroOutcome::Missing => StatusCode::NOT_FOUND.into_response(),
+        AtlasHydroOutcome::NotModified(etag) => Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "public, max-age=300")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response()),
+        AtlasHydroOutcome::Found { etag, bytes } => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/geo+json")
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "public, max-age=300")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    }
 }
 
 async fn get_live_alerts(
@@ -3541,6 +3612,85 @@ mod job_queue_tests {
         assert_eq!(meta[1]["cols"], 120);
         assert_eq!(meta[1]["rows"], 100);
         assert_eq!(meta[1]["tier"], "regional");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn atlas_hydro_supports_missing_404_and_weak_etag_304() -> Result<(), String> {
+        let base = std::env::temp_dir().join(format!(
+            "arus-atlas-hydro-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let store_dir = base.join("store");
+        let context_dir = base.join("context");
+        std::fs::create_dir_all(&context_dir).map_err(|e| e.to_string())?;
+
+        // 1. No context_dir -> 404
+        let state_none = ApiState::open(&store_dir).map_err(|e| e.to_string())?;
+        let resp_none = get_atlas_hydro(State(state_none), axum::http::HeaderMap::new()).await;
+        assert_eq!(resp_none.status(), StatusCode::NOT_FOUND);
+
+        // 2. context_dir present but compiled atlas absent -> 404
+        let mut state = ApiState::open(&store_dir).map_err(|e| e.to_string())?;
+        state.context_dir = Some(context_dir.clone());
+        let resp_missing =
+            get_atlas_hydro(State(state.clone()), axum::http::HeaderMap::new()).await;
+        assert_eq!(resp_missing.status(), StatusCode::NOT_FOUND);
+
+        // 3. Present under context_dir/river-atlas/compiled/ -> 200 with W/ ETag
+        let compiled = context_dir.join("river-atlas").join("compiled");
+        std::fs::create_dir_all(&compiled).map_err(|e| e.to_string())?;
+        let payload = r#"{"type":"FeatureCollection","features":[]}"#;
+        std::fs::write(compiled.join("hydro-corridors.geojson"), payload)
+            .map_err(|e| e.to_string())?;
+
+        let resp_ok = get_atlas_hydro(State(state.clone()), axum::http::HeaderMap::new()).await;
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        assert_eq!(
+            resp_ok
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/geo+json")
+        );
+        let etag = resp_ok
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .ok_or("missing ETag header")?
+            .to_owned();
+        assert!(etag.starts_with("W/\""), "expected weak ETag, got {etag}");
+        let body = axum::body::to_bytes(resp_ok.into_body(), 1024 * 64)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(body.as_ref(), payload.as_bytes());
+
+        // 4. Matching If-None-Match -> 304 Not Modified with empty body
+        let mut inm_headers = axum::http::HeaderMap::new();
+        inm_headers.insert(
+            header::IF_NONE_MATCH,
+            etag.parse().map_err(|_| "invalid etag header value")?,
+        );
+        let resp_304 = get_atlas_hydro(State(state.clone()), inm_headers).await;
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        let body_304 = axum::body::to_bytes(resp_304.into_body(), 1024)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(body_304.is_empty());
+
+        // 5. Non-matching If-None-Match -> 200 OK
+        let mut stale_headers = axum::http::HeaderMap::new();
+        stale_headers.insert(
+            header::IF_NONE_MATCH,
+            "W/\"stale\""
+                .parse()
+                .map_err(|_| "invalid stale etag header value")?,
+        );
+        let resp_stale = get_atlas_hydro(State(state), stale_headers).await;
+        assert_eq!(resp_stale.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }
 

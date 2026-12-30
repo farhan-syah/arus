@@ -580,6 +580,7 @@ class LocateMeControl {
   map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
   // Prefetch relief-center shelters immediately in parallel with basemap tile load.
   loadAndRenderShelters();
+  loadAtlasHydro();
 
   let fellBack = false;
   map.on('error', (e) => {
@@ -592,7 +593,11 @@ class LocateMeControl {
   map.on('style.load', () => {
     layersReady = false;
     lastRasterKey = '';
+    atlasHydroState.origWaterFilters.clear();
     ensureMapLayers();
+    if (atlasHydroState.available && atlasHydroState.data) {
+      applyAtlasHydroLayers();
+    }
     if (webglFlood.isSupported()) {
       const anchor = map.getLayer('arus-river-halo')
         ? 'arus-river-halo'
@@ -711,6 +716,259 @@ function setBasemap(mode) {
     el.classList.toggle('active', el.dataset.basemap === mode);
   });
   map.setStyle(getBasemapStyle(mode));
+}
+
+const atlasHydroState = {
+  loaded: false,
+  available: false,
+  loading: false,
+  data: null,
+  interactionsBound: false,
+  activePopup: null,
+  origWaterFilters: new Map(),
+};
+
+function _escAtlas(v) {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function suppressBasemapWaterwaysForAtlas() {
+  if (!map || !map.getStyle()) return;
+  const style = map.getStyle();
+  const layers = Array.isArray(style.layers) ? style.layers : [];
+  const riverClasses = ['river', 'canal', 'stream', 'riverbank', 'drain', 'ditch'];
+  const notRiverFilter = ['!', ['in', ['get', 'class'], ['literal', riverClasses]]];
+
+  for (const l of layers) {
+    const id = l.id || '';
+    if (!id || id.startsWith('arus-')) continue;
+    const srcLayer = l['source-layer'] || '';
+    if (srcLayer === 'waterway' && l.type === 'line') {
+      try {
+        map.setLayoutProperty(id, 'visibility', 'none');
+      } catch (_) {}
+      continue;
+    }
+    if (srcLayer === 'water' && l.type === 'fill') {
+      if (!atlasHydroState.origWaterFilters.has(id)) {
+        atlasHydroState.origWaterFilters.set(id, l.filter ?? null);
+      }
+      const orig = atlasHydroState.origWaterFilters.get(id);
+      const nextFilter = orig ? ['all', orig, notRiverFilter] : notRiverFilter;
+      try {
+        map.setFilter(id, nextFilter);
+      } catch (_) {}
+    }
+  }
+
+  for (const legacyId of ['arus-river-halo', 'arus-river-line']) {
+    if (map.getLayer(legacyId)) {
+      try {
+        map.setLayoutProperty(legacyId, 'visibility', 'none');
+      } catch (_) {}
+    }
+  }
+}
+
+function bindAtlasHydroInteractions() {
+  if (!map || atlasHydroState.interactionsBound) return;
+  atlasHydroState.interactionsBound = true;
+
+  const setHoveredReach = (reachId) => {
+    if (!map.getLayer('arus-atlas-corridor-highlight')) return;
+    const idNum = Number.isFinite(Number(reachId)) ? Number(reachId) : -1;
+    try {
+      map.setFilter('arus-atlas-corridor-highlight', [
+        'all',
+        ['==', ['get', 'feature_type'], 'corridor'],
+        ['==', ['get', 'reach_id'], idNum],
+      ]);
+    } catch (_) {}
+  };
+
+  const onEnter = (e) => {
+    map.getCanvas().style.cursor = 'pointer';
+    const props = e.features?.[0]?.properties;
+    if (props && props.reach_id !== undefined) {
+      setHoveredReach(props.reach_id);
+    }
+  };
+  const onMove = (e) => {
+    const props = e.features?.[0]?.properties;
+    if (props && props.reach_id !== undefined) {
+      setHoveredReach(props.reach_id);
+    }
+  };
+  const onLeave = () => {
+    map.getCanvas().style.cursor = '';
+    setHoveredReach(-1);
+  };
+  const onClick = (e) => {
+    if (state.pinDropMode || state.pickingStressSite || state.tool === 'pick') return;
+    const feat = e.features?.[0];
+    if (!feat || !feat.properties) return;
+    const p = feat.properties;
+    if (atlasHydroState.activePopup) {
+      try { atlasHydroState.activePopup.remove(); } catch (_) {}
+      atlasHydroState.activePopup = null;
+    }
+    const riverName = _escAtlas(p.river_name || `Reach ${p.reach_id ?? ''}`.trim() || 'River Corridor');
+    const reachId = _escAtlas(p.reach_id ?? '—');
+    const widthVal = Number(p.width_m);
+    const widthStr = Number.isFinite(widthVal) ? `${widthVal.toFixed(1)} m` : '—';
+    const depthVal = Number(p.bankfull_depth_m);
+    const depthStr = Number.isFinite(depthVal) ? `${depthVal.toFixed(2)} m` : '—';
+    const provStr = _escAtlas(p.provenance || '—');
+    const html = `
+      <div class="shelter-popup">
+        <div class="shelter-popup-title">${riverName}</div>
+        <div class="shelter-popup-sub">Atlas river corridor</div>
+        <div class="shelter-popup-grid">
+          <div><div class="shelter-popup-k">Reach ID</div><div class="shelter-popup-v">${reachId}</div></div>
+          <div><div class="shelter-popup-k">Width</div><div class="shelter-popup-v">${widthStr}</div></div>
+          <div><div class="shelter-popup-k">Bankfull depth</div><div class="shelter-popup-v">${depthStr}</div></div>
+          <div><div class="shelter-popup-k">Provenance</div><div class="shelter-popup-v">${provStr}</div></div>
+        </div>
+      </div>`;
+    const popup = new maplibregl.Popup({ offset: 10, closeButton: true, closeOnClick: true, maxWidth: '260px' })
+      .setLngLat(e.lngLat)
+      .setHTML(html)
+      .addTo(map);
+    atlasHydroState.activePopup = popup;
+    popup.on('close', () => {
+      if (atlasHydroState.activePopup === popup) atlasHydroState.activePopup = null;
+    });
+  };
+
+  for (const layerId of ['arus-atlas-corridor-fill', 'arus-atlas-centerline']) {
+    map.on('mouseenter', layerId, onEnter);
+    map.on('mousemove', layerId, onMove);
+    map.on('mouseleave', layerId, onLeave);
+    map.on('click', layerId, onClick);
+  }
+}
+
+function applyAtlasHydroLayers() {
+  if (!map || !map.getStyle() || !atlasHydroState.available || !atlasHydroState.data) return;
+  const isDark = state.basemap !== 'topo';
+  const beforeLabels = findFirstLabelLayerId();
+  const anchor = findFloodInsertBeforeId() || beforeLabels;
+
+  suppressBasemapWaterwaysForAtlas();
+
+  if (!map.getSource('arus-atlas-hydro')) {
+    map.addSource('arus-atlas-hydro', {
+      type: 'geojson',
+      data: atlasHydroState.data,
+    });
+  } else {
+    try {
+      map.getSource('arus-atlas-hydro').setData(atlasHydroState.data);
+    } catch (_) {}
+  }
+
+  if (!map.getLayer('arus-atlas-corridor-fill')) {
+    map.addLayer(
+      {
+        id: 'arus-atlas-corridor-fill',
+        type: 'fill',
+        source: 'arus-atlas-hydro',
+        filter: ['==', ['get', 'feature_type'], 'corridor'],
+        paint: {
+          'fill-color': isDark ? '#1e4976' : '#8ecae6',
+          'fill-opacity': isDark ? 0.88 : 0.90,
+        },
+      },
+      anchor,
+    );
+  }
+  if (!map.getLayer('arus-atlas-corridor-bank')) {
+    map.addLayer(
+      {
+        id: 'arus-atlas-corridor-bank',
+        type: 'line',
+        source: 'arus-atlas-hydro',
+        filter: ['==', ['get', 'feature_type'], 'corridor'],
+        paint: {
+          'line-color': isDark ? '#38bdf8' : '#0284c7',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 8, 0.45, 12, 0.9, 15, 1.4],
+          'line-opacity': isDark ? 0.65 : 0.60,
+        },
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+      },
+      anchor,
+    );
+  }
+  if (!map.getLayer('arus-atlas-centerline')) {
+    map.addLayer(
+      {
+        id: 'arus-atlas-centerline',
+        type: 'line',
+        source: 'arus-atlas-hydro',
+        filter: ['==', ['get', 'feature_type'], 'centerline'],
+        paint: {
+          'line-color': isDark ? '#7dd3fc' : '#0369a1',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 6, 0.6, 10, 0.95, 13, 1.25, 15, 1.75],
+          'line-opacity': isDark ? 0.72 : 0.62,
+        },
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+      },
+      anchor,
+    );
+  }
+  if (!map.getLayer('arus-atlas-corridor-highlight')) {
+    map.addLayer(
+      {
+        id: 'arus-atlas-corridor-highlight',
+        type: 'line',
+        source: 'arus-atlas-hydro',
+        filter: ['all', ['==', ['get', 'feature_type'], 'corridor'], ['==', ['get', 'reach_id'], -1]],
+        paint: {
+          'line-color': isDark ? '#facc15' : '#0c4a6e',
+          'line-width': 2.2,
+          'line-opacity': 0.95,
+        },
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+      },
+      anchor,
+    );
+  }
+
+  bindAtlasHydroInteractions();
+}
+
+async function loadAtlasHydro() {
+  if (atlasHydroState.loaded || atlasHydroState.loading) return;
+  atlasHydroState.loading = true;
+  try {
+    const resp = await fetch(apiUrl('api/v1/atlas/hydro'));
+    if (resp.status === 404 || !resp.ok) {
+      atlasHydroState.loaded = true;
+      atlasHydroState.available = false;
+      return;
+    }
+    const geo = await resp.json();
+    if (!geo || geo.type !== 'FeatureCollection' || !Array.isArray(geo.features) || geo.features.length === 0) {
+      atlasHydroState.loaded = true;
+      atlasHydroState.available = false;
+      return;
+    }
+    atlasHydroState.data = geo;
+    atlasHydroState.available = true;
+    atlasHydroState.loaded = true;
+    if (layersReady && map && map.getStyle()) {
+      applyAtlasHydroLayers();
+    }
+  } catch (_) {
+    atlasHydroState.loaded = true;
+    atlasHydroState.available = false;
+  } finally {
+    atlasHydroState.loading = false;
+  }
 }
 
 function ensureMapLayers() {

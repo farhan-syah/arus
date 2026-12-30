@@ -20,6 +20,7 @@ pub mod pipes;
 pub mod planner;
 pub mod pools;
 pub mod reach_extract;
+pub mod river_atlas;
 pub mod river_network;
 pub mod river_reach;
 pub mod runtime;
@@ -83,6 +84,14 @@ pub use reach_extract::{
     ChannelGeometryOverride, ExtractedBranch, ExtractedJunction, ExtractedMainstem,
     ExtractedReachCell, ExtractedRiverNetwork, GeometrySourceTier, HydraulicGeometryConfig,
     aggregate_thalweg_from_fine_dem, extract_mainstem_reach, extract_river_network,
+};
+pub use river_atlas::{
+    AtlasCrossSection, AtlasGaugeSnap, AtlasNetworkCompileConfig, AtlasNode, AtlasNodeKind,
+    AtlasReach, AtlasValidationReport, ChannelOwnershipCell, ChannelOwnershipGrid,
+    CompiledAtlasBranch, CompiledAtlasCell, CrossSectionHydraulics, GeometryProvenance,
+    GeometryUncertainty, HydraulicOwnership, RIVER_ATLAS_SCHEMA_VERSION, ReachClass, RiverAtlas,
+    compile_atlas_to_reach_specs, reconstruct_corridor_inundation, reconstruct_cross_section_depth,
+    reconstruct_cross_section_hydraulics, validate_river_atlas,
 };
 pub use river_network::{
     BranchCellHydrograph, BranchOutput, BranchReleaseSpec, BranchStageAnchor, FloodplainHotspot,
