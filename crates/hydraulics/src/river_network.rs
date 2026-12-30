@@ -93,6 +93,22 @@ pub struct RiverNetworkSpec {
     /// daily tidal elevation is never misclassified as overbank flooding.
     #[serde(default)]
     pub coastal_hat_m: Option<f64>,
+    /// Optional persistent bidirectional bank exchange interfaces routed through
+    /// `compute_bank_exchange_batch` inside the solver stepping loop.
+    #[serde(default)]
+    pub bank_interfaces: Vec<NetworkBankInterfaceSpec>,
+}
+
+/// Persistent bidirectional bank exchange interface attached to a network branch cell.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkBankInterfaceSpec {
+    pub branch_index: usize,
+    pub cell_index: usize,
+    pub surface_cell: usize,
+    pub floodplain_bed_m: f64,
+    #[serde(default)]
+    pub initial_floodplain_volume_m3: f64,
+    pub interface: crate::river_atlas::BankInterface,
 }
 
 /// Observed initial water-surface elevation anchor at one network node for `t = 0` assimilation.
@@ -362,6 +378,19 @@ pub fn run_river_network_cancellable(
     let mut coupled_init_reaches: Vec<(String, ChannelInitialState)> = Vec::new();
     let mut coupled_bank_links: Vec<SurfaceChannelLink> = Vec::new();
     let mut linked_surface_cells: HashSet<usize> = HashSet::new();
+    let total_cells = grid.cell_count().unwrap_or(0);
+    let bank_interface_branches: HashSet<usize> = spec
+        .bank_interfaces
+        .iter()
+        .map(|bi| bi.branch_index)
+        .collect();
+    let mut fp_bank_storage_m3 = vec![0.0_f64; total_cells];
+    for bi in &spec.bank_interfaces {
+        if bi.surface_cell < fp_bank_storage_m3.len() {
+            fp_bank_storage_m3[bi.surface_cell] =
+                fp_bank_storage_m3[bi.surface_cell].max(bi.initial_floodplain_volume_m3.max(0.0));
+        }
+    }
     let mut fp_cells_opt: Vec<Option<f64>> = spec.terrain.cells().to_vec();
     let cols = grid.columns;
     let rows = grid.rows;
@@ -457,6 +486,7 @@ pub fn run_river_network_cancellable(
         };
 
         let is_coupled = spec.enable_trunk_floodplain_spill
+            && !bank_interface_branches.contains(&b_idx)
             && (branch.downstream_branch.is_none() || branch.strahler_order >= 2);
         if is_coupled {
             let reach_id = branch.id.clone();
@@ -912,7 +942,7 @@ pub fn run_river_network_cancellable(
                     let stage_m = c.bed_elevation_m + cs.depth_m;
                     let over = (stage_m - bank_elev_m).max(0.0) as f32;
                     if over >= 0.05 {
-                        channel_overbank_m.push((c.aquifer_cell, over));
+                        channel_overbank_m.push((branch.cells[ci].grid_cell, over));
                     }
                 }
             }
@@ -1011,6 +1041,82 @@ pub fn run_river_network_cancellable(
                 .iter()
                 .map(|b| vec![0.0; b.cells.len()])
                 .collect();
+
+            if !spec.bank_interfaces.is_empty() {
+                let mut river_avail = Vec::new();
+                let mut river_stages = Vec::new();
+                let mut river_key_to_idx: std::collections::BTreeMap<(usize, usize), usize> =
+                    std::collections::BTreeMap::new();
+                for bi in &spec.bank_interfaces {
+                    let key = (bi.branch_index, bi.cell_index);
+                    if river_key_to_idx.contains_key(&key) {
+                        continue;
+                    }
+                    if bi.branch_index >= nb
+                        || bi.cell_index >= spec.network.branches[bi.branch_index].cells.len()
+                    {
+                        continue;
+                    }
+                    let st = match &slots[bi.branch_index] {
+                        BranchSlot::Standalone(r) => r.state(),
+                        BranchSlot::Coupled { reach_id } => coupled_batch
+                            .as_ref()
+                            .and_then(|b| b.reach(reach_id))
+                            .ok_or_else(|| ModelError::Engine("missing coupled reach".to_owned()))?
+                            .state(),
+                    }
+                    .map_err(|e| ModelError::Engine(e.to_string()))?;
+                    let ec = &spec.network.branches[bi.branch_index].cells[bi.cell_index];
+                    let cs = &st[bi.cell_index];
+                    let idx = river_avail.len();
+                    river_key_to_idx.insert(key, idx);
+                    river_avail.push(cs.volume_m3.max(0.0));
+                    river_stages.push(ec.spec.bed_elevation_m + cs.depth_m.max(0.0));
+                }
+
+                let mut reqs = Vec::with_capacity(spec.bank_interfaces.len());
+                let mut req_meta = Vec::with_capacity(spec.bank_interfaces.len());
+                for bi in &spec.bank_interfaces {
+                    let Some(&r_idx) = river_key_to_idx.get(&(bi.branch_index, bi.cell_index))
+                    else {
+                        continue;
+                    };
+                    if bi.surface_cell >= fp_bank_storage_m3.len() {
+                        continue;
+                    }
+                    let fp_stage_m = bi.floodplain_bed_m
+                        + fp_bank_storage_m3[bi.surface_cell] / cell_area_m2.max(1e-6);
+                    reqs.push(crate::river_atlas::BankExchangeRequest {
+                        river_cell: r_idx,
+                        surface_cell: bi.surface_cell,
+                        river_stage_m: river_stages[r_idx],
+                        floodplain_stage_m: fp_stage_m,
+                        crest_m: bi.interface.crest_m,
+                        interface_length_m: bi.interface.interface_length_m,
+                        discharge_coeff_cd: bi.interface.discharge_coeff_cd,
+                    });
+                    req_meta.push((bi.branch_index, bi.cell_index, bi.surface_cell));
+                }
+
+                if !reqs.is_empty() {
+                    let exchanges = crate::river_atlas::compute_bank_exchange_batch(
+                        &reqs,
+                        sub_dt,
+                        &river_avail,
+                        &fp_bank_storage_m3,
+                    );
+                    for (ex, (b_idx, c_idx, sc)) in exchanges.into_iter().zip(req_meta.into_iter()) {
+                        let q = ex.discharge_m3_per_s;
+                        if q > 0.0 {
+                            junction_out_q[b_idx][c_idx] += q;
+                        } else if q < 0.0 {
+                            junction_in_q[b_idx][c_idx] += -q;
+                        }
+                        fp_bank_storage_m3[sc] =
+                            (fp_bank_storage_m3[sc] + ex.floodplain_volume_delta_m3).max(0.0);
+                    }
+                }
+            }
 
             if has_junctions {
                 let mut cur_states: Vec<Vec<(f64, f64, f64, f64)>> = Vec::with_capacity(nb);
@@ -1627,6 +1733,7 @@ mod tests {
             run_surface_rain_m_per_s: None,
             initial_stage_anchors: Vec::new(),
             coastal_hat_m: None,
+            bank_interfaces: Vec::new(),
         };
 
         let report = run_river_network(&spec).expect("multi-branch network run succeeds");
@@ -1808,6 +1915,7 @@ mod tests {
             run_surface_rain_m_per_s: None,
             initial_stage_anchors: Vec::new(),
             coastal_hat_m: None,
+            bank_interfaces: Vec::new(),
         };
 
         // Pre-set cancellation flag aborts immediately before executing any steps.
@@ -1963,6 +2071,7 @@ mod tests {
             run_surface_rain_m_per_s: None,
             initial_stage_anchors: Vec::new(),
             coastal_hat_m: None,
+            bank_interfaces: Vec::new(),
         };
 
         let report = run_river_network(&spec).expect("2-way backwater junction run succeeds");
@@ -2114,6 +2223,7 @@ mod tests {
             run_surface_rain_m_per_s: None,
             initial_stage_anchors: Vec::new(),
             coastal_hat_m: None,
+            bank_interfaces: Vec::new(),
         };
 
         let report = run_river_network(&spec).expect("steady throughput confluence succeeds");
@@ -2124,6 +2234,205 @@ mod tests {
         assert!(
             dh.abs() < 0.15,
             "confluence head jump must stay < 0.15 m under 60 m^3/s steady flow, got dh={dh:.3} m (trib={h_trib:.3}, main={h_main:.3})"
+        );
+    }
+
+    #[test]
+    fn river_network_bank_interfaces_conserve_volume_and_return_flow() {
+        use crate::river_atlas::{BankInterface, BankSide, DEFAULT_BANK_WEIR_CD};
+        use arus_domain::{GridSpec, SpatialReference};
+        use crate::reach_extract::{ExtractedBranch, ExtractedReachCell, ExtractedRiverNetwork};
+        use crate::river_reach::ReachCellSpec;
+
+        let grid = GridSpec {
+            columns: 3,
+            rows: 1,
+            dx_m: 100.0,
+            dy_m: 100.0,
+        };
+        let n_2d = 3;
+        let terrain = TerrainGrid::new(
+            grid,
+            SpatialReference {
+                projected_crs: "EPSG:3857".into(),
+                vertical_datum: "MSL".into(),
+                origin_m: [0.0, 0.0],
+            },
+            "unit-test",
+            vec![Some(5.0); n_2d],
+        )
+        .unwrap();
+
+        let make_network = |init_depth: f64| ExtractedRiverNetwork {
+            branches: vec![ExtractedBranch {
+                id: "b0".into(),
+                strahler_order: 2,
+                downstream_branch: None,
+                confluence_cell: None,
+                cells: vec![
+                    ExtractedReachCell {
+                        spec: ReachCellSpec {
+                            id: "b0:0".into(),
+                            length_m: 100.0,
+                            width_m: 20.0,
+                            side_slope_h_per_v: 0.0,
+                            bed_elevation_m: 0.0,
+                            maximum_depth_m: 12.0,
+                            manning_n: 0.035,
+                            initial_depth_m: init_depth,
+                            aquifer_cell: 1,
+                            conductance_m2_per_s: 0.0,
+                        },
+                        grid_cell: 1,
+                        column: 1,
+                        row: 0,
+                        floodplain_elevation_m: 5.0,
+                        bankfull_depth_m: 4.0,
+                        contributing_area_m2: 1e6,
+                        incremental_area_m2: 1e6,
+                        distance_from_headwater_m: 0.0,
+                    },
+                    ExtractedReachCell {
+                        spec: ReachCellSpec {
+                            id: "b0:1".into(),
+                            length_m: 100.0,
+                            width_m: 20.0,
+                            side_slope_h_per_v: 0.0,
+                            bed_elevation_m: 0.0,
+                            maximum_depth_m: 12.0,
+                            manning_n: 0.035,
+                            initial_depth_m: init_depth,
+                            aquifer_cell: 1,
+                            conductance_m2_per_s: 0.0,
+                        },
+                        grid_cell: 1,
+                        column: 1,
+                        row: 0,
+                        floodplain_elevation_m: 5.0,
+                        bankfull_depth_m: 4.0,
+                        contributing_area_m2: 1e6,
+                        incremental_area_m2: 1e6,
+                        distance_from_headwater_m: 100.0,
+                    },
+                ],
+            }],
+            junctions: Vec::new(),
+            outlet_cell: 1,
+            cell_to_branch: vec![Some((0, 0)); n_2d],
+            contributing_area_m2: vec![1e6; n_2d],
+            filled_elevation_m: vec![Some(5.0); n_2d],
+        };
+
+        let make_spec = |init_depth: f64, bi: Vec<NetworkBankInterfaceSpec>| RiverNetworkSpec {
+            terrain: terrain.clone(),
+            groundwater: GroundwaterSpec {
+                aquifer_bottom_m: vec![-10.0; n_2d],
+                specific_yield: vec![0.15; n_2d],
+                hydraulic_conductivity_m_per_s: vec![1e-5; n_2d],
+                surface_leakance_per_s: vec![0.0; n_2d],
+                recharge_fraction: 1.0,
+                initial_head_m: Some(vec![0.0; n_2d]),
+                constant_head_m: None,
+                allow_losing_seepage: false,
+                step_interval_s: 0.0,
+                root_zone: None,
+            },
+            network: make_network(init_depth),
+            downstream_stage_m: init_depth,
+            spin_up_infiltration_m: Vec::new(),
+            spin_up_pet_m: Vec::new(),
+            spin_up_dt_s: 3_600.0,
+            run_infiltration_m: vec![vec![0.0; n_2d]],
+            run_pet_m: vec![vec![0.0; n_2d]],
+            run_runoff_q_m3_s: vec![vec![vec![0.0, 0.0]]],
+            run_dt_s: 300.0,
+            junction_sync_dt_s: Some(300.0),
+            downstream_stage_series_m: None,
+            enable_trunk_floodplain_spill: true, // must be gated by bank_interfaces
+            probe_cells: Vec::new(),
+            controlled_releases: Vec::new(),
+            initial_checkpoint: None,
+            surface_frame_stride_steps: None,
+            run_surface_rain_m_per_s: None,
+            initial_stage_anchors: Vec::new(),
+            coastal_hat_m: None,
+            bank_interfaces: bi,
+        };
+
+        // Case 1: Competing left + right overtopping (river 6.0 m > crest 4.0 m > fp 0.0 m).
+        let overtop_bi = vec![
+            NetworkBankInterfaceSpec {
+                branch_index: 0,
+                cell_index: 0,
+                surface_cell: 0,
+                floodplain_bed_m: 0.0,
+                initial_floodplain_volume_m3: 0.0,
+                interface: BankInterface {
+                    reach_id: "b0".into(),
+                    side: BankSide::Left,
+                    chainage_start_m: 0.0,
+                    chainage_end_m: 100.0,
+                    surface_cell: Some(0),
+                    crest_m: 4.0,
+                    interface_length_m: 100.0,
+                    discharge_coeff_cd: DEFAULT_BANK_WEIR_CD,
+                },
+            },
+            NetworkBankInterfaceSpec {
+                branch_index: 0,
+                cell_index: 0,
+                surface_cell: 2,
+                floodplain_bed_m: 0.0,
+                initial_floodplain_volume_m3: 0.0,
+                interface: BankInterface {
+                    reach_id: "b0".into(),
+                    side: BankSide::Right,
+                    chainage_start_m: 0.0,
+                    chainage_end_m: 100.0,
+                    surface_cell: Some(2),
+                    crest_m: 4.0,
+                    interface_length_m: 100.0,
+                    discharge_coeff_cd: DEFAULT_BANK_WEIR_CD,
+                },
+            },
+        ];
+        let cancel = AtomicBool::new(false);
+        let rep_over = run_river_network_cancellable(&make_spec(6.0, overtop_bi), &cancel).unwrap();
+        assert!(
+            rep_over.max_branch_residual_m3 < 1e-3,
+            "res={}",
+            rep_over.max_branch_residual_m3
+        );
+        assert!(rep_over.branches[0].final_cells[0].stage_m < 6.0);
+
+        // Case 2: Floodplain return flow (river 2.0 m < crest 4.0 m < fp 5.5 m).
+        let return_bi = vec![NetworkBankInterfaceSpec {
+            branch_index: 0,
+            cell_index: 0,
+            surface_cell: 0,
+            floodplain_bed_m: 0.0,
+            initial_floodplain_volume_m3: 5.5 * 10_000.0,
+            interface: BankInterface {
+                reach_id: "b0".into(),
+                side: BankSide::Left,
+                chainage_start_m: 0.0,
+                chainage_end_m: 100.0,
+                surface_cell: Some(0),
+                crest_m: 4.0,
+                interface_length_m: 100.0,
+                discharge_coeff_cd: DEFAULT_BANK_WEIR_CD,
+            },
+        }];
+        let rep_ret = run_river_network_cancellable(&make_spec(2.0, return_bi), &cancel).unwrap();
+        assert!(
+            rep_ret.max_branch_residual_m3 < 1e-3,
+            "res={}",
+            rep_ret.max_branch_residual_m3
+        );
+        assert!(
+            rep_ret.branches[0].final_cells[0].stage_m > 2.0,
+            "return flow must raise river stage above 2.0 m, got {}",
+            rep_ret.branches[0].final_cells[0].stage_m
         );
     }
 }

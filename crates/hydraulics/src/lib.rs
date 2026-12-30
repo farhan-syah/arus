@@ -87,22 +87,25 @@ pub use reach_extract::{
 };
 pub use river_atlas::{
     AquiferCellMapping, AtlasCrossSection, AtlasGaugeSnap, AtlasNetworkCompileConfig, AtlasNode,
-    AtlasNodeKind, AtlasReach, AtlasValidationReport, BankExchange, BankInterface, BankLink,
-    BankOvertopInterface, BankSide, ChannelOwnershipCell, ChannelOwnershipGrid,
-    CompiledAtlasBranch, CompiledAtlasCell, CorridorInundationResult, CrossSectionHydraulics,
-    GeometryProvenance, GeometryUncertainty, HydraulicOwnership, HydraulicOwnershipGrid,
-    OverlapDiagnostic, OwnershipReconciliationReport, RIVER_ATLAS_SCHEMA_VERSION, ReachClass,
-    ReachSpatialMapping, RiverAtlas, SectionGeometry, StageHydraulicsCurve,
+    AtlasNodeKind, AtlasReach, AtlasValidationReport, BankExchange, BankExchangeRequest,
+    BankInterface, BankLink, BankOvertopInterface, BankSide, ChannelOwnershipCell,
+    ChannelOwnershipGrid, CompiledAtlasBranch, CompiledAtlasCell, CorridorInundationResult,
+    CrossSectionHydraulics, DEFAULT_BANK_WEIR_CD, GeometricOwnershipGrid, GeometryProvenance,
+    GeometryUncertainty, HydraulicOwnership, HydraulicOwnershipGrid, OverlapDiagnostic,
+    OwnershipReconciliationReport, RIVER_ATLAS_SCHEMA_VERSION, ReachClass, ReachSpatialMapping,
+    RiverAtlas, SectionGeometry, StageHydraulicsCurve, SurfaceGridMapping,
     build_stage_hydraulics_curve, check_water_volume_conservation, compile_atlas_to_reach_specs,
-    compute_bank_exchange, compute_geometric_channel_ownership, derive_section_geometry,
-    reconcile_basin_ownership, reconcile_basin_ownership_detailed, reconstruct_corridor_inundation,
+    compute_bank_exchange, compute_bank_exchange_batch, compute_geometric_channel_ownership,
+    compute_geometric_ownership_bitset, derive_section_geometry, derive_section_geometry_clamped,
+    reconcile_basin_ownership, reconcile_basin_ownership_detailed,
+    reconcile_geometric_ownership_bitsets, reconstruct_corridor_inundation,
     reconstruct_corridor_screening_buffer, reconstruct_cross_section_depth,
     reconstruct_cross_section_hydraulics, validate_river_atlas,
 };
 pub use river_network::{
     BranchCellHydrograph, BranchOutput, BranchReleaseSpec, BranchStageAnchor, FloodplainHotspot,
-    RiverNetworkCheckpoint, RiverNetworkReport, RiverNetworkSpec, SurfaceFrameSnapshot,
-    run_river_network, run_river_network_cancellable,
+    NetworkBankInterfaceSpec, RiverNetworkCheckpoint, RiverNetworkReport, RiverNetworkSpec,
+    SurfaceFrameSnapshot, run_river_network, run_river_network_cancellable,
 };
 pub use river_reach::{
     ReachCellOutput, ReachCellSpec, RiverReachAquiferReport, RiverReachAquiferSpec,

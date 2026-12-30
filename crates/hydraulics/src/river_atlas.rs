@@ -793,6 +793,325 @@ pub enum AquiferCellMapping {
     },
 }
 
+/// Default dimensionless broad-crested weir discharge coefficient `C_d`.
+///
+/// Used in `Q = C_d * L * sqrt(2g) * H^(3/2)` where `0.33 * sqrt(2 * 9.81) = 1.4617 m^(1/2)/s`.
+pub const DEFAULT_BANK_WEIR_CD: f64 = 0.33;
+
+/// Independent 2D floodplain surface grid mapping separate from groundwater coupling.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceGridMapping {
+    #[default]
+    Disabled,
+    Grid {
+        cols: usize,
+        rows: usize,
+        geo: GridGeoTransform,
+    },
+}
+
+/// Packed subcell occupancy bitset grid enabling exact geometric union and overlap computation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeometricOwnershipGrid {
+    pub rows: usize,
+    pub cols: usize,
+    pub subgrid_n: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach_id: Option<String>,
+    /// Row-major packed subcell occupancy bitsets (`ceil(subgrid_n^2 / 64)` words per cell).
+    pub bitsets: Vec<Vec<u64>>,
+    /// Per-cell excluded (ocean/masked) flag.
+    pub excluded_mask: Vec<bool>,
+}
+
+impl GeometricOwnershipGrid {
+    /// Returns the number of `u64` words required per cell for `subgrid_n x subgrid_n`.
+    pub fn words_per_cell(subgrid_n: usize) -> usize {
+        (subgrid_n.saturating_mul(subgrid_n)).div_ceil(64)
+    }
+
+    /// Creates an empty bitset grid initialized to zero channel occupancy.
+    pub fn new_empty(rows: usize, cols: usize, subgrid_n: usize, reach_id: Option<String>) -> Self {
+        let count = rows.saturating_mul(cols);
+        let words = Self::words_per_cell(subgrid_n.max(1));
+        Self {
+            rows,
+            cols,
+            subgrid_n: subgrid_n.max(1),
+            reach_id,
+            bitsets: vec![vec![0_u64; words]; count],
+            excluded_mask: vec![false; count],
+        }
+    }
+
+    /// Returns exact geometric channel occupancy fraction for flat cell `idx`.
+    pub fn channel_fraction(&self, idx: usize) -> f64 {
+        if self.excluded_mask.get(idx).copied().unwrap_or(false) {
+            return 0.0;
+        }
+        let total = (self.subgrid_n.saturating_mul(self.subgrid_n)) as f64;
+        if total <= 0.0 {
+            return 0.0;
+        }
+        let set_bits: u32 = self
+            .bitsets
+            .get(idx)
+            .map(|ws| ws.iter().map(|w| w.count_ones()).sum())
+            .unwrap_or(0);
+        (set_bits as f64 / total).clamp(0.0, 1.0)
+    }
+
+    /// Converts this bitset grid into a summary [`HydraulicOwnershipGrid`].
+    pub fn to_ownership_grid(&self) -> HydraulicOwnershipGrid {
+        let mut out = ChannelOwnershipGrid::new_surface(self.rows, self.cols);
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                let idx = row * self.cols + col;
+                if self.excluded_mask.get(idx).copied().unwrap_or(false) {
+                    let _ = out.set(
+                        row,
+                        col,
+                        ChannelOwnershipCell {
+                            ownership: HydraulicOwnership::Surface2D,
+                            channel_fraction: 0.0,
+                            surface_fraction: 0.0,
+                            excluded_fraction: 1.0,
+                            reach_id: None,
+                        },
+                    );
+                    continue;
+                }
+                let f_1d = self.channel_fraction(idx);
+                if f_1d > 0.0 {
+                    let f_2d = (1.0 - f_1d).max(0.0);
+                    let ownership = if f_2d <= OWNERSHIP_FRACTION_TOL {
+                        HydraulicOwnership::Channel1D
+                    } else {
+                        HydraulicOwnership::CoupledInterface
+                    };
+                    let _ = out.set(
+                        row,
+                        col,
+                        ChannelOwnershipCell {
+                            ownership,
+                            channel_fraction: f_1d,
+                            surface_fraction: f_2d,
+                            excluded_fraction: 0.0,
+                            reach_id: self.reach_id.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Computes exact bitwise union (`bits_a | bits_b`) and overlap (`bits_a & bits_b`) across
+/// multiple [`GeometricOwnershipGrid`]s sharing the same grid and subcell resolution.
+pub fn reconcile_geometric_ownership_bitsets(
+    grids: &[GeometricOwnershipGrid],
+) -> Result<OwnershipReconciliationReport, String> {
+    let Some(first) = grids.first() else {
+        return Err("cannot reconcile empty geometric ownership grid slice".to_string());
+    };
+    let rows = first.rows;
+    let cols = first.cols;
+    let subgrid_n = first.subgrid_n;
+    let words = GeometricOwnershipGrid::words_per_cell(subgrid_n);
+    let total = rows.saturating_mul(cols);
+    let total_sub = (subgrid_n.saturating_mul(subgrid_n)) as f64;
+
+    for (i, g) in grids.iter().enumerate() {
+        if g.rows != rows || g.cols != cols || g.subgrid_n != subgrid_n || g.bitsets.len() != total
+        {
+            return Err(format!(
+                "geometric grid[{i}] ({}x{}, subgrid={}) does not match {}x{} (subgrid={subgrid_n})",
+                g.rows, g.cols, g.subgrid_n, rows, cols
+            ));
+        }
+    }
+
+    let mut out = ChannelOwnershipGrid::new_surface(rows, cols);
+    let mut overlaps = Vec::new();
+    let mut duplicate_geometry_conflicts = 0usize;
+
+    for idx in 0..total {
+        let mut union_bits = vec![0_u64; words];
+        let mut overlap_bits = vec![0_u64; words];
+        let mut excluded = false;
+        let mut raw_bits_sum = 0_u32;
+        let mut competing: Vec<String> = Vec::new();
+
+        for g in grids {
+            if g.excluded_mask.get(idx).copied().unwrap_or(false) {
+                excluded = true;
+            }
+            let bs = &g.bitsets[idx];
+            let count: u32 = bs.iter().map(|w| w.count_ones()).sum();
+            if count > 0 {
+                raw_bits_sum += count;
+                if let Some(ref rid) = g.reach_id {
+                    competing.push(rid.clone());
+                }
+                for w in 0..words {
+                    let word = bs.get(w).copied().unwrap_or(0);
+                    overlap_bits[w] |= union_bits[w] & word;
+                    union_bits[w] |= word;
+                }
+            }
+        }
+
+        if excluded {
+            out.cells[idx] = ChannelOwnershipCell {
+                ownership: HydraulicOwnership::Surface2D,
+                channel_fraction: 0.0,
+                surface_fraction: 0.0,
+                excluded_fraction: 1.0,
+                reach_id: None,
+            };
+            out.excluded_fraction[idx] = 1.0;
+            continue;
+        }
+
+        let union_count: u32 = union_bits.iter().map(|w| w.count_ones()).sum();
+        let overlap_count: u32 = overlap_bits.iter().map(|w| w.count_ones()).sum();
+        let union_fraction = (union_count as f64 / total_sub).clamp(0.0, 1.0);
+        let overlap_fraction = (overlap_count as f64 / total_sub).clamp(0.0, 1.0);
+        let raw_claimed_fraction = raw_bits_sum as f64 / total_sub;
+        let f_2d = (1.0 - union_fraction).max(0.0);
+
+        if competing.len() > 1 {
+            let is_conflict = overlap_count > 0;
+            if is_conflict {
+                duplicate_geometry_conflicts += 1;
+            }
+            overlaps.push(OverlapDiagnostic {
+                row: idx / cols,
+                col: idx % cols,
+                raw_claimed_fraction,
+                union_fraction,
+                overlap_fraction,
+                competing_reach_ids: competing.clone(),
+                resolution_method: if is_conflict {
+                    "exact_bitset_union_conflict".to_string()
+                } else {
+                    "exact_bitset_disjoint_union".to_string()
+                },
+                unassigned_fraction: f_2d,
+                excluded_fraction: 0.0,
+            });
+        }
+
+        let ownership = if union_fraction <= 0.0 {
+            HydraulicOwnership::Surface2D
+        } else if f_2d <= OWNERSHIP_FRACTION_TOL {
+            HydraulicOwnership::Channel1D
+        } else {
+            HydraulicOwnership::CoupledInterface
+        };
+        out.cells[idx] = ChannelOwnershipCell {
+            ownership,
+            channel_fraction: union_fraction,
+            surface_fraction: f_2d,
+            excluded_fraction: 0.0,
+            reach_id: competing.into_iter().next(),
+        };
+        out.excluded_fraction[idx] = 0.0;
+    }
+
+    out.validate_ownership_fractions()
+        .map_err(|errs| errs.join("; "))?;
+    Ok(OwnershipReconciliationReport {
+        grid: out,
+        overlaps,
+        duplicate_geometry_conflicts,
+    })
+}
+
+/// Computes packed subcell occupancy bitset for a reach corridor (`|n| <= width_m / 2`).
+pub fn compute_geometric_ownership_bitset(
+    reach: &AtlasReach,
+    grid: &GridSpec,
+    geo: &GridGeoTransform,
+    ocean_mask: Option<&[bool]>,
+    subgrid_n: usize,
+) -> GeometricOwnershipGrid {
+    let n_sub = subgrid_n.max(4);
+    let mut out = GeometricOwnershipGrid::new_empty(
+        grid.rows,
+        grid.columns,
+        n_sub,
+        Some(reach.reach_id.clone()),
+    );
+    if reach.centerline.len() < 2
+        || reach.chainage_m.len() != reach.centerline.len()
+        || reach.cross_sections.is_empty()
+    {
+        return out;
+    }
+
+    let ref_lat = reach.centerline[0][1];
+    let m_per_deg_lat = 111_320.0_f64;
+    let m_per_deg_lon = m_per_deg_lat * ref_lat.to_radians().cos().max(1e-6);
+
+    let xs_chainages: Vec<f64> = reach.cross_sections.iter().map(|xs| xs.chainage_m).collect();
+    let xs_widths: Vec<f64> = reach.cross_sections.iter().map(|xs| xs.width_m).collect();
+    let max_half_w_m = xs_widths.iter().copied().fold(0.0_f64, f64::max) * 0.5;
+    let pad_lat = (max_half_w_m + grid.dy_m) / m_per_deg_lat;
+    let pad_lon = (max_half_w_m + grid.dx_m) / m_per_deg_lon;
+
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    for &[lon, lat] in &reach.centerline {
+        min_lon = min_lon.min(lon);
+        max_lon = max_lon.max(lon);
+        min_lat = min_lat.min(lat);
+        max_lat = max_lat.max(lat);
+    }
+
+    for row in 0..grid.rows {
+        let cell_north = geo.north_lat - row as f64 * geo.dlat_deg;
+        let cell_south = cell_north - geo.dlat_deg;
+        for col in 0..grid.columns {
+            let idx = row * grid.columns + col;
+            if let Some(mask) = ocean_mask
+                && mask.get(idx).copied().unwrap_or(false)
+            {
+                out.excluded_mask[idx] = true;
+                continue;
+            }
+            let cell_west = geo.west_lon + col as f64 * geo.dlon_deg;
+            let cell_east = cell_west + geo.dlon_deg;
+            if cell_east < min_lon - pad_lon
+                || cell_west > max_lon + pad_lon
+                || cell_north < min_lat - pad_lat
+                || cell_south > max_lat + pad_lat
+            {
+                continue;
+            }
+            for sy in 0..n_sub {
+                let lat = cell_north - (sy as f64 + 0.5) / n_sub as f64 * geo.dlat_deg;
+                for sx in 0..n_sub {
+                    let lon = cell_west + (sx as f64 + 0.5) / n_sub as f64 * geo.dlon_deg;
+                    let (s_m, n_m) =
+                        project_to_centerline(reach, lat, lon, m_per_deg_lat, m_per_deg_lon);
+                    let half_w = 0.5 * interp_at_chainage(&xs_chainages, &xs_widths, s_m).max(0.0);
+                    if n_m.abs() <= half_w {
+                        let bit_idx = sy * n_sub + sx;
+                        out.bitsets[idx][bit_idx / 64] |= 1_u64 << (bit_idx % 64);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
 /// Configuration for compiling a [`RiverAtlas`] into solver-ready 1D reach specs.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AtlasNetworkCompileConfig {
@@ -807,6 +1126,9 @@ pub struct AtlasNetworkCompileConfig {
     /// Explicit aquifer cell mapping policy (never silently defaults to cell `0`).
     #[serde(default)]
     pub aquifer_mapping: AquiferCellMapping,
+    /// Independent 2D floodplain surface grid mapping separate from groundwater coupling.
+    #[serde(default)]
+    pub surface_mapping: SurfaceGridMapping,
 }
 
 fn default_overbank_headroom_m() -> f64 {
@@ -823,6 +1145,7 @@ impl Default for AtlasNetworkCompileConfig {
             min_length_m: 1.0,
             overbank_headroom_m: default_overbank_headroom_m(),
             aquifer_mapping: AquiferCellMapping::Disabled,
+            surface_mapping: SurfaceGridMapping::Disabled,
         }
     }
 }
@@ -871,7 +1194,8 @@ pub struct BankInterface {
     pub surface_cell: Option<usize>,
     pub crest_m: f64,
     pub interface_length_m: f64,
-    pub weir_coefficient: f64,
+    /// Dimensionless broad-crested weir discharge coefficient `C_d` in `Q = C_d L sqrt(2g) H^(3/2)`.
+    pub discharge_coeff_cd: f64,
 }
 
 /// Signed bidirectional bank exchange flux and conservative volume transfer.
@@ -887,14 +1211,28 @@ pub struct BankExchange {
     pub submergence_factor: f64,
 }
 
+/// Request describing one simultaneous river-floodplain bank exchange interface.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BankExchangeRequest {
+    pub river_cell: usize,
+    pub surface_cell: usize,
+    pub river_stage_m: f64,
+    pub floodplain_stage_m: f64,
+    pub crest_m: f64,
+    pub interface_length_m: f64,
+    pub discharge_coeff_cd: f64,
+}
+
 /// Computes signed broad-crested weir exchange with Villemonte submergence and donor volume cap.
+///
+/// Uses dimensionless `discharge_coeff_cd` (`Q = C_d * L * sqrt(2g) * H^(3/2)`).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_bank_exchange(
     river_stage_m: f64,
     floodplain_stage_m: f64,
     crest_m: f64,
     interface_length_m: f64,
-    weir_coeff: f64,
+    discharge_coeff_cd: f64,
     dt_s: f64,
     river_available_m3: f64,
     floodplain_available_m3: f64,
@@ -902,7 +1240,11 @@ pub fn compute_bank_exchange(
     const G: f64 = 9.81;
     let h_r = (river_stage_m - crest_m).max(0.0);
     let h_f = (floodplain_stage_m - crest_m).max(0.0);
-    if dt_s <= 0.0 || interface_length_m <= 0.0 || weir_coeff <= 0.0 || (h_r <= 0.0 && h_f <= 0.0) {
+    if dt_s <= 0.0
+        || interface_length_m <= 0.0
+        || discharge_coeff_cd <= 0.0
+        || (h_r <= 0.0 && h_f <= 0.0)
+    {
         return BankExchange {
             discharge_m3_per_s: 0.0,
             volume_to_floodplain_m3: 0.0,
@@ -919,7 +1261,7 @@ pub fn compute_bank_exchange(
         } else {
             1.0
         };
-        let q_raw = weir_coeff * interface_length_m * sqrt_2g * h_r.powf(1.5) * sub;
+        let q_raw = discharge_coeff_cd * interface_length_m * sqrt_2g * h_r.powf(1.5) * sub;
         let v = (q_raw * dt_s).min(river_available_m3.max(0.0));
         (v, sub)
     } else {
@@ -928,7 +1270,7 @@ pub fn compute_bank_exchange(
         } else {
             1.0
         };
-        let q_raw = weir_coeff * interface_length_m * sqrt_2g * h_f.powf(1.5) * sub;
+        let q_raw = discharge_coeff_cd * interface_length_m * sqrt_2g * h_f.powf(1.5) * sub;
         let v = -(q_raw * dt_s).min(floodplain_available_m3.max(0.0));
         (v, sub)
     };
@@ -940,6 +1282,81 @@ pub fn compute_bank_exchange(
         floodplain_volume_delta_m3: vol,
         submergence_factor,
     }
+}
+
+/// Computes simultaneous bank exchanges with shared donor-volume scaling
+/// `alpha = min(1.0, V_avail / sum(V_req))` per donor river or surface cell.
+pub fn compute_bank_exchange_batch(
+    requests: &[BankExchangeRequest],
+    dt_s: f64,
+    river_available_m3: &[f64],
+    floodplain_available_m3: &[f64],
+) -> Vec<BankExchange> {
+    let mut raw: Vec<BankExchange> = requests
+        .iter()
+        .map(|req| {
+            compute_bank_exchange(
+                req.river_stage_m,
+                req.floodplain_stage_m,
+                req.crest_m,
+                req.interface_length_m,
+                req.discharge_coeff_cd,
+                dt_s,
+                f64::INFINITY,
+                f64::INFINITY,
+            )
+        })
+        .collect();
+
+    let mut river_req_sum: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut fp_req_sum: BTreeMap<usize, f64> = BTreeMap::new();
+    for (req, ex) in requests.iter().zip(raw.iter()) {
+        if ex.volume_to_floodplain_m3 > 0.0 {
+            *river_req_sum.entry(req.river_cell).or_insert(0.0) += ex.volume_to_floodplain_m3;
+        } else if ex.volume_to_floodplain_m3 < 0.0 {
+            *fp_req_sum.entry(req.surface_cell).or_insert(0.0) += -ex.volume_to_floodplain_m3;
+        }
+    }
+
+    for (req, ex) in requests.iter().zip(raw.iter_mut()) {
+        if ex.volume_to_floodplain_m3 > 0.0 {
+            let sum = river_req_sum.get(&req.river_cell).copied().unwrap_or(0.0);
+            let avail = river_available_m3
+                .get(req.river_cell)
+                .copied()
+                .unwrap_or(0.0)
+                .max(0.0);
+            let alpha = if sum > 0.0 {
+                (avail / sum).min(1.0)
+            } else {
+                0.0
+            };
+            let vol = ex.volume_to_floodplain_m3 * alpha;
+            ex.volume_to_floodplain_m3 = vol;
+            ex.discharge_m3_per_s = if dt_s > 0.0 { vol / dt_s } else { 0.0 };
+            ex.river_volume_delta_m3 = -vol;
+            ex.floodplain_volume_delta_m3 = vol;
+        } else if ex.volume_to_floodplain_m3 < 0.0 {
+            let sum = fp_req_sum.get(&req.surface_cell).copied().unwrap_or(0.0);
+            let avail = floodplain_available_m3
+                .get(req.surface_cell)
+                .copied()
+                .unwrap_or(0.0)
+                .max(0.0);
+            let alpha = if sum > 0.0 {
+                (avail / sum).min(1.0)
+            } else {
+                0.0
+            };
+            let vol = ex.volume_to_floodplain_m3 * alpha;
+            ex.volume_to_floodplain_m3 = vol;
+            ex.discharge_m3_per_s = if dt_s > 0.0 { vol / dt_s } else { 0.0 };
+            ex.river_volume_delta_m3 = -vol;
+            ex.floodplain_volume_delta_m3 = vol;
+        }
+    }
+
+    raw
 }
 
 /// Tabulated stage-hydraulics relationship exported per compiled cross-section cell.
@@ -1145,6 +1562,87 @@ pub fn derive_section_geometry(xs: &AtlasCrossSection) -> SectionGeometry {
         bankfull_depth_m,
         side_slope_h_per_v,
         max_trapezoid_area_rel_error: max_rel_err,
+    }
+}
+
+/// Derives [`SectionGeometry`] and computes `max_trapezoid_area_rel_error` **after** clamping
+/// `bottom_width_m` to at least `min_width_m`.
+pub fn derive_section_geometry_clamped(
+    xs: &AtlasCrossSection,
+    min_width_m: f64,
+) -> SectionGeometry {
+    let mut g = derive_section_geometry(xs);
+    let clamped_bottom = g.bottom_width_m.max(min_width_m.max(0.0));
+    if clamped_bottom > g.bottom_width_m && g.bankfull_depth_m > 1e-6 && xs.profile_sn.len() >= 2 {
+        g.bottom_width_m = clamped_bottom;
+        let mut max_rel_err = 0.0_f64;
+        for step in 1..=8 {
+            let d = g.bankfull_depth_m * (step as f64 / 8.0);
+            let eta = xs.bed_elev_m + d;
+            let true_area = reconstruct_cross_section_hydraulics(eta, xs).flow_area_m2;
+            let trap_area = (g.bottom_width_m + g.side_slope_h_per_v * d) * d;
+            if true_area > 1e-9 {
+                max_rel_err = max_rel_err.max((trap_area - true_area).abs() / true_area);
+            }
+        }
+        g.max_trapezoid_area_rel_error = max_rel_err;
+    } else {
+        g.bottom_width_m = clamped_bottom;
+    }
+    g
+}
+
+/// Returns unit left-bank normal `(lon_per_m, lat_per_m)` along a reach segment at `s_m`.
+fn interp_centerline_left_normal_deg_per_m(reach: &AtlasReach, s_m: f64) -> (f64, f64) {
+    let n = reach.centerline.len().min(reach.chainage_m.len());
+    if n < 2 {
+        return (0.0, 0.0);
+    }
+    let mut seg = n - 2;
+    for i in 0..(n - 1) {
+        if s_m <= reach.chainage_m[i + 1] {
+            seg = i;
+            break;
+        }
+    }
+    let lat_ref = 0.5 * (reach.centerline[seg][1] + reach.centerline[seg + 1][1]);
+    let m_per_deg_lat = 111_320.0_f64;
+    let m_per_deg_lon = m_per_deg_lat * lat_ref.to_radians().cos().max(1e-6);
+    let dx_m = (reach.centerline[seg + 1][0] - reach.centerline[seg][0]) * m_per_deg_lon;
+    let dy_m = (reach.centerline[seg + 1][1] - reach.centerline[seg][1]) * m_per_deg_lat;
+    let len_m = (dx_m * dx_m + dy_m * dy_m).sqrt();
+    if len_m <= 1e-12 {
+        return (0.0, 0.0);
+    }
+    // Left normal looking downstream: (-dy, dx) / len.
+    ((-dy_m / len_m) / m_per_deg_lon, (dx_m / len_m) / m_per_deg_lat)
+}
+
+/// Resolves a cell index on an independent [`SurfaceGridMapping`].
+fn resolve_surface_cell(
+    mapping: SurfaceGridMapping,
+    lat: f64,
+    lon: f64,
+) -> Option<usize> {
+    match mapping {
+        SurfaceGridMapping::Disabled => None,
+        SurfaceGridMapping::Grid { cols, rows, geo } => {
+            if cols == 0 || rows == 0 || geo.dlon_deg <= 0.0 || geo.dlat_deg <= 0.0 {
+                return None;
+            }
+            let col_f = ((lon - geo.west_lon) / geo.dlon_deg).floor();
+            let row_f = ((geo.north_lat - lat) / geo.dlat_deg).floor();
+            if !col_f.is_finite()
+                || !row_f.is_finite()
+                || col_f < 0.0
+                || row_f < 0.0
+                || col_f >= cols as f64
+                || row_f >= rows as f64
+            {
+                return None;
+            }
+            Some(row_f as usize * cols + col_f as usize)
+        }
     }
 }
 
@@ -1410,9 +1908,10 @@ pub fn compile_atlas_to_reach_specs(
                 0.5 * (xs.chainage_m + reach.cross_sections[i + 1].chainage_m)
             };
             let length_m = (right_bound - left_bound).abs().max(cfg.min_length_m);
-            let section_geometry = derive_section_geometry(xs);
-            let bottom_width_m = section_geometry.bottom_width_m.max(cfg.min_width_m);
+            let section_geometry = derive_section_geometry_clamped(xs, cfg.min_width_m);
+            let bottom_width_m = section_geometry.bottom_width_m;
             let top_width_m = section_geometry.bankfull_width_m.max(bottom_width_m);
+            let half_w_m = 0.5 * top_width_m;
             let max_depth_m = bankfull_depth_m + cfg.overbank_headroom_m.max(0.0);
             let stage_curve = build_stage_hydraulics_curve(
                 xs,
@@ -1421,45 +1920,68 @@ pub fn compile_atlas_to_reach_specs(
                 9,
             );
 
-            let (surface_cells, left_bank_links, right_bank_links) = match aquifer_cell {
-                Some(sc) => (
+            // Resolve surface center and independent left/right bank cells via surface_mapping
+            // (completely decoupled from aquifer_mapping).
+            let (n_lon_per_m, n_lat_per_m) =
+                interp_centerline_left_normal_deg_per_m(reach, xs.chainage_m);
+            let center_surface_cell = resolve_surface_cell(cfg.surface_mapping, lat, lon);
+            let left_surface_cell = resolve_surface_cell(
+                cfg.surface_mapping,
+                lat + n_lat_per_m * half_w_m,
+                lon + n_lon_per_m * half_w_m,
+            );
+            let right_surface_cell = resolve_surface_cell(
+                cfg.surface_mapping,
+                lat - n_lat_per_m * half_w_m,
+                lon - n_lon_per_m * half_w_m,
+            );
+
+            let surface_cells = center_surface_cell
+                .map(|sc| {
                     vec![SurfaceCellLink {
                         surface_cell: sc,
                         weight: 1.0,
-                    }],
+                    }]
+                })
+                .unwrap_or_default();
+            let left_bank_links = left_surface_cell
+                .map(|sc| {
                     vec![BankLink {
                         surface_cell: sc,
                         crest_m: xs.bank_crest_left_m,
                         interface_length_m: length_m,
-                    }],
+                    }]
+                })
+                .unwrap_or_default();
+            let right_bank_links = right_surface_cell
+                .map(|sc| {
                     vec![BankLink {
                         surface_cell: sc,
                         crest_m: xs.bank_crest_right_m,
                         interface_length_m: length_m,
-                    }],
-                ),
-                None => (Vec::new(), Vec::new(), Vec::new()),
-            };
+                    }]
+                })
+                .unwrap_or_default();
 
             bank_interfaces.push(BankInterface {
                 reach_id: reach.reach_id.clone(),
                 side: BankSide::Left,
                 chainage_start_m: left_bound,
                 chainage_end_m: right_bound,
-                surface_cell: aquifer_cell,
+                surface_cell: left_surface_cell,
                 crest_m: xs.bank_crest_left_m,
                 interface_length_m: length_m,
-                weir_coefficient: 1.45,
+                discharge_coeff_cd: DEFAULT_BANK_WEIR_CD,
             });
             bank_interfaces.push(BankInterface {
                 reach_id: reach.reach_id.clone(),
                 side: BankSide::Right,
                 chainage_start_m: left_bound,
                 chainage_end_m: right_bound,
-                surface_cell: aquifer_cell,
+                surface_cell: right_surface_cell,
                 crest_m: xs.bank_crest_right_m,
                 interface_length_m: length_m,
-                weir_coefficient: 1.45,
+                discharge_coeff_cd: DEFAULT_BANK_WEIR_CD,
             });
 
             cells.push(CompiledAtlasCell {
@@ -1669,7 +2191,8 @@ pub fn reconstruct_corridor_inundation(
     let cols = grid.columns;
     let total = rows.saturating_mul(cols);
     let mut depths_m = vec![0.0_f32; total];
-    let mut ownership = ChannelOwnershipGrid::new_surface(rows, cols);
+    let ownership = compute_geometric_ownership_bitset(reach, grid, geo, ocean_mask, 8)
+        .to_ownership_grid();
     let mut overtop_interfaces = Vec::new();
 
     if reach.centerline.len() < 2
@@ -1735,17 +2258,6 @@ pub fn reconstruct_corridor_inundation(
             if let Some(mask) = ocean_mask
                 && mask.get(idx).copied().unwrap_or(false)
             {
-                let _ = ownership.set(
-                    row,
-                    col,
-                    ChannelOwnershipCell {
-                        ownership: HydraulicOwnership::Surface2D,
-                        channel_fraction: 0.0,
-                        surface_fraction: 0.0,
-                        excluded_fraction: 1.0,
-                        reach_id: None,
-                    },
-                );
                 continue;
             }
 
@@ -1779,17 +2291,6 @@ pub fn reconstruct_corridor_inundation(
             let h_m = (eta_m - z_m).max(0.0);
             if h_m > 0.0 {
                 depths_m[idx] = h_m as f32;
-                let _ = ownership.set(
-                    row,
-                    col,
-                    ChannelOwnershipCell {
-                        ownership: HydraulicOwnership::Channel1D,
-                        channel_fraction: 1.0,
-                        surface_fraction: 0.0,
-                        excluded_fraction: 0.0,
-                        reach_id: Some(reach.reach_id.clone()),
-                    },
-                );
             }
         }
     }
@@ -2484,14 +2985,19 @@ mod tests {
             "external floodplain must not be flat-painted"
         );
         assert!(res_asym.depths_m[2] > 3.0);
-        assert_eq!(
-            res_asym.ownership.get(0, 2).unwrap().ownership,
-            HydraulicOwnership::Channel1D
-        );
+        assert!(res_asym.ownership.get(0, 2).unwrap().channel_fraction > 0.9);
         assert_eq!(res_asym.depths_m[4], 0.0);
         assert_eq!(res_asym.overtop_interfaces.len(), 1);
         assert_eq!(res_asym.overtop_interfaces[0].side, BankSide::Left);
         assert!((res_asym.overtop_interfaces[0].overtop_head_m - 1.5).abs() < 1e-6);
+
+        // Dry reach (eta = -1.0 < bed = 0.0) retains identical geometric ownership as wet reach.
+        let res_dry = reconstruct_corridor_inundation(&reach, &[-1.0], &grid, &geo, None);
+        assert!(res_dry.depths_m.iter().all(|&d| d == 0.0));
+        assert_eq!(
+            res_dry.ownership, res_asym.ownership,
+            "ownership must depend solely on geometry, never instantaneous wetness"
+        );
 
         // Screening-only buffer flags the lower left side only.
         let buf = reconstruct_corridor_screening_buffer(&reach, &[3.5], &grid, &geo, None, 30.0);
@@ -2668,8 +3174,267 @@ mod tests {
         assert!((rev.river_volume_delta_m3 + rev.floodplain_volume_delta_m3).abs() < 1e-12);
 
         // Donor cap limits volume transfer when floodplain lacks water.
-        let capped = compute_bank_exchange(2.0, 4.0, 3.0, 100.0, 1.45, 60.0, 10_000.0, 250.0);
+        let capped = compute_bank_exchange(
+            2.0,
+            4.0,
+            3.0,
+            100.0,
+            DEFAULT_BANK_WEIR_CD,
+            60.0,
+            10_000.0,
+            250.0,
+        );
         assert!((capped.volume_to_floodplain_m3 + 250.0).abs() < 1e-12);
         assert!((capped.river_volume_delta_m3 + capped.floodplain_volume_delta_m3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn independent_surface_mapping_separates_left_right_banks_without_groundwater() {
+        // Northward 80 m wide river at lon=0.0 across a 30 m surface grid.
+        // Center is col=2, left bank (-40 m west) is col=0 or 1, right bank (+40 m east) is col=3 or 4.
+        let mut atlas = RiverAtlas::new(1);
+        atlas.nodes = vec![
+            AtlasNode {
+                node_id: "n0".into(),
+                kind: AtlasNodeKind::Headwater,
+                lat: 0.0,
+                lon: 0.0,
+                upstream_reaches: vec![],
+                downstream_reaches: vec!["r80".into()],
+            },
+            AtlasNode {
+                node_id: "n1".into(),
+                kind: AtlasNodeKind::Outlet,
+                lat: 0.002,
+                lon: 0.0,
+                upstream_reaches: vec!["r80".into()],
+                downstream_reaches: vec![],
+            },
+        ];
+        atlas.reaches = vec![AtlasReach {
+            reach_id: "r80".into(),
+            river_id: "riv80".into(),
+            basin_id: "b0".into(),
+            name: "Wide River".into(),
+            reach_class: ReachClass::R3Coupled1D2D,
+            upstream_node_id: "n0".into(),
+            downstream_node_id: "n1".into(),
+            centerline: vec![[0.0, 0.0], [0.0, 0.002]],
+            left_bank: vec![[-0.00036, 0.0], [-0.00036, 0.002]],
+            right_bank: vec![[0.00036, 0.0], [0.00036, 0.002]],
+            water_polygon: None,
+            chainage_m: vec![0.0, 222.64],
+            cross_sections: vec![AtlasCrossSection {
+                chainage_m: 100.0,
+                width_m: 80.0,
+                bed_elev_m: 0.0,
+                bank_crest_left_m: 3.0,
+                bank_crest_right_m: 3.5,
+                profile_sn: vec![[-40.0, 3.0], [-20.0, 0.0], [20.0, 0.0], [40.0, 3.5]],
+                provenance: GeometryProvenance::Measured,
+            }],
+            uncertainty: GeometryUncertainty {
+                horizontal_m: 1.0,
+                vertical_m: 0.1,
+                width_rel: 0.05,
+            },
+        }];
+
+        let d30 = 30.0 / 111_320.0;
+        let cfg = AtlasNetworkCompileConfig {
+            aquifer_mapping: AquiferCellMapping::Disabled,
+            surface_mapping: SurfaceGridMapping::Grid {
+                cols: 5,
+                rows: 1,
+                geo: GridGeoTransform {
+                    west_lon: -2.5 * d30,
+                    north_lat: 0.001 + 0.5 * d30,
+                    dlon_deg: d30,
+                    dlat_deg: d30,
+                },
+            },
+            ..AtlasNetworkCompileConfig::default()
+        };
+        let branches = compile_atlas_to_reach_specs(&atlas, &cfg).unwrap();
+        let cell = &branches[0].cells[0];
+        assert_eq!(cell.spatial_mapping.groundwater_cell, None);
+        assert_eq!(cell.spatial_mapping.surface_cells.len(), 1);
+        let left_sc = cell.spatial_mapping.left_bank_links[0].surface_cell;
+        let right_sc = cell.spatial_mapping.right_bank_links[0].surface_cell;
+        assert_ne!(left_sc, right_sc);
+        assert_eq!(left_sc, 1);
+        assert_eq!(right_sc, 3);
+    }
+
+    #[test]
+    fn analytical_weir_cd_and_shared_donor_scaling_conservation() {
+        // Analytical fixture: L=100 m, H=1.0 m, C_d=0.33 -> Q = 0.33 * 100 * sqrt(2*9.81) * 1.0^1.5 = 146.17 m^3/s.
+        let ref_ex = compute_bank_exchange(
+            2.0,
+            0.0,
+            1.0,
+            100.0,
+            DEFAULT_BANK_WEIR_CD,
+            1.0,
+            1_000_000.0,
+            0.0,
+        );
+        assert!(
+            (ref_ex.discharge_m3_per_s - 146.17).abs() < 0.1,
+            "got {}",
+            ref_ex.discharge_m3_per_s
+        );
+
+        // Zero flow at equal head.
+        let eq_ex = compute_bank_exchange(
+            2.5,
+            2.5,
+            1.0,
+            100.0,
+            DEFAULT_BANK_WEIR_CD,
+            10.0,
+            10_000.0,
+            10_000.0,
+        );
+        assert_eq!(eq_ex.discharge_m3_per_s, 0.0);
+
+        // Shared donor scaling counterexample: V_avail = 100 m^3, left requests 80 m^3, right requests 70 m^3.
+        let q_for_vol = |vol: f64| -> f64 {
+            // Invert Q = C_d * L * sqrt(2g) * H^(3/2) for H with dt=1s, L=100m, C_d=0.33.
+            (vol / (DEFAULT_BANK_WEIR_CD * 100.0 * (2.0 * 9.81_f64).sqrt())).powf(2.0 / 3.0)
+        };
+        let reqs = vec![
+            BankExchangeRequest {
+                river_cell: 0,
+                surface_cell: 1,
+                river_stage_m: 1.0 + q_for_vol(80.0),
+                floodplain_stage_m: 0.0,
+                crest_m: 1.0,
+                interface_length_m: 100.0,
+                discharge_coeff_cd: DEFAULT_BANK_WEIR_CD,
+            },
+            BankExchangeRequest {
+                river_cell: 0,
+                surface_cell: 2,
+                river_stage_m: 1.0 + q_for_vol(70.0),
+                floodplain_stage_m: 0.0,
+                crest_m: 1.0,
+                interface_length_m: 100.0,
+                discharge_coeff_cd: DEFAULT_BANK_WEIR_CD,
+            },
+        ];
+        let out = compute_bank_exchange_batch(&reqs, 1.0, &[100.0], &[0.0, 0.0, 0.0]);
+        let v_left = out[0].volume_to_floodplain_m3;
+        let v_right = out[1].volume_to_floodplain_m3;
+        assert!((v_left - (100.0 * 80.0 / 150.0)).abs() < 1e-9);
+        assert!((v_right - (100.0 * 70.0 / 150.0)).abs() < 1e-9);
+        assert!((v_left + v_right - 100.0).abs() < 1e-12);
+        let net_delta: f64 = out
+            .iter()
+            .map(|e| e.river_volume_delta_m3 + e.floodplain_volume_delta_m3)
+            .sum();
+        assert!(net_delta.abs() < 1e-12);
+    }
+
+    #[test]
+    fn exact_bitset_ownership_union_for_coincident_reaches() {
+        // Two coincident reaches each occupying 30% (30/100 subcells) of the exact same cell.
+        let mut g_a = GeometricOwnershipGrid::new_empty(1, 1, 10, Some("r_a".into()));
+        let mut g_b = GeometricOwnershipGrid::new_empty(1, 1, 10, Some("r_b".into()));
+        for bit in 0..30 {
+            g_a.bitsets[0][bit / 64] |= 1_u64 << (bit % 64);
+            g_b.bitsets[0][bit / 64] |= 1_u64 << (bit % 64);
+        }
+        assert!((g_a.channel_fraction(0) - 0.30).abs() < 1e-12);
+        let report = reconcile_geometric_ownership_bitsets(&[g_a, g_b]).unwrap();
+        assert_eq!(report.duplicate_geometry_conflicts, 1);
+        assert_eq!(report.overlaps.len(), 1);
+        let ov = &report.overlaps[0];
+        assert!((ov.raw_claimed_fraction - 0.60).abs() < 1e-12);
+        assert!((ov.union_fraction - 0.30).abs() < 1e-12);
+        assert!((ov.overlap_fraction - 0.30).abs() < 1e-12);
+        assert!((ov.unassigned_fraction - 0.70).abs() < 1e-12);
+        assert!((report.grid.get(0, 0).unwrap().surface_fraction - 0.70).abs() < 1e-12);
+    }
+
+    #[test]
+    fn triangular_section_post_clamp_error_and_solver_volume_equivalence() {
+        // Triangular section: true bottom_width = 0.0, clamped to min_width_m = 1.0.
+        let tri = AtlasCrossSection {
+            chainage_m: 100.0,
+            width_m: 8.0,
+            bed_elev_m: 0.0,
+            bank_crest_left_m: 2.0,
+            bank_crest_right_m: 2.0,
+            profile_sn: vec![[-4.0, 2.0], [0.0, 0.0], [4.0, 2.0]],
+            provenance: GeometryProvenance::Measured,
+        };
+        let unclamped = derive_section_geometry(&tri);
+        assert!((unclamped.bottom_width_m - 0.0).abs() < 1e-9);
+        assert!(unclamped.max_trapezoid_area_rel_error < 1e-9);
+        let clamped = derive_section_geometry_clamped(&tri, 1.0);
+        assert!((clamped.bottom_width_m - 1.0).abs() < 1e-9);
+        assert!(
+            clamped.max_trapezoid_area_rel_error > 0.1,
+            "post-clamp error must be reported"
+        );
+
+        // Compile sample_xs and initialize actual hydr::channel::ChannelReach verifying storage == A * L.
+        let atlas = sample_atlas();
+        let cfg = AtlasNetworkCompileConfig {
+            default_initial_depth_m: 1.0,
+            ..AtlasNetworkCompileConfig::default()
+        };
+        let branches = compile_atlas_to_reach_specs(&atlas, &cfg).unwrap();
+        let c = &branches[0].cells[0].spec;
+        let expected_area = reconstruct_cross_section_hydraulics(11.0, &sample_xs()).flow_area_m2;
+        assert!((expected_area - 6.0).abs() < 1e-9);
+        let expected_vol = expected_area * c.length_m;
+
+        let def = hydr::channel::ChannelReachDefinition {
+            vertical_datum: "MSL".into(),
+            provenance: "atlas-test".into(),
+            geometry: hydr::channel::ChannelGeometry::Trapezoidal {
+                cells: vec![hydr::channel::TrapezoidalChannelCell {
+                    id: c.id.clone(),
+                    length_m: c.length_m,
+                    bottom_width_m: c.width_m,
+                    side_slope_h_per_v: c.side_slope_h_per_v,
+                    bed_elevation_m: c.bed_elevation_m,
+                    maximum_depth_m: c.maximum_depth_m,
+                    manning_n: c.manning_n,
+                }],
+            },
+            lateral_bindings: vec![],
+            config: hydr::channel::ChannelConfig::default(),
+        };
+        let init = hydr::channel::ChannelInitialState {
+            time_s: 0.0,
+            volume_m3: vec![expected_vol],
+            longitudinal_momentum_m4_per_s: vec![0.0],
+        };
+        let reach = hydr::channel::ChannelReach::<crate::runtime::ReferenceRuntime>::new(
+            crate::runtime::reference_cpu_client(),
+            def,
+            init,
+        )
+        .unwrap();
+        let state0 = reach.state().unwrap();
+        let vol0 = state0.iter().map(|s| s.volume_m3).sum::<f64>();
+        assert!((vol0 - expected_vol).abs() < 1e-6, "vol0={vol0}, expected={expected_vol}");
+        // Zero-inflow closed hydrostatic step conserves storage and recovers stage.
+        let interval = hydr::channel::ChannelForcingInterval {
+            start_s: 0.0,
+            end_s: 60.0,
+            left: hydr::channel::ChannelBoundary::Wall,
+            right: hydr::channel::ChannelBoundary::Wall,
+            lateral_inputs: vec![],
+        };
+        let _ = reach.step(60.0, &interval).unwrap();
+        let state1 = reach.state().unwrap();
+        let vol1 = state1.iter().map(|s| s.volume_m3).sum::<f64>();
+        assert!((vol1 - expected_vol).abs() < 1e-3, "vol1={vol1}, expected={expected_vol}");
+        let d1 = state1[0].depth_m;
+        assert!((d1 - 1.0).abs() < 1e-4, "d1={d1}");
     }
 }
