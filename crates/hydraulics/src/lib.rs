@@ -87,12 +87,15 @@ pub use reach_extract::{
 };
 pub use river_atlas::{
     AquiferCellMapping, AtlasCrossSection, AtlasGaugeSnap, AtlasNetworkCompileConfig, AtlasNode,
-    AtlasNodeKind, AtlasReach, AtlasValidationReport, BankOvertopInterface, BankSide,
-    ChannelOwnershipCell, ChannelOwnershipGrid, CompiledAtlasBranch, CompiledAtlasCell,
-    CorridorInundationResult, CrossSectionHydraulics, GeometryProvenance, GeometryUncertainty,
-    HydraulicOwnership, HydraulicOwnershipGrid, RIVER_ATLAS_SCHEMA_VERSION, ReachClass, RiverAtlas,
-    StageHydraulicsCurve, build_stage_hydraulics_curve, check_water_volume_conservation,
-    compile_atlas_to_reach_specs, reconcile_basin_ownership, reconstruct_corridor_inundation,
+    AtlasNodeKind, AtlasReach, AtlasValidationReport, BankExchange, BankInterface, BankLink,
+    BankOvertopInterface, BankSide, ChannelOwnershipCell, ChannelOwnershipGrid,
+    CompiledAtlasBranch, CompiledAtlasCell, CorridorInundationResult, CrossSectionHydraulics,
+    GeometryProvenance, GeometryUncertainty, HydraulicOwnership, HydraulicOwnershipGrid,
+    OverlapDiagnostic, OwnershipReconciliationReport, RIVER_ATLAS_SCHEMA_VERSION, ReachClass,
+    ReachSpatialMapping, RiverAtlas, SectionGeometry, StageHydraulicsCurve,
+    build_stage_hydraulics_curve, check_water_volume_conservation, compile_atlas_to_reach_specs,
+    compute_bank_exchange, compute_geometric_channel_ownership, derive_section_geometry,
+    reconcile_basin_ownership, reconcile_basin_ownership_detailed, reconstruct_corridor_inundation,
     reconstruct_corridor_screening_buffer, reconstruct_cross_section_depth,
     reconstruct_cross_section_hydraulics, validate_river_atlas,
 };

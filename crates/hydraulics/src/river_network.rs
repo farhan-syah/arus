@@ -462,7 +462,8 @@ pub fn run_river_network_cancellable(
             let reach_id = branch.id.clone();
             for (i, ec) in branch.cells.iter().enumerate() {
                 let c = &ec.spec;
-                if !active.get(c.aquifer_cell).copied().unwrap_or(false) {
+                let surf_cell = ec.grid_cell;
+                if !active.get(surf_cell).copied().unwrap_or(false) {
                     continue;
                 }
                 let slope = if i + 1 < m {
@@ -476,10 +477,10 @@ pub fn run_river_network_cancellable(
                 } else {
                     0.0
                 };
-                if slope > 0.005 || !linked_surface_cells.insert(c.aquifer_cell) {
+                if slope > 0.005 || !linked_surface_cells.insert(surf_cell) {
                     continue;
                 }
-                let z_surf = surf_beds[c.aquifer_cell];
+                let z_surf = surf_beds[surf_cell];
                 // Use calibrated bankfull_depth_m when present, else reconstruct from initial_depth_m.
                 let cell_bf_m = if ec.bankfull_depth_m > 0.0 {
                     ec.bankfull_depth_m.clamp(1.8, 12.0)
@@ -488,7 +489,7 @@ pub fn run_river_network_cancellable(
                 };
                 let bare_bank_m = c.bed_elevation_m + cell_bf_m;
                 let eff_surf_m = z_surf.min(bare_bank_m).max(c.bed_elevation_m + 0.5);
-                fp_cells_opt[c.aquifer_cell] = Some(eff_surf_m);
+                fp_cells_opt[surf_cell] = Some(eff_surf_m);
                 let mut crest_m = eff_surf_m.max(c.bed_elevation_m + c.initial_depth_m + 0.35);
                 // Enforce a minimum coastal levee/bund crest (2.2 m MSL) on tidal lowland cells
                 // so normal daily high tides stay in-channel while storm surges overtop.
@@ -497,7 +498,7 @@ pub fn run_river_network_cancellable(
                 }
                 coupled_bank_links.push(SurfaceChannelLink {
                     id: format!("bank-{}", c.id),
-                    surface_cell: c.aquifer_cell,
+                    surface_cell: surf_cell,
                     reach_id: reach_id.clone(),
                     channel_cell: i,
                     crest_elevation_m: crest_m,

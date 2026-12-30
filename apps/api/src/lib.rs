@@ -1983,6 +1983,16 @@ struct CachedAtlasHydroIndex {
     len: u64,
     entries: Vec<AtlasHydroFeatureEntry>,
     grid: std::collections::HashMap<(i32, i32), Vec<usize>>,
+    lines_by_reach: std::collections::HashMap<String, Vec<usize>>,
+}
+
+fn reach_key(val: &Option<serde_json::Value>) -> Option<String> {
+    match val.as_ref()? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+        serde_json::Value::String(_) => None,
+        other => Some(other.to_string()),
+    }
 }
 
 static ATLAS_HYDRO_QUERY_CACHE: std::sync::OnceLock<
@@ -2064,6 +2074,8 @@ fn build_atlas_hydro_index(
     let mut entries = Vec::with_capacity(feats.len());
     let mut grid: std::collections::HashMap<(i32, i32), Vec<usize>> =
         std::collections::HashMap::new();
+    let mut lines_by_reach: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
 
     for f in feats {
         let props = f.get("properties");
@@ -2124,13 +2136,19 @@ fn build_atlas_hydro_index(
         }
 
         let idx = entries.len();
+        let reach_id = props.and_then(|p| p.get("reach_id")).cloned();
+        if !is_corridor {
+            if let Some(rk) = reach_key(&reach_id) {
+                lines_by_reach.entry(rk).or_default().push(idx);
+            }
+        }
         entries.push(AtlasHydroFeatureEntry {
             is_corridor,
             bbox: [min_lon, min_lat, max_lon, max_lat],
             rings,
             line,
             river_id: props.and_then(|p| p.get("river_id")).cloned(),
-            reach_id: props.and_then(|p| p.get("reach_id")).cloned(),
+            reach_id,
             river_name: props
                 .and_then(|p| p.get("river_name"))
                 .and_then(|v| v.as_str())
@@ -2155,6 +2173,7 @@ fn build_atlas_hydro_index(
         len,
         entries,
         grid,
+        lines_by_reach,
     })
 }
 
@@ -2216,10 +2235,22 @@ fn query_atlas_index(
     }
 
     if let Some((c, _)) = best_corridor {
-        let dist_m = best_line
-            .filter(|(l, _)| l.reach_id == c.reach_id)
-            .map(|(_, d)| d)
-            .unwrap_or(0.0);
+        // Compute distance specifically against centerlines belonging to the containing reach.
+        // Never substitute a neighbor reach's distance or a synthetic 0.0 when absent.
+        let dist_m: Option<f64> = reach_key(&c.reach_id)
+            .and_then(|rk| idx.lines_by_reach.get(&rk))
+            .and_then(|line_idxs| {
+                let d_min = line_idxs
+                    .iter()
+                    .flat_map(|&li| idx.entries[li].line.windows(2))
+                    .map(|seg| point_to_segment_dist_m(lon, lat, seg[0], seg[1]))
+                    .fold(f64::INFINITY, f64::min);
+                if d_min.is_finite() {
+                    Some((d_min * 100.0).round() / 100.0)
+                } else {
+                    None
+                }
+            });
         return serde_json::json!({
             "found": true,
             "in_corridor": true,
@@ -2227,7 +2258,7 @@ fn query_atlas_index(
             "reach_id": c.reach_id,
             "river_name": c.river_name,
             "width_m": c.width_m,
-            "distance_m": (dist_m * 100.0).round() / 100.0,
+            "distance_m": dist_m,
         });
     }
 
@@ -4141,6 +4172,92 @@ mod job_queue_tests {
             serde_json::from_slice(&miss_bytes).map_err(|e| e.to_string())?;
         assert_eq!(miss["found"], false);
         assert_eq!(miss["in_corridor"], false);
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn atlas_query_returns_containing_reach_centerline_distance_at_confluence()
+    -> Result<(), String> {
+        let base = std::env::temp_dir().join(format!(
+            "arus-atlas-confluence-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let store_dir = base.join("store");
+        let context_dir = base.join("context");
+        let compiled = context_dir.join("river-atlas").join("compiled");
+        std::fs::create_dir_all(&compiled).map_err(|e| e.to_string())?;
+
+        // Two adjacent reaches meeting near (20.01, 10.00):
+        // Query point (lon=20.01, lat=10.002) is inside reach 101's corridor.
+        // Reach 101's centerline runs at lat=10.004 (~222.6 m away).
+        // Reach 102's centerline runs at lat=10.0019 (~11.1 m away — much closer!).
+        // Query MUST return reach 101's distance (~222.6 m), NOT reach 102's (~11.1 m) and NOT 0.0.
+        let geo = r#"{
+          "type": "FeatureCollection",
+          "features": [
+            {
+              "type": "Feature",
+              "properties": { "feature_type": "corridor", "river_id": 1, "reach_id": 101, "river_name": "Main Stem", "width_m": 400.0 },
+              "geometry": { "type": "Polygon", "coordinates": [[[20.0, 10.0], [20.02, 10.0], [20.02, 10.008], [20.0, 10.008], [20.0, 10.0]]] }
+            },
+            {
+              "type": "Feature",
+              "properties": { "feature_type": "centerline", "river_id": 1, "reach_id": 101, "river_name": "Main Stem", "width_m": 400.0 },
+              "geometry": { "type": "LineString", "coordinates": [[20.0, 10.004], [20.02, 10.004]] }
+            },
+            {
+              "type": "Feature",
+              "properties": { "feature_type": "centerline", "river_id": 2, "reach_id": 102, "river_name": "Tributary", "width_m": 80.0 },
+              "geometry": { "type": "LineString", "coordinates": [[20.0, 10.0019], [20.02, 10.0019]] }
+            },
+            {
+              "type": "Feature",
+              "properties": { "feature_type": "corridor", "river_id": 3, "reach_id": 103, "river_name": "Orphan Corridor", "width_m": 60.0 },
+              "geometry": { "type": "Polygon", "coordinates": [[[21.0, 10.0], [21.02, 10.0], [21.02, 10.02], [21.0, 10.02], [21.0, 10.0]]] }
+            }
+          ]
+        }"#;
+        std::fs::write(compiled.join("hydro-corridors.geojson"), geo)
+            .map_err(|e| e.to_string())?;
+
+        let mut state = ApiState::open(&store_dir).map_err(|e| e.to_string())?;
+        state.context_dir = Some(context_dir.clone());
+
+        let resp = get_atlas_query(
+            State(state.clone()),
+            Query(AtlasQueryParams { lat: 10.002, lon: 20.01 }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 16)
+            .await
+            .map_err(|e| e.to_string())?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        assert_eq!(val["in_corridor"], true);
+        assert_eq!(val["reach_id"], 101);
+        let d = val["distance_m"].as_f64().ok_or("expected numeric distance_m")?;
+        assert!(
+            (d - 222.64).abs() < 2.0,
+            "expected distance to reach 101 centerline (~222.6 m), got {d}"
+        );
+
+        // Corridor without any matching centerline -> distance_m must be null, never fake 0.0
+        let resp_orphan = get_atlas_query(
+            State(state),
+            Query(AtlasQueryParams { lat: 10.01, lon: 21.01 }),
+        )
+        .await;
+        assert_eq!(resp_orphan.status(), StatusCode::OK);
+        let ob = axum::body::to_bytes(resp_orphan.into_body(), 1024 * 16)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ov: serde_json::Value = serde_json::from_slice(&ob).map_err(|e| e.to_string())?;
+        assert_eq!(ov["in_corridor"], true);
+        assert_eq!(ov["reach_id"], 103);
+        assert!(ov["distance_m"].is_null(), "expected null distance_m, got {ov}");
 
         let _ = std::fs::remove_dir_all(&base);
         Ok(())

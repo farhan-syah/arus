@@ -803,15 +803,52 @@ function _escAtlas(v) {
     .replace(/"/g, '&quot;');
 }
 
+function buildCoveredRiverNameAliases(geo) {
+  const names = new Set();
+  const features = Array.isArray(geo?.features) ? geo.features : [];
+  const prefixRe = /^(?:river|riv\.?|r\.?|sungai|sg\.?|batang|btg\.?|rio|fleuve|fluss)\s+/i;
+  const suffixRe = /\s+(?:river|riv\.?|r\.?)$/i;
+
+  for (const f of features) {
+    const raw = String(f?.properties?.river_name || '').trim();
+    if (!raw) continue;
+    const low = raw.toLowerCase();
+    names.add(low);
+    const bare = low.replace(prefixRe, '').replace(suffixRe, '').trim();
+    if (bare.length >= 2) {
+      names.add(bare);
+      names.add(`${bare} river`);
+    }
+  }
+  return Array.from(names);
+}
+
 function suppressBasemapWaterwaysForAtlas() {
   if (!map || !map.getStyle()) return;
   const style = map.getStyle();
   const layers = Array.isArray(style.layers) ? style.layers : [];
-  const riverClasses = ['river', 'canal', 'stream', 'riverbank', 'drain', 'ditch'];
-  const notRiverFillFilter = ['!', ['in', ['get', 'class'], ['literal', riverClasses]]];
-  // Coverage-aware waterway suppression: only suppress river/canal lines covered by Atlas;
-  // keep smaller tributaries (stream, drain, ditch, brook) visible so unmapped channels remain crisp.
-  const notMajorWaterwayFilter = ['!', ['in', ['get', 'class'], ['literal', ['river', 'canal']]]];
+  const coveredNames = buildCoveredRiverNameAliases(atlasHydroState.data);
+  const isCoveredByName = coveredNames.length > 0
+    ? [
+        'any',
+        ['in', ['downcase', ['coalesce', ['get', 'name'], '']], ['literal', coveredNames]],
+        ['in', ['downcase', ['coalesce', ['get', 'name_en'], '']], ['literal', coveredNames]],
+        ['in', ['downcase', ['coalesce', ['get', 'name:en'], '']], ['literal', coveredNames]],
+        ['in', ['downcase', ['coalesce', ['get', 'name_ms'], '']], ['literal', coveredNames]],
+      ]
+    : false;
+  // True name-matched coverage-aware suppression:
+  // Suppress vector river/canal lines ONLY when their name matches an Atlas-covered river.
+  // Unmapped rivers, canals, and smaller tributaries (stream, drain, ditch, brook) remain visible.
+  const notCoveredMajorWaterwayFilter = isCoveredByName
+    ? ['!', ['all', ['in', ['get', 'class'], ['literal', ['river', 'canal']]], isCoveredByName]]
+    : true;
+  // For water fill polygons (which often omit name tags), suppress only named river/canal polygons
+  // matching Atlas coverage so ocean, sea, lake, reservoir, and unmapped river polygons remain visible.
+  const riverFillClasses = ['river', 'canal', 'riverbank'];
+  const notCoveredRiverFillFilter = isCoveredByName
+    ? ['!', ['all', ['in', ['get', 'class'], ['literal', riverFillClasses]], isCoveredByName]]
+    : true;
 
   for (const l of layers) {
     const id = l.id || '';
@@ -822,10 +859,12 @@ function suppressBasemapWaterwaysForAtlas() {
         atlasHydroState.origWaterFilters.set(id, l.filter ?? null);
       }
       const orig = atlasHydroState.origWaterFilters.get(id);
-      const nextFilter = orig ? ['all', orig, notMajorWaterwayFilter] : notMajorWaterwayFilter;
+      const nextFilter = (orig && notCoveredMajorWaterwayFilter !== true)
+        ? ['all', orig, notCoveredMajorWaterwayFilter]
+        : (notCoveredMajorWaterwayFilter === true ? orig : notCoveredMajorWaterwayFilter);
       try {
         map.setLayoutProperty(id, 'visibility', 'visible');
-        map.setFilter(id, nextFilter);
+        if (nextFilter) map.setFilter(id, nextFilter);
       } catch (_) {}
       continue;
     }
@@ -834,9 +873,11 @@ function suppressBasemapWaterwaysForAtlas() {
         atlasHydroState.origWaterFilters.set(id, l.filter ?? null);
       }
       const orig = atlasHydroState.origWaterFilters.get(id);
-      const nextFilter = orig ? ['all', orig, notRiverFillFilter] : notRiverFillFilter;
+      const nextFilter = (orig && notCoveredRiverFillFilter !== true)
+        ? ['all', orig, notCoveredRiverFillFilter]
+        : (notCoveredRiverFillFilter === true ? orig : notCoveredRiverFillFilter);
       try {
-        map.setFilter(id, nextFilter);
+        if (nextFilter) map.setFilter(id, nextFilter);
       } catch (_) {}
     }
   }
