@@ -143,6 +143,47 @@ pub struct RiverNetworkCheckpoint {
     pub floodplain_qx_m2_per_s: Option<Vec<f64>>,
     #[serde(default)]
     pub floodplain_qy_m2_per_s: Option<Vec<f64>>,
+    /// Persistent per-cell bank exchange reservoir storage in m³ (reduced 1D-only mode).
+    #[serde(default)]
+    pub bank_reservoir_storage_m3: Option<Vec<f64>>,
+}
+
+/// Full-system water balance across all storage pools and external boundary fluxes.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SystemWaterBalance {
+    pub atlas_channel_to_floodplain_m3: f64,
+    pub atlas_floodplain_to_channel_m3: f64,
+    pub legacy_channel_to_floodplain_m3: f64,
+    pub legacy_floodplain_to_channel_m3: f64,
+    pub net_channel_floodplain_exchange_m3: f64,
+    pub initial_channel_storage_m3: f64,
+    pub final_channel_storage_m3: f64,
+    pub initial_floodplain_storage_m3: f64,
+    pub final_floodplain_storage_m3: f64,
+    pub initial_aquifer_storage_m3: f64,
+    pub final_aquifer_storage_m3: f64,
+    pub initial_root_zone_storage_m3: f64,
+    pub final_root_zone_storage_m3: f64,
+    pub external_rain_m3: f64,
+    pub external_inflow_m3: f64,
+    pub external_outlet_m3: f64,
+    pub external_et_m3: f64,
+    #[serde(default)]
+    pub channel_boundary_in_m3: f64,
+    #[serde(default)]
+    pub surface_boundary_in_m3: f64,
+    #[serde(default)]
+    pub surface_boundary_out_m3: f64,
+    #[serde(default)]
+    pub surface_infiltration_m3: f64,
+    #[serde(default)]
+    pub surface_evaporation_m3: f64,
+    #[serde(default)]
+    pub surface_water_adjustment_m3: f64,
+    pub assimilation_delta_m3: f64,
+    pub full_system_residual_m3: f64,
+    /// True when `bank_interfaces` run without an active 2D surface solver.
+    pub reduced_storage_reservoir_mode: bool,
 }
 
 /// Time-series stage and discharge hydrograph recorded at one probed network cell.
@@ -220,6 +261,8 @@ pub struct RiverNetworkReport {
     pub hydrographs: Vec<BranchCellHydrograph>,
     #[serde(default)]
     pub surface_frames: Vec<SurfaceFrameSnapshot>,
+    #[serde(default)]
+    pub system_water_balance: SystemWaterBalance,
     pub final_checkpoint: RiverNetworkCheckpoint,
     pub branches: Vec<BranchOutput>,
 }
@@ -385,12 +428,33 @@ pub fn run_river_network_cancellable(
         .map(|bi| bi.branch_index)
         .collect();
     let mut fp_bank_storage_m3 = vec![0.0_f64; total_cells];
-    for bi in &spec.bank_interfaces {
-        if bi.surface_cell < fp_bank_storage_m3.len() {
-            fp_bank_storage_m3[bi.surface_cell] =
-                fp_bank_storage_m3[bi.surface_cell].max(bi.initial_floodplain_volume_m3.max(0.0));
+    if let Some(saved) = spec
+        .initial_checkpoint
+        .as_ref()
+        .and_then(|c| c.bank_reservoir_storage_m3.as_ref())
+        && saved.len() == total_cells
+    {
+        fp_bank_storage_m3.copy_from_slice(saved);
+    } else {
+        for bi in &spec.bank_interfaces {
+            if bi.surface_cell < fp_bank_storage_m3.len() {
+                fp_bank_storage_m3[bi.surface_cell] = fp_bank_storage_m3[bi.surface_cell]
+                    .max(bi.initial_floodplain_volume_m3.max(0.0));
+            }
         }
     }
+    let initial_bank_reservoir_m3: f64 = fp_bank_storage_m3.iter().sum();
+    let initial_root_zone_storage_m3: f64 = gw
+        .root_zone
+        .as_ref()
+        .and_then(|rz| rz.initial_moisture_m.as_ref())
+        .map(|v| v.iter().sum::<f64>() * cell_area_m2)
+        .unwrap_or(0.0);
+    let mut initial_channel_storage_m3 = 0.0_f64;
+    let mut atlas_channel_to_floodplain_m3 = 0.0_f64;
+    let mut atlas_floodplain_to_channel_m3 = 0.0_f64;
+    let mut external_inflow_m3 = 0.0_f64;
+    let mut external_rain_m3 = 0.0_f64;
     let mut fp_cells_opt: Vec<Option<f64>> = spec.terrain.cells().to_vec();
     let cols = grid.columns;
     let rows = grid.rows;
@@ -470,6 +534,8 @@ pub fn run_river_network_cancellable(
                 }
             }
         }
+        let initial_branch_vol: f64 = init_vol.iter().sum();
+        initial_channel_storage_m3 += initial_branch_vol;
         let reach_def = ChannelReachDefinition {
             vertical_datum: spec.terrain.reference().vertical_datum.clone(),
             provenance: format!("network branch {}", branch.id),
@@ -1109,8 +1175,10 @@ pub fn run_river_network_cancellable(
                         let q = ex.discharge_m3_per_s;
                         if q > 0.0 {
                             junction_out_q[b_idx][c_idx] += q;
+                            atlas_channel_to_floodplain_m3 += ex.volume_to_floodplain_m3;
                         } else if q < 0.0 {
                             junction_in_q[b_idx][c_idx] += -q;
+                            atlas_floodplain_to_channel_m3 += -ex.volume_to_floodplain_m3;
                         }
                         fp_bank_storage_m3[sc] =
                             (fp_bank_storage_m3[sc] + ex.floodplain_volume_delta_m3).max(0.0);
@@ -1290,8 +1358,13 @@ pub fn run_river_network_cancellable(
                         + tr.groundwater_to_river_m3 / dt;
                     let q_out_raw = tr.river_to_groundwater_m3 / dt + junction_out_q[b_idx][i];
                     let net_q = q_in_raw - q_out_raw;
-                    let q_in = if net_q > 1.0e-2 { net_q } else { 0.0 };
-                    let q_out = if -net_q > 1.0e-2 { -net_q } else { 0.0 };
+                    let q_flow_tol = if spec.bank_interfaces.is_empty() {
+                        1.0e-2
+                    } else {
+                        1.0e-12
+                    };
+                    let q_in = if net_q > q_flow_tol { net_q } else { 0.0 };
+                    let q_out = if -net_q > q_flow_tol { -net_q } else { 0.0 };
                     lateral_inputs.push(ChannelLateralInput::Inflow {
                         boundary_id: format!("in-{}", c.id),
                         amount: WaterAmount::Rate {
@@ -1465,6 +1538,17 @@ pub fn run_river_network_cancellable(
     let mut total_outlet_outflow_m3 = 0.0;
     let mut total_channel_to_floodplain_m3 = 0.0;
     let mut total_floodplain_to_channel_m3 = 0.0;
+    let mut total_channel_boundary_in_m3 = 0.0;
+    let mut surface_boundary_in_m3 = 0.0;
+    let mut surface_boundary_out_m3 = 0.0;
+    let mut surface_infiltration_m3 = 0.0;
+    let mut surface_evaporation_m3 = 0.0;
+    let mut surface_withdrawal_m3 = 0.0;
+    let mut surface_rain_ledger_m3 = 0.0;
+    let mut surface_water_adjustment_m3 = 0.0;
+    let mut surface_initial_storage_ledger_m3 = 0.0;
+    let mut surface_final_storage_ledger_m3 = 0.0;
+    let mut has_coupled_surface = false;
     let mut floodplain_wet_cells = 0usize;
     let mut floodplain_max_depth_m = 0.0f64;
     let mut floodplain_hotspots: Vec<FloodplainHotspot> = Vec::new();
@@ -1522,6 +1606,17 @@ pub fn run_river_network_cancellable(
             .map_err(|e| ModelError::Engine(e.to_string()))?
             .residual_m3
             .abs();
+        let surf_ledger = batch.surface().ledger();
+        has_coupled_surface = true;
+        surface_initial_storage_ledger_m3 = surf_ledger.initial_storage;
+        surface_final_storage_ledger_m3 = surf_ledger.storage;
+        surface_boundary_in_m3 = surf_ledger.boundary_in;
+        surface_boundary_out_m3 = surf_ledger.boundary_out;
+        surface_infiltration_m3 = surf_ledger.infiltration;
+        surface_evaporation_m3 = surf_ledger.evaporation;
+        surface_withdrawal_m3 = surf_ledger.withdrawal;
+        surface_rain_ledger_m3 = surf_ledger.rain;
+        surface_water_adjustment_m3 = surf_ledger.water_adjustment;
         if batch_res > max_branch_residual_m3 {
             max_branch_residual_m3 = batch_res;
         }
@@ -1529,11 +1624,12 @@ pub fn run_river_network_cancellable(
 
     for (b_idx, branch) in spec.network.branches.iter().enumerate() {
         let off = branch_link_offsets[b_idx];
-        let (final_state, steps, res, b_out, t_acc) = match &slots[b_idx] {
+        let (final_state, steps, res, b_in, b_out, t_acc) = match &slots[b_idx] {
             BranchSlot::Standalone(r) => (
                 r.state().map_err(|e| ModelError::Engine(e.to_string()))?,
                 r.accepted_steps(),
                 r.ledger().residual_m3,
+                r.ledger().boundary_in_m3,
                 r.ledger().boundary_out_m3,
                 r.time(),
             ),
@@ -1548,6 +1644,7 @@ pub fn run_river_network_cancellable(
                     r.state().map_err(|e| ModelError::Engine(e.to_string()))?,
                     batch.accepted_steps(),
                     r.ledger().residual_m3,
+                    r.ledger().boundary_in_m3,
                     r.ledger().boundary_out_m3,
                     batch.time(),
                 )
@@ -1589,8 +1686,10 @@ pub fn run_river_network_cancellable(
         }
         let b_out_reported = if branch.downstream_branch.is_none() {
             total_outlet_outflow_m3 += b_out;
+            total_channel_boundary_in_m3 += b_in;
             b_out
         } else {
+            total_channel_boundary_in_m3 += b_in;
             branch_junction_net_out_m3[b_idx]
         };
         accepted_time_s = t_acc;
@@ -1605,6 +1704,120 @@ pub fn run_river_network_cancellable(
         });
     }
 
+    let legacy_channel_to_floodplain_m3 = total_channel_to_floodplain_m3;
+    let legacy_floodplain_to_channel_m3 = total_floodplain_to_channel_m3;
+    total_channel_to_floodplain_m3 += atlas_channel_to_floodplain_m3;
+    total_floodplain_to_channel_m3 += atlas_floodplain_to_channel_m3;
+
+    let final_channel_storage_m3: f64 = ckpt_branch_volumes
+        .iter()
+        .flat_map(|v| v.iter())
+        .sum();
+    let final_fp_2d_storage_m3: f64 = ckpt_fp_h
+        .as_ref()
+        .map(|h| h.iter().sum::<f64>() * cell_area_m2)
+        .unwrap_or(0.0);
+    let initial_fp_2d_storage_m3: f64 = spec
+        .initial_checkpoint
+        .as_ref()
+        .and_then(|c| c.floodplain_depths_m.as_ref())
+        .map(|h| h.iter().sum::<f64>() * cell_area_m2)
+        .unwrap_or(0.0);
+    let final_bank_reservoir_m3: f64 = fp_bank_storage_m3.iter().sum();
+    let initial_floodplain_storage_m3 = if has_coupled_surface {
+        surface_initial_storage_ledger_m3 + initial_bank_reservoir_m3
+    } else {
+        initial_fp_2d_storage_m3 + initial_bank_reservoir_m3
+    };
+    let final_floodplain_storage_m3 = if has_coupled_surface {
+        surface_final_storage_ledger_m3 + final_bank_reservoir_m3
+    } else {
+        final_fp_2d_storage_m3 + final_bank_reservoir_m3
+    };
+    let final_root_zone_storage_m3: f64 = coupler
+        .snapshot_data()
+        .root_zone_storage_m
+        .as_ref()
+        .map(|v| v.iter().sum::<f64>() * cell_area_m2)
+        .unwrap_or(0.0);
+    for step_idx in 0..n_steps {
+        for b_idx in 0..nb {
+            for &q in &spec.run_runoff_q_m3_s[step_idx][b_idx] {
+                if q.is_finite() && q > 0.0 {
+                    external_inflow_m3 += q * spec.run_dt_s;
+                }
+            }
+        }
+        for rel in &spec.controlled_releases {
+            if let Some(&q) = rel.release_m3_per_s.get(step_idx)
+                && q.is_finite()
+                && q > 0.0
+            {
+                external_inflow_m3 += q * spec.run_dt_s;
+            }
+        }
+        if let Some(surf_rain) = &spec.run_surface_rain_m_per_s
+            && let Some(row) = surf_rain.get(step_idx)
+        {
+            for &r in row {
+                if r.is_finite() && r > 0.0 {
+                    external_rain_m3 += r * cell_area_m2 * spec.run_dt_s;
+                }
+            }
+        }
+    }
+    let effective_rain_m3 = if has_coupled_surface {
+        surface_rain_ledger_m3
+    } else {
+        external_rain_m3
+    };
+    let d_storage = (final_channel_storage_m3 - initial_channel_storage_m3)
+        + (final_floodplain_storage_m3 - initial_floodplain_storage_m3)
+        + (aquifer_final_storage_m3 - aquifer_initial_storage_m3)
+        + (final_root_zone_storage_m3 - initial_root_zone_storage_m3);
+    let external_in = total_infiltration_m3
+        + effective_rain_m3
+        + external_inflow_m3
+        + total_channel_boundary_in_m3
+        + surface_boundary_in_m3
+        + surface_water_adjustment_m3;
+    let external_out = total_outlet_outflow_m3
+        + total_root_zone_et_m3
+        + surface_boundary_out_m3
+        + surface_infiltration_m3
+        + surface_evaporation_m3
+        + surface_withdrawal_m3;
+    let full_system_residual_m3 = d_storage - (external_in - external_out);
+    let system_water_balance = SystemWaterBalance {
+        atlas_channel_to_floodplain_m3,
+        atlas_floodplain_to_channel_m3,
+        legacy_channel_to_floodplain_m3,
+        legacy_floodplain_to_channel_m3,
+        net_channel_floodplain_exchange_m3: total_channel_to_floodplain_m3
+            - total_floodplain_to_channel_m3,
+        initial_channel_storage_m3,
+        final_channel_storage_m3,
+        initial_floodplain_storage_m3,
+        final_floodplain_storage_m3,
+        initial_aquifer_storage_m3: aquifer_initial_storage_m3,
+        final_aquifer_storage_m3: aquifer_final_storage_m3,
+        initial_root_zone_storage_m3,
+        final_root_zone_storage_m3,
+        external_rain_m3: effective_rain_m3,
+        external_inflow_m3,
+        external_outlet_m3: total_outlet_outflow_m3,
+        external_et_m3: total_root_zone_et_m3,
+        channel_boundary_in_m3: total_channel_boundary_in_m3,
+        surface_boundary_in_m3,
+        surface_boundary_out_m3,
+        surface_infiltration_m3,
+        surface_evaporation_m3,
+        surface_water_adjustment_m3,
+        assimilation_delta_m3: 0.0,
+        full_system_residual_m3,
+        reduced_storage_reservoir_mode: !spec.bank_interfaces.is_empty() && coupled_batch.is_none(),
+    };
+
     let final_checkpoint = RiverNetworkCheckpoint {
         aquifer_storage_m: coupler.aquifer_storage_m().to_vec(),
         root_zone_storage_m: coupler.snapshot_data().root_zone_storage_m,
@@ -1613,6 +1826,7 @@ pub fn run_river_network_cancellable(
         floodplain_depths_m: ckpt_fp_h,
         floodplain_qx_m2_per_s: ckpt_fp_qx,
         floodplain_qy_m2_per_s: ckpt_fp_qy,
+        bank_reservoir_storage_m3: (!spec.bank_interfaces.is_empty()).then_some(fp_bank_storage_m3),
     };
 
     Ok(RiverNetworkReport {
@@ -1636,6 +1850,7 @@ pub fn run_river_network_cancellable(
         floodplain_hotspots,
         hydrographs,
         surface_frames,
+        system_water_balance,
         final_checkpoint,
         branches: branch_outputs,
     })
@@ -2433,6 +2648,65 @@ mod tests {
             rep_ret.branches[0].final_cells[0].stage_m > 2.0,
             "return flow must raise river stage above 2.0 m, got {}",
             rep_ret.branches[0].final_cells[0].stage_m
+        );
+        assert!(rep_ret.system_water_balance.atlas_floodplain_to_channel_m3 > 0.0);
+        assert!(rep_ret.system_water_balance.reduced_storage_reservoir_mode);
+
+        // Case 3: Checkpoint restart equivalence with active bank exchange over 2 steps.
+        let mut full_spec = make_spec(
+            6.0,
+            vec![NetworkBankInterfaceSpec {
+                branch_index: 0,
+                cell_index: 0,
+                surface_cell: 0,
+                floodplain_bed_m: 0.0,
+                initial_floodplain_volume_m3: 0.0,
+                interface: BankInterface {
+                    reach_id: "b0".into(),
+                    side: BankSide::Left,
+                    chainage_start_m: 0.0,
+                    chainage_end_m: 100.0,
+                    surface_cell: Some(0),
+                    crest_m: 4.0,
+                    interface_length_m: 100.0,
+                    discharge_coeff_cd: DEFAULT_BANK_WEIR_CD,
+                },
+            }],
+        );
+        full_spec.run_infiltration_m = vec![vec![0.0; n_2d]; 2];
+        full_spec.run_pet_m = vec![vec![0.0; n_2d]; 2];
+        full_spec.run_runoff_q_m3_s = vec![vec![vec![0.0, 0.0]]; 2];
+        let rep_full = run_river_network_cancellable(&full_spec, &cancel).unwrap();
+
+        let mut h1_spec = full_spec.clone();
+        h1_spec.run_infiltration_m.truncate(1);
+        h1_spec.run_pet_m.truncate(1);
+        h1_spec.run_runoff_q_m3_s.truncate(1);
+        let rep_h1 = run_river_network_cancellable(&h1_spec, &cancel).unwrap();
+        assert!(rep_h1.final_checkpoint.bank_reservoir_storage_m3.is_some());
+
+        let mut h2_spec = h1_spec;
+        h2_spec.initial_checkpoint = Some(rep_h1.final_checkpoint.clone());
+        let rep_h2 = run_river_network_cancellable(&h2_spec, &cancel).unwrap();
+
+        let stage_diff =
+            (rep_full.branches[0].final_cells[0].stage_m - rep_h2.branches[0].final_cells[0].stage_m)
+                .abs();
+        assert!(stage_diff < 1e-6, "restart stage diff={stage_diff}");
+        let res_full = rep_full
+            .final_checkpoint
+            .bank_reservoir_storage_m3
+            .as_ref()
+            .unwrap()[0];
+        let res_h2 = rep_h2
+            .final_checkpoint
+            .bank_reservoir_storage_m3
+            .as_ref()
+            .unwrap()[0];
+        assert!(
+            (res_full - res_h2).abs() < 1e-6,
+            "restart bank reservoir diff={}",
+            (res_full - res_h2).abs()
         );
     }
 }

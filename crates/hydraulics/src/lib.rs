@@ -105,7 +105,7 @@ pub use river_atlas::{
 pub use river_network::{
     BranchCellHydrograph, BranchOutput, BranchReleaseSpec, BranchStageAnchor, FloodplainHotspot,
     NetworkBankInterfaceSpec, RiverNetworkCheckpoint, RiverNetworkReport, RiverNetworkSpec,
-    SurfaceFrameSnapshot, run_river_network, run_river_network_cancellable,
+    SurfaceFrameSnapshot, SystemWaterBalance, run_river_network, run_river_network_cancellable,
 };
 pub use river_reach::{
     ReachCellOutput, ReachCellSpec, RiverReachAquiferReport, RiverReachAquiferSpec,
