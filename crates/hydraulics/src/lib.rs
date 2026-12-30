@@ -86,11 +86,14 @@ pub use reach_extract::{
     aggregate_thalweg_from_fine_dem, extract_mainstem_reach, extract_river_network,
 };
 pub use river_atlas::{
-    AtlasCrossSection, AtlasGaugeSnap, AtlasNetworkCompileConfig, AtlasNode, AtlasNodeKind,
-    AtlasReach, AtlasValidationReport, ChannelOwnershipCell, ChannelOwnershipGrid,
-    CompiledAtlasBranch, CompiledAtlasCell, CrossSectionHydraulics, GeometryProvenance,
-    GeometryUncertainty, HydraulicOwnership, RIVER_ATLAS_SCHEMA_VERSION, ReachClass, RiverAtlas,
-    compile_atlas_to_reach_specs, reconstruct_corridor_inundation, reconstruct_cross_section_depth,
+    AquiferCellMapping, AtlasCrossSection, AtlasGaugeSnap, AtlasNetworkCompileConfig, AtlasNode,
+    AtlasNodeKind, AtlasReach, AtlasValidationReport, BankOvertopInterface, BankSide,
+    ChannelOwnershipCell, ChannelOwnershipGrid, CompiledAtlasBranch, CompiledAtlasCell,
+    CorridorInundationResult, CrossSectionHydraulics, GeometryProvenance, GeometryUncertainty,
+    HydraulicOwnership, HydraulicOwnershipGrid, RIVER_ATLAS_SCHEMA_VERSION, ReachClass, RiverAtlas,
+    StageHydraulicsCurve, build_stage_hydraulics_curve, check_water_volume_conservation,
+    compile_atlas_to_reach_specs, reconcile_basin_ownership, reconstruct_corridor_inundation,
+    reconstruct_corridor_screening_buffer, reconstruct_cross_section_depth,
     reconstruct_cross_section_hydraulics, validate_river_atlas,
 };
 pub use river_network::{

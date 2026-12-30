@@ -723,10 +723,77 @@ const atlasHydroState = {
   available: false,
   loading: false,
   data: null,
+  corridorIndex: [],
   interactionsBound: false,
   activePopup: null,
   origWaterFilters: new Map(),
 };
+
+function _ringBbox(ring) {
+  let minLon = Infinity, minLat = Infinity, maxLon = -Infinity, maxLat = -Infinity;
+  for (let i = 0; i < ring.length; i++) {
+    const x = ring[i][0], y = ring[i][1];
+    if (x < minLon) minLon = x;
+    if (y < minLat) minLat = y;
+    if (x > maxLon) maxLon = x;
+    if (y > maxLat) maxLat = y;
+  }
+  return [minLon, minLat, maxLon, maxLat];
+}
+
+function _pointInRing(lon, lat, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0], yi = ring[i][1];
+    const xj = ring[j][0], yj = ring[j][1];
+    if (((yi > lat) !== (yj > lat)) && (lon < (xj - xi) * (lat - yi) / (yj - yi) + xi)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+function buildAtlasCorridorIndex(geo) {
+  const out = [];
+  if (!geo || !Array.isArray(geo.features)) return out;
+  for (const f of geo.features) {
+    const p = f?.properties || {};
+    const g = f?.geometry;
+    if (!g || g.type !== 'Polygon' || !Array.isArray(g.coordinates) || !g.coordinates.length) continue;
+    if (p.feature_type && p.feature_type !== 'corridor') continue;
+    const outer = g.coordinates[0];
+    if (!Array.isArray(outer) || outer.length < 3) continue;
+    out.push({
+      bbox: _ringBbox(outer),
+      rings: g.coordinates,
+      riverId: p.river_id ?? null,
+      reachId: p.reach_id ?? null,
+      riverName: String(p.river_name || '').trim(),
+      widthM: Number.isFinite(Number(p.width_m)) ? Number(p.width_m) : null,
+    });
+  }
+  return out;
+}
+
+function queryAtlasCorridorLocal(lon, lat) {
+  const idx = atlasHydroState.corridorIndex;
+  if (!Array.isArray(idx) || !idx.length) return null;
+  for (let i = 0; i < idx.length; i++) {
+    const c = idx[i];
+    const [w, s, e, n] = c.bbox;
+    if (lon < w || lon > e || lat < s || lat > n) continue;
+    if (!_pointInRing(lon, lat, c.rings[0])) continue;
+    let inHole = false;
+    for (let h = 1; h < c.rings.length; h++) {
+      if (_pointInRing(lon, lat, c.rings[h])) {
+        inHole = true;
+        break;
+      }
+    }
+    if (!inHole) return c;
+  }
+  return null;
+}
 
 function _escAtlas(v) {
   return String(v ?? '')
@@ -741,15 +808,24 @@ function suppressBasemapWaterwaysForAtlas() {
   const style = map.getStyle();
   const layers = Array.isArray(style.layers) ? style.layers : [];
   const riverClasses = ['river', 'canal', 'stream', 'riverbank', 'drain', 'ditch'];
-  const notRiverFilter = ['!', ['in', ['get', 'class'], ['literal', riverClasses]]];
+  const notRiverFillFilter = ['!', ['in', ['get', 'class'], ['literal', riverClasses]]];
+  // Coverage-aware waterway suppression: only suppress river/canal lines covered by Atlas;
+  // keep smaller tributaries (stream, drain, ditch, brook) visible so unmapped channels remain crisp.
+  const notMajorWaterwayFilter = ['!', ['in', ['get', 'class'], ['literal', ['river', 'canal']]]];
 
   for (const l of layers) {
     const id = l.id || '';
     if (!id || id.startsWith('arus-')) continue;
     const srcLayer = l['source-layer'] || '';
     if (srcLayer === 'waterway' && l.type === 'line') {
+      if (!atlasHydroState.origWaterFilters.has(id)) {
+        atlasHydroState.origWaterFilters.set(id, l.filter ?? null);
+      }
+      const orig = atlasHydroState.origWaterFilters.get(id);
+      const nextFilter = orig ? ['all', orig, notMajorWaterwayFilter] : notMajorWaterwayFilter;
       try {
-        map.setLayoutProperty(id, 'visibility', 'none');
+        map.setLayoutProperty(id, 'visibility', 'visible');
+        map.setFilter(id, nextFilter);
       } catch (_) {}
       continue;
     }
@@ -758,7 +834,7 @@ function suppressBasemapWaterwaysForAtlas() {
         atlasHydroState.origWaterFilters.set(id, l.filter ?? null);
       }
       const orig = atlasHydroState.origWaterFilters.get(id);
-      const nextFilter = orig ? ['all', orig, notRiverFilter] : notRiverFilter;
+      const nextFilter = orig ? ['all', orig, notRiverFillFilter] : notRiverFillFilter;
       try {
         map.setFilter(id, nextFilter);
       } catch (_) {}
@@ -958,6 +1034,7 @@ async function loadAtlasHydro() {
       return;
     }
     atlasHydroState.data = geo;
+    atlasHydroState.corridorIndex = buildAtlasCorridorIndex(geo);
     atlasHydroState.available = true;
     atlasHydroState.loaded = true;
     if (layersReady && map && map.getStyle()) {
@@ -3360,25 +3437,35 @@ function renderSiteVerdict(isFrameTick = false) {
     svSumEl.classList.toggle('hidden', !msg);
   }
   if (!isFrameTick) {
-    $('sv-title').textContent = `${lat.toFixed(4)}°, ${lon.toFixed(4)}°`;
-    const revKey = `rev:${lat.toFixed(4)},${lon.toFixed(4)}`;
+    const isNamedRiver = locCtx.kind === 'river' && Boolean(locCtx.featureName);
+    const coordLabel = `${lat.toFixed(4)}°, ${lon.toFixed(4)}°`;
+    $('sv-title').textContent = isNamedRiver ? locCtx.featureName : coordLabel;
+    $('sv-title').title = coordLabel;
+    const revKey = isNamedRiver
+      ? `rev-area:${lat.toFixed(4)},${lon.toFixed(4)}`
+      : `rev:${lat.toFixed(4)},${lon.toFixed(4)}`;
     const cachedPlace = readNominatimCache(revKey);
     if (cachedPlace) {
-      $('sv-title').textContent = cachedPlace;
-      $('sv-title').title = `${lat.toFixed(4)}°, ${lon.toFixed(4)}°`;
+      $('sv-title').textContent = isNamedRiver ? `${locCtx.featureName} · ${cachedPlace}` : cachedPlace;
+      $('sv-title').title = coordLabel;
     } else {
       fetch(`https://nominatim.openstreetmap.org/reverse?format=json&zoom=16&lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
           const a = data?.address || {};
-          const primary = a.road || a.neighbourhood || a.suburb || a.village || a.town || a.city;
-          const secondary = a.suburb || a.town || a.city || a.state;
-          const place = primary && secondary && primary !== secondary ? `${primary}, ${secondary}` : (primary || secondary);
+          let place = '';
+          if (isNamedRiver) {
+            place = a.town || a.city || a.county || a.state_district || a.state || '';
+          } else {
+            const primary = a.road || a.neighbourhood || a.suburb || a.village || a.town || a.city;
+            const secondary = a.suburb || a.town || a.city || a.state;
+            place = primary && secondary && primary !== secondary ? `${primary}, ${secondary}` : (primary || secondary || '');
+          }
           if (place) {
             writeNominatimCache(revKey, place);
             if (state.verdictTarget && Math.abs(state.verdictTarget.lat - lat) < 1e-5 && Math.abs(state.verdictTarget.lon - lon) < 1e-5) {
-              $('sv-title').textContent = place;
-              $('sv-title').title = `${lat.toFixed(4)}°, ${lon.toFixed(4)}°`;
+              $('sv-title').textContent = isNamedRiver ? `${locCtx.featureName} · ${place}` : place;
+              $('sv-title').title = coordLabel;
             }
           }
         })
@@ -4646,11 +4733,22 @@ function findNearestRiverGauge(lon, lat, maxKm = 8.0, riverName = '') {
 }
 
 function classifyPinLocationContext(lon, lat) {
+  // 0. Atlas-first exact corridor containment (works at any zoom; river beats adjacent roads)
+  const atlasHit = queryAtlasCorridorLocal(lon, lat);
+  if (atlasHit) {
+    return {
+      kind: 'river',
+      featureName: atlasHit.riverName || '',
+      reachId: atlasHit.reachId,
+      riverId: atlasHit.riverId,
+      widthM: atlasHit.widthM,
+    };
+  }
   if (!map) return { kind: 'land', featureName: '' };
   try {
     const pt = map.project([lon, lat]);
     const z = map.getZoom();
-    // 1. Tight +/-5 px check right under the pin tip: road/river directly under cursor wins
+    // 1. Tight +/-5 px check right under the pin tip: river/Atlas corridor beats adjacent road
     const tightFeats = map.queryRenderedFeatures([[pt.x - 5, pt.y - 5], [pt.x + 5, pt.y + 5]]);
     let tightRoad = null;
     let tightDrain = null;
@@ -4659,6 +4757,19 @@ function classifyPinLocationContext(lon, lat) {
       const sl = String(f.sourceLayer || '').toLowerCase();
       const cls = String(f.properties?.class || '').toLowerCase();
       const nm = String(f.properties?.name || f.properties?.name_en || '').trim();
+      if (
+        lid === 'arus-atlas-corridor-fill'
+        || lid === 'arus-atlas-corridor-bank'
+        || lid === 'arus-atlas-centerline'
+      ) {
+        return {
+          kind: 'river',
+          featureName: String(f.properties?.river_name || nm || '').trim(),
+          reachId: f.properties?.reach_id ?? null,
+          riverId: f.properties?.river_id ?? null,
+          widthM: Number.isFinite(Number(f.properties?.width_m)) ? Number(f.properties.width_m) : null,
+        };
+      }
       if (lid === 'arus-river-line' || lid === 'arus-river-halo' || lid === 'arus-river-channels-fill') {
         return { kind: 'river', featureName: String(f.properties?.river || nm || '') };
       }
@@ -4690,6 +4801,19 @@ function classifyPinLocationContext(lon, lat) {
       const sl = String(f.sourceLayer || '').toLowerCase();
       const cls = String(f.properties?.class || '').toLowerCase();
       const nm = String(f.properties?.name || f.properties?.name_en || '').trim();
+      if (
+        lid === 'arus-atlas-corridor-fill'
+        || lid === 'arus-atlas-corridor-bank'
+        || lid === 'arus-atlas-centerline'
+      ) {
+        return {
+          kind: 'river',
+          featureName: String(f.properties?.river_name || nm || '').trim(),
+          reachId: f.properties?.reach_id ?? null,
+          riverId: f.properties?.river_id ?? null,
+          widthM: Number.isFinite(Number(f.properties?.width_m)) ? Number(f.properties.width_m) : null,
+        };
+      }
       if (lid === 'arus-river-line' || lid === 'arus-river-halo' || lid === 'arus-river-channels-fill') {
         return { kind: 'river', featureName: String(f.properties?.river || nm || '') };
       }
