@@ -5832,21 +5832,35 @@ fn sample_radar_frame_bilinear(
     Some(f * f * max_mm)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sample_upstream_catchment_rain(
     state: &ApiState,
     samples: &[[f64; 3]],
+    upstream_reach_ids: &[&str],
+    measured_area_km2: Option<f64>,
     catchment_area_km2: Option<f64>,
     server_secs: i64,
     meta: &mut MetaBuilder,
 ) -> Option<Value> {
-    if samples.is_empty() {
+    if samples.is_empty() && upstream_reach_ids.is_empty() {
         return None;
     }
+    let csr_loaded = state
+        .context_dir
+        .as_deref()
+        .and_then(|d| state.catchment_rain_csr_cache.load(d));
+
     let mut past_3h_mean: Option<f64> = None;
     let mut past_3h_max: Option<f64> = None;
     let mut next_3h_mean: Option<f64> = None;
     let mut next_3h_max: Option<f64> = None;
     let mut source_name: Option<&'static str> = None;
+    let mut rainfall_method: &'static str = "reach_point_fallback";
+    let mut weather_grid: Option<String> = None;
+    let mut mapped_reach_fraction: f64 = 0.0;
+    let mut mapped_area_fraction: Option<f64> = None;
+    let mut weather_valid_area_fraction: Option<f64> = None;
+    let mut fallback_used: bool = true;
 
     if let Some(rdir) = resolve_weather_regional_dir(state)
         && let Some(rmeta_loaded) = load_json_file::<Value>(&rdir, "meta.json")
@@ -5904,57 +5918,131 @@ fn sample_upstream_catchment_rain(
                 .filter(|&sm| (60..=180).contains(&sm) && sm % 60 == 0)
                 .collect();
 
-            let eval_window = |win_steps: &[i64]| -> Option<(f64, f64)> {
-                if win_steps.is_empty() {
-                    return None;
-                }
-                let frames: Vec<Arc<DecodedWeatherFrame>> = win_steps
-                    .iter()
-                    .filter_map(|sm| {
-                        decode_png_cached(&state.weather_cache, &rdir.join(format!("step_{sm}.png")))
-                    })
-                    .collect();
-                if frames.is_empty() {
-                    return None;
-                }
-                let hr_scale = 3.0 / frames.len() as f64;
-                let mut weighted_sum = 0.0_f64;
-                let mut weight_total = 0.0_f64;
-                let mut max_pt = 0.0_f64;
-                for &[lat, lon, w] in samples {
-                    let mut pt_sum = 0.0_f64;
-                    let mut hit = 0usize;
-                    for fr in &frames {
-                        if let Some(mm_hr) =
-                            sample_radar_frame_bilinear(fr, bounds, max_mm, lat, lon)
+            let eval_window =
+                |win_steps: &[i64]| -> Option<(f64, f64, bool, Option<String>, f64, Option<f64>, Option<f64>)> {
+                    if win_steps.is_empty() {
+                        return None;
+                    }
+                    let frames: Vec<Arc<DecodedWeatherFrame>> = win_steps
+                        .iter()
+                        .filter_map(|sm| {
+                            decode_png_cached(
+                                &state.weather_cache,
+                                &rdir.join(format!("step_{sm}.png")),
+                            )
+                        })
+                        .collect();
+                    if frames.is_empty() {
+                        return None;
+                    }
+                    let hr_scale = 3.0 / frames.len() as f64;
+                    let fr0 = &frames[0];
+                    // Prefer exact terrain-owned sparse CSR operator when grid matches.
+                    if let Some(ref csr_f) = csr_loaded
+                        && !upstream_reach_ids.is_empty()
+                        && let Some(op) = csr_f.data.grids.values().find(|op| {
+                            op.matches_grid(fr0.width, fr0.height, bounds, "north_to_south")
+                        })
+                    {
+                        let n_cells = op.cols * op.rows;
+                        let mut acc = vec![0.0_f64; n_cells];
+                        let mut hits = vec![0usize; n_cells];
+                        for fr in &frames {
+                            if fr.width != op.cols || fr.height != op.rows {
+                                continue;
+                            }
+                            let ch = fr.channels;
+                            for cidx in 0..n_cells {
+                                let base = cidx * ch;
+                                let b = f64::from(*fr.rgba.get(base).unwrap_or(&0));
+                                let f = b / 255.0;
+                                acc[cidx] += f * f * max_mm * hr_scale;
+                                hits[cidx] += 1;
+                            }
+                        }
+                        let vals: Vec<Option<f64>> = acc
+                            .into_iter()
+                            .zip(hits)
+                            .map(|(s, h)| {
+                                if h > 0 {
+                                    Some(s * (frames.len() as f64 / h as f64))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        let eval = op.evaluate_upstream_rain(upstream_reach_ids, &vals);
+                        if let (Some(m), Some(mx)) = (eval.mean_mm, eval.max_mm)
+                            && eval.mapped_reaches > 0
                         {
-                            pt_sum += mm_hr * hr_scale;
-                            hit += 1;
+                            let ma_frac = measured_area_km2
+                                .filter(|a| a.is_finite() && *a > 0.0)
+                                .map(|a| (eval.mapped_area_m2 / 1.0e6 / a).clamp(0.0, 1.0));
+                            return Some((
+                                round1(m),
+                                round1(mx),
+                                true,
+                                Some(op.grid_id.clone()),
+                                eval.mapped_reach_fraction,
+                                ma_frac,
+                                eval.weather_valid_area_fraction,
+                            ));
                         }
                     }
-                    if hit > 0 {
-                        let pt_total = pt_sum * (frames.len() as f64 / hit as f64);
-                        weighted_sum += pt_total * w;
-                        weight_total += w;
-                        max_pt = max_pt.max(pt_total);
+                    // Fallback: reach-point bilinear sampling.
+                    let mut weighted_sum = 0.0_f64;
+                    let mut weight_total = 0.0_f64;
+                    let mut max_pt = 0.0_f64;
+                    for &[lat, lon, w] in samples {
+                        let mut pt_sum = 0.0_f64;
+                        let mut hit = 0usize;
+                        for fr in &frames {
+                            if let Some(mm_hr) =
+                                sample_radar_frame_bilinear(fr, bounds, max_mm, lat, lon)
+                            {
+                                pt_sum += mm_hr * hr_scale;
+                                hit += 1;
+                            }
+                        }
+                        if hit > 0 {
+                            let pt_total = pt_sum * (frames.len() as f64 / hit as f64);
+                            weighted_sum += pt_total * w;
+                            weight_total += w;
+                            max_pt = max_pt.max(pt_total);
+                        }
                     }
-                }
-                if weight_total > 0.0 {
-                    Some((round1(weighted_sum / weight_total), round1(max_pt)))
-                } else {
-                    None
-                }
-            };
+                    if weight_total > 0.0 {
+                        Some((round1(weighted_sum / weight_total), round1(max_pt), false, None, 0.0, None, None))
+                    } else {
+                        None
+                    }
+                };
 
-            if let Some((m, mx)) = eval_window(&past_steps) {
+            if let Some((m, mx, used_csr, gid, mr_f, ma_f, wv_f)) = eval_window(&past_steps) {
                 past_3h_mean = Some(m);
                 past_3h_max = Some(mx);
                 source_name = Some("radar-2km");
+                if used_csr {
+                    rainfall_method = "terrain_csr_v1";
+                    weather_grid = gid;
+                    mapped_reach_fraction = mr_f;
+                    mapped_area_fraction = ma_f;
+                    weather_valid_area_fraction = wv_f;
+                    fallback_used = false;
+                }
             }
-            if let Some((m, mx)) = eval_window(&next_steps) {
+            if let Some((m, mx, used_csr, gid, mr_f, ma_f, wv_f)) = eval_window(&next_steps) {
                 next_3h_mean = Some(m);
                 next_3h_max = Some(mx);
                 source_name = Some("radar-2km");
+                if used_csr {
+                    rainfall_method = "terrain_csr_v1";
+                    weather_grid = gid;
+                    mapped_reach_fraction = mr_f;
+                    mapped_area_fraction = ma_f;
+                    weather_valid_area_fraction = wv_f;
+                    fallback_used = false;
+                }
             }
         }
     }
@@ -5991,22 +6079,60 @@ fn sample_upstream_catchment_rain(
             && let Some(p) = find_step_file(&wdir, "step", sh)
             && let Some(fr) = decode_png_cached(&state.weather_cache, &p)
         {
-            let mut w_sum = 0.0_f64;
-            let mut w_tot = 0.0_f64;
-            let mut max_pt = 0.0_f64;
-            for &[lat, lon, w] in samples {
-                if let Some(b_val) = bilinear_global_channel(&fr, lat, lon, 2) {
-                    let f = b_val / 255.0;
-                    let tp3h = f * f * f64::from(gm.tp3h_max_mm);
-                    w_sum += tp3h * w;
-                    w_tot += w;
-                    max_pt = max_pt.max(tp3h);
+            let mut handled_csr = false;
+            if let Some(ref csr_f) = csr_loaded
+                && !upstream_reach_ids.is_empty()
+                && let Some(op) = csr_f.data.grids.values().find(|op| {
+                    op.cols == fr.width && op.rows == fr.height && op.row_order == "north_to_south"
+                })
+            {
+                let n_cells = op.cols * op.rows;
+                let ch = fr.channels;
+                let vals: Vec<Option<f64>> = (0..n_cells)
+                    .map(|cidx| {
+                        let b = f64::from(*fr.rgba.get(cidx * ch + 2).unwrap_or(&0));
+                        let f = b / 255.0;
+                        Some(f * f * f64::from(gm.tp3h_max_mm))
+                    })
+                    .collect();
+                let eval = op.evaluate_upstream_rain(upstream_reach_ids, &vals);
+                if let (Some(m), Some(mx)) = (eval.mean_mm, eval.max_mm)
+                    && eval.mapped_reaches > 0
+                {
+                    next_3h_mean = Some(round1(m));
+                    next_3h_max = Some(round1(mx));
+                    source_name = Some("weather-global");
+                    if fallback_used {
+                        rainfall_method = "terrain_csr_v1";
+                        weather_grid = Some(op.grid_id.clone());
+                        mapped_reach_fraction = eval.mapped_reach_fraction;
+                        mapped_area_fraction = measured_area_km2
+                            .filter(|a| a.is_finite() && *a > 0.0)
+                            .map(|a| (eval.mapped_area_m2 / 1.0e6 / a).clamp(0.0, 1.0));
+                        weather_valid_area_fraction = eval.weather_valid_area_fraction;
+                        fallback_used = false;
+                    }
+                    handled_csr = true;
                 }
             }
-            if w_tot > 0.0 {
-                next_3h_mean = Some(round1(w_sum / w_tot));
-                next_3h_max = Some(round1(max_pt));
-                source_name = Some("weather-global");
+            if !handled_csr {
+                let mut w_sum = 0.0_f64;
+                let mut w_tot = 0.0_f64;
+                let mut max_pt = 0.0_f64;
+                for &[lat, lon, w] in samples {
+                    if let Some(b_val) = bilinear_global_channel(&fr, lat, lon, 2) {
+                        let f = b_val / 255.0;
+                        let tp3h = f * f * f64::from(gm.tp3h_max_mm);
+                        w_sum += tp3h * w;
+                        w_tot += w;
+                        max_pt = max_pt.max(tp3h);
+                    }
+                }
+                if w_tot > 0.0 {
+                    next_3h_mean = Some(round1(w_sum / w_tot));
+                    next_3h_max = Some(round1(max_pt));
+                    source_name = Some("weather-global");
+                }
             }
         }
     }
@@ -6014,6 +6140,12 @@ fn sample_upstream_catchment_rain(
     let src = source_name?;
     Some(json!({
         "source": src,
+        "rainfall_method": rainfall_method,
+        "weather_grid": weather_grid,
+        "fallback_used": fallback_used,
+        "mapped_reach_fraction": round3(mapped_reach_fraction),
+        "mapped_area_fraction": mapped_area_fraction.map(round3),
+        "weather_valid_area_fraction": weather_valid_area_fraction.map(round3),
         "catchment_area_km2": catchment_area_km2.map(round1),
         "past_3h_mean_mm": past_3h_mean,
         "past_3h_max_mm": past_3h_max,
@@ -6458,6 +6590,13 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
         })
     };
 
+    let start_idx_opt = bfg_loaded.data.reach_index_by_id(&trace.snap.reach_id);
+    let upstream_reach_ids: Vec<&str> = start_idx_opt
+        .map(|i| bfg_loaded.data.upstream_reach_ids(i))
+        .unwrap_or_default();
+    let measured_area_opt = start_idx_opt.map(|i| {
+        bfg_loaded.data.upstream_rain_aggregation(i).measured_area_km2
+    });
     let area_is_unknown =
         trace.snap.catchment_area_source.as_deref() == Some("unknown");
     let reported_area_km2 = if area_is_unknown {
@@ -6469,6 +6608,8 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
         sample_upstream_catchment_rain(
             state,
             &trace.upstream_rain_samples,
+            &upstream_reach_ids,
+            measured_area_opt,
             reported_area_km2,
             server_secs,
             &mut meta,
@@ -6503,40 +6644,25 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
         .last()
         .and_then(|n| n.terminal_kind)
         .or(trace.snap.terminal_kind);
-    let seg_len_m = |reach_id: &str| -> f64 {
-        if let Some(idx) = bfg_loaded.data.reach_index_by_id(reach_id) {
-            let r = &graph.reaches[idx];
-            if let (Some(cs), Some(ce)) = (r.chainage_start_m, r.chainage_end_m)
-                && ce > cs
-            {
-                return ce - cs;
-            }
-            return (r.dem_d8_distance_km * 1000.0).max(0.0);
-        }
-        0.0
-    };
-    let start_reach_opt = bfg_loaded
-        .data
-        .reach_index_by_id(&trace.snap.reach_id)
-        .map(|i| &graph.reaches[i]);
+    let start_reach_opt = start_idx_opt.map(|i| &graph.reaches[i]);
     let chainage_within_reach_m = match (atlas_chainage_m, start_reach_opt) {
         (Some(s), Some(r)) => r.chainage_start_m.map(|cs| (s - cs).max(0.0)),
         _ => None,
     };
     let s0_m = chainage_within_reach_m.unwrap_or(0.0);
-    let remaining_head_m = (seg_len_m(&trace.snap.reach_id) - s0_m).max(0.0);
-    let distance_to_next_junction_km = if trace.downstream_chain.len() > 1 {
-        Some(round3(remaining_head_m / 1000.0))
-    } else {
-        None
-    };
-    let tail_sum_m: f64 = trace
-        .downstream_chain
-        .iter()
-        .skip(1)
-        .map(|n| seg_len_m(&n.reach_id))
-        .sum();
-    let distance_to_outlet_km = round3((remaining_head_m + tail_sum_m) / 1000.0);
+    // Max-nodes-invariant distances from precomputed reverse-topological BasinFlowIndex vectors.
+    let distance_to_segment_end_km = start_idx_opt
+        .map(|i| round3((bfg_loaded.data.reach_length_m(i) - s0_m).max(0.0) / 1000.0));
+    let distance_to_next_junction_km = start_idx_opt
+        .and_then(|i| bfg_loaded.data.dist_to_next_junction_from_start_m(i))
+        .map(|d| round3((d - s0_m).max(0.0) / 1000.0));
+    let distance_to_terminal_km = start_idx_opt
+        .map(|i| round3((bfg_loaded.data.dist_to_terminal_from_start_m(i) - s0_m).max(0.0) / 1000.0))
+        .unwrap_or(0.0);
+    let distance_to_ocean_km = start_idx_opt
+        .and_then(|i| bfg_loaded.data.dist_to_ocean_from_start_m(i))
+        .map(|d| round3((d - s0_m).max(0.0) / 1000.0));
+    let distance_to_outlet_km = distance_to_terminal_km;
 
     let mut snap_obj = Map::new();
     snap_obj.insert("basin_id".to_owned(), json!(trace.snap.basin_id));
@@ -6567,15 +6693,27 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
     );
     snap_obj.insert("bank_side".to_owned(), json!(atlas_bank_side));
     snap_obj.insert(
+        "distance_to_segment_end_km".to_owned(),
+        json!(distance_to_segment_end_km),
+    );
+    snap_obj.insert(
         "distance_to_next_junction_km".to_owned(),
         json!(distance_to_next_junction_km),
+    );
+    snap_obj.insert(
+        "distance_to_terminal_km".to_owned(),
+        json!(distance_to_terminal_km),
+    );
+    snap_obj.insert(
+        "distance_to_ocean_km".to_owned(),
+        json!(distance_to_ocean_km),
     );
     snap_obj.insert(
         "distance_to_outlet_km".to_owned(),
         json!(distance_to_outlet_km),
     );
     snap_obj.insert(
-        "valid_area_coverage_frac".to_owned(),
+        "mapped_reach_fraction".to_owned(),
         json!(valid_area_coverage_frac.map(round3)),
     );
     snap_obj.insert("snap_confidence".to_owned(), json!(snap_confidence));
@@ -9493,6 +9631,268 @@ mod tests {
         println!(
             "e2e_trace_bench cold_ms={cold_ms:.3} p50_ms={p50:.3} p95_ms={p95:.3} p99_ms={p99:.3} resp_bytes={resp_bytes}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_trace_downstream_max_nodes_invariant_distances() -> Result<(), String> {
+        let (_tmp, state) = build_fixture_state()?;
+        let ctx_dir = state.context_dir.as_deref().unwrap();
+        let mut reaches = Vec::with_capacity(200);
+        for seg in 0..200usize {
+            reaches.push(arus_hydraulics::BasinFlowReach {
+                reach_id: format!("atlas:3009#{seg}"),
+                basin_id: "b_main".into(),
+                subbasin_id: None,
+                name: "Alpha Mainstem".into(),
+                strahler_order: 5,
+                downstream_reach_id: if seg + 1 < 200 {
+                    Some(format!("atlas:3009#{}", seg + 1))
+                } else {
+                    None
+                },
+                terminal_kind: if seg + 1 == 200 {
+                    Some(arus_hydraulics::TerminalKind::OceanOutlet)
+                } else {
+                    None
+                },
+                confluence_lat: None,
+                confluence_lon: None,
+                confluence_label: None,
+                dem_d8_distance_km: 1.0,
+                chainage_start_m: Some((seg as f64) * 1000.0),
+                chainage_end_m: Some(((seg + 1) as f64) * 1000.0),
+                head_elev_m: 200.0 - seg as f64,
+                tail_elev_m: 199.0 - seg as f64,
+                mean_slope: 0.001,
+                local_area_km2: 5.0,
+                upstream_area_km2: 5.0 * (seg as f64 + 1.0),
+                catchment_area_source: Some("fabdem_d8_terrain_ownership".into()),
+                regulated_by_dam: false,
+                tidal_backwater_zone: seg >= 190,
+                rain_sample_points: vec![[2.01, 112.85, 1.0]],
+                rain_cell_weights: vec![],
+                gauges: vec![],
+                travel_window_h: None,
+            });
+        }
+        let mut tile_index = std::collections::BTreeMap::new();
+        tile_index.insert(
+            "40_2257".to_owned(),
+            vec![arus_hydraulics::TileReachEntry {
+                reach_id: "atlas:3009#0".into(),
+                basin_id: "b_main".into(),
+                rep_lat: 2.01,
+                rep_lon: 112.85,
+                divide_distance_km: None,
+                alt_reach_id: None,
+                alt_basin_id: None,
+            }],
+        );
+        let graph = arus_hydraulics::BasinFlowGraph {
+            schema_version: "basin-flow-graph.v3".into(),
+            generated_utc: "2026-12-31T00:00:00Z".into(),
+            dem_source: "synthetic".into(),
+            dem_resolution_m: 30,
+            coverage_bbox: arus_hydraulics::CoverageBbox {
+                south: 1.9,
+                west: 112.7,
+                north: 2.5,
+                east: 113.0,
+            },
+            tile_deg: 0.05,
+            basins: vec![arus_hydraulics::BasinFlowBasin {
+                basin_id: "b_main".into(),
+                name: "Alpha Basin".into(),
+                outlet_lat: 2.3,
+                outlet_lon: 112.85,
+                area_km2: 1000.0,
+                bbox: [112.7, 1.9, 113.0, 2.5],
+            }],
+            reaches,
+            tile_index,
+        };
+        std::fs::write(
+            ctx_dir.join("basin-flow-graph.v3.json"),
+            serde_json::to_string(&graph).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut expected_term = None;
+        let mut expected_ocean = None;
+        let mut expected_junc = None;
+        for mn in [1u64, 2, 5, 10, 25, 40] {
+            let r = run_tool(
+                &state,
+                "trace_downstream",
+                json!({ "lat": 2.01, "lon": 112.85, "max_nodes": mn }),
+            )?;
+            let dt = r["snap"]["distance_to_terminal_km"].as_f64();
+            let do_ = r["snap"]["distance_to_ocean_km"].as_f64();
+            let dj = r["snap"]["distance_to_next_junction_km"].as_f64();
+            assert_eq!(dt, Some(200.0), "max_nodes={mn}");
+            assert_eq!(do_, Some(200.0), "max_nodes={mn}");
+            assert_eq!(dj, None, "no artificial segment junctions at max_nodes={mn}");
+            if expected_term.is_none() {
+                expected_term = dt;
+                expected_ocean = do_;
+                expected_junc = dj;
+            } else {
+                assert_eq!(dt, expected_term);
+                assert_eq!(do_, expected_ocean);
+                assert_eq!(dj, expected_junc);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_trace_downstream_hillside_storm_csr_exact_20mm() -> Result<(), String> {
+        let (_tmp, state) = build_fixture_state()?;
+        let ctx_dir = state.context_dir.as_deref().unwrap();
+
+        // 2x2 regional radar frame: pixel (0,0) hillside = 80 mm/hr, others (incl. channel) = 0.
+        let rdir = ctx_dir.join("radar-2km");
+        std::fs::create_dir_all(&rdir).map_err(|e| e.to_string())?;
+        let now_str = format_utc_rfc3339(now_epoch_secs());
+        let rmeta = json!({
+            "bounds": [112.0, 1.0, 113.0, 2.0],
+            "max_mm_hr": 80.0 / 3.0,
+            "issued_utc": now_str,
+            "steps_min": [-180, -120, -60]
+        });
+        std::fs::write(
+            rdir.join("meta.json"),
+            serde_json::to_string(&rmeta).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Write 2x2 RGBA PNG with pixel 0 red=255 (80 mm/hr), pixels 1,2,3 red=0.
+        let write_2x2_png = |path: &std::path::Path| -> Result<(), String> {
+            let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+            let mut enc = png::Encoder::new(f, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+            let data = [
+                255u8, 0, 0, 255, // (0,0) hillside storm = 80 mm/hr
+                0, 0, 0, 255, // (0,1)
+                0, 0, 0, 255, // (1,0)
+                0, 0, 0, 255, // (1,1) river channel = 0 mm/hr
+            ];
+            writer.write_image_data(&data).map_err(|e| e.to_string())
+        };
+        for sm in [-180, -120, -60] {
+            write_2x2_png(&rdir.join(format!("step_{sm}.png")))?;
+        }
+
+        // Write CSR weights: hillside cell 0 is 25%, river channel cell 3 is 75%.
+        let csr = json!({
+            "schema_version": "arus.catchment_rain_csr.v1",
+            "atlas_revision": "test",
+            "grids": {
+                "radar_2x2": {
+                    "grid_id": "radar_2x2",
+                    "cols": 2,
+                    "rows": 2,
+                    "bounds_wgs84": [112.0, 1.0, 113.0, 2.0],
+                    "row_order": "north_to_south",
+                    "reach_ids": ["atlas:1"],
+                    "row_offsets": [0, 2],
+                    "weather_cell_ids": [0, 3],
+                    "intersection_area_m2": [250_000.0, 750_000.0],
+                    "catchment_area_m2": [1_000_000.0]
+                }
+            }
+        });
+        std::fs::write(
+            ctx_dir.join("catchment-rain-weights.csr.json"),
+            serde_json::to_string(&csr).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut tile_index = std::collections::BTreeMap::new();
+        tile_index.insert(
+            "25_2255".to_owned(),
+            vec![arus_hydraulics::TileReachEntry {
+                reach_id: "atlas:1".into(),
+                basin_id: "b1".into(),
+                rep_lat: 1.25,
+                rep_lon: 112.75,
+                divide_distance_km: None,
+                alt_reach_id: None,
+                alt_basin_id: None,
+            }],
+        );
+        let graph = arus_hydraulics::BasinFlowGraph {
+            schema_version: "basin-flow-graph.v3".into(),
+            generated_utc: "2026-12-31T00:00:00Z".into(),
+            dem_source: "synthetic".into(),
+            dem_resolution_m: 30,
+            coverage_bbox: arus_hydraulics::CoverageBbox {
+                south: 1.0,
+                west: 112.0,
+                north: 2.0,
+                east: 113.0,
+            },
+            tile_deg: 0.05,
+            basins: vec![arus_hydraulics::BasinFlowBasin {
+                basin_id: "b1".into(),
+                name: "Alpha Basin".into(),
+                outlet_lat: 1.25,
+                outlet_lon: 112.75,
+                area_km2: 1.0,
+                bbox: [112.0, 1.0, 113.0, 2.0],
+            }],
+            reaches: vec![arus_hydraulics::BasinFlowReach {
+                reach_id: "atlas:1".into(),
+                basin_id: "b1".into(),
+                subbasin_id: None,
+                name: "Alpha Reach".into(),
+                strahler_order: 2,
+                downstream_reach_id: None,
+                terminal_kind: Some(arus_hydraulics::TerminalKind::OceanOutlet),
+                confluence_lat: None,
+                confluence_lon: None,
+                confluence_label: None,
+                dem_d8_distance_km: 1.0,
+                chainage_start_m: Some(0.0),
+                chainage_end_m: Some(1000.0),
+                head_elev_m: 10.0,
+                tail_elev_m: 0.5,
+                mean_slope: 0.01,
+                local_area_km2: 1.0,
+                upstream_area_km2: 1.0,
+                catchment_area_source: Some("fabdem_d8_terrain_ownership".into()),
+                regulated_by_dam: false,
+                tidal_backwater_zone: true,
+                rain_sample_points: vec![[1.25, 112.75, 1.0]],
+                rain_cell_weights: vec![],
+                gauges: vec![],
+                travel_window_h: None,
+            }],
+            tile_index,
+        };
+        std::fs::write(
+            ctx_dir.join("basin-flow-graph.v3.json"),
+            serde_json::to_string(&graph).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let r = run_tool(
+            &state,
+            "trace_downstream",
+            json!({ "lat": 1.25, "lon": 112.75, "include_upstream_rain": true }),
+        )?;
+        assert_eq!(r["status"], "ok");
+        assert_eq!(r["upstream_rain"]["rainfall_method"], "terrain_csr_v1");
+        assert_eq!(r["upstream_rain"]["fallback_used"], false);
+        assert_eq!(r["upstream_rain"]["weather_grid"], "radar_2x2");
+        assert_eq!(r["upstream_rain"]["past_3h_mean_mm"], 20.0);
+        assert_eq!(r["upstream_rain"]["past_3h_max_mm"], 80.0);
+        assert_eq!(r["upstream_rain"]["mapped_reach_fraction"], 1.0);
+        assert_eq!(r["upstream_rain"]["mapped_area_fraction"], 1.0);
+        assert_eq!(r["upstream_rain"]["weather_valid_area_fraction"], 1.0);
         Ok(())
     }
 }

@@ -33,9 +33,10 @@ pub mod watershed_catalog;
 pub use basin_flow_graph::{
     BASIN_FLOW_GRAPH_SCHEMA_VERSION, BasinExtractionInput, BasinFlowBasin, BasinFlowGauge,
     BasinFlowGraph, BasinFlowGraphBuildConfig, BasinFlowIndex, BasinFlowReach, BasinSnapResult,
-    CoverageBbox, DEFAULT_TIDAL_ELEV_THRESHOLD_M, DEFAULT_TILE_DEG, DownstreamChainNode,
-    DownstreamTraceResult, GridGeoTransform, HydraulicTravelWindow, NEAR_DIVIDE_THRESHOLD_KM,
-    TerminalKind, TileReachEntry, UpstreamRainAggregation, build_basin_flow_graph,
+    CatchmentRainCsrFile, CatchmentRainOperator, CoverageBbox, CsrRainEvaluation,
+    DEFAULT_TIDAL_ELEV_THRESHOLD_M, DEFAULT_TILE_DEG, DownstreamChainNode, DownstreamTraceResult,
+    GridGeoTransform, HydraulicTravelWindow, NEAR_DIVIDE_THRESHOLD_KM, TerminalKind,
+    TileReachEntry, UpstreamRainAggregation, WeatherGridSpec, build_basin_flow_graph,
 };
 pub use capabilities::{all_component_capabilities, check_surface_admission, surface_capabilities};
 pub use codec::{decode_snapshot, encode_snapshot, package_from_bytes};

@@ -20,7 +20,7 @@ use arus_api_types::{
 use arus_assets::Archive;
 use arus_geo::TerrainGrid;
 use arus_hydraulics::{
-    BasinFlowGraph, BasinFlowIndex, ExecutionPlanner, ExtractedRiverNetwork,
+    BasinFlowGraph, BasinFlowIndex, CatchmentRainCsrFile, ExecutionPlanner, ExtractedRiverNetwork,
     HydraulicGeometryConfig, RiverNetworkReport, RiverNetworkSpec, extract_river_network,
     run_river_network_cancellable,
 };
@@ -343,6 +343,48 @@ impl BasinFlowCache {
     }
 }
 
+/// Mtime-checked in-memory cache for `catchment-rain-weights.csr.json`.
+#[derive(Debug, Default)]
+pub(crate) struct CatchmentRainCsrCache {
+    inner: Mutex<Option<(PathBuf, u64, u32, Arc<LoadedFile<CatchmentRainCsrFile>>)>>,
+}
+
+impl CatchmentRainCsrCache {
+    pub(crate) fn load(
+        &self,
+        dir: &std::path::Path,
+    ) -> Option<Arc<LoadedFile<CatchmentRainCsrFile>>> {
+        let path = resolve_data_file(dir, "catchment-rain-weights.csr.json")?;
+        let (mtime_utc, mtime_epoch_s, (ms, mns)) = file_mtime_info(&path);
+        {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((ref p, s, ns, ref cached)) = *guard
+                && p == &path
+                && s == ms
+                && ns == mns
+            {
+                return Some(Arc::clone(cached));
+            }
+        }
+        let raw = std::fs::read(&path).ok()?;
+        let csr = CatchmentRainCsrFile::from_json_slice(&raw).ok()?;
+        let loaded = Arc::new(LoadedFile {
+            data: csr,
+            mtime_utc,
+            mtime_epoch_s,
+        });
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((path, ms, mns, Arc::clone(&loaded)));
+        Some(loaded)
+    }
+}
+
 /// File payload paired with filesystem mtime metadata for provenance envelopes.
 #[derive(Debug, Clone)]
 pub(crate) struct LoadedFile<T> {
@@ -522,6 +564,7 @@ pub struct ApiState {
     pub(crate) weather_cache: Arc<WeatherPointCache>,
     pub(crate) basin_grid_cache: Arc<BasinGridCache>,
     pub(crate) basin_flow_cache: Arc<BasinFlowCache>,
+    pub(crate) catchment_rain_csr_cache: Arc<CatchmentRainCsrCache>,
     pub(crate) mcp_limiter: Arc<mcp::McpRateLimiter>,
     telemetry_limiter: Arc<TelemetryRateLimiter>,
     telemetry_write_lock: Arc<Mutex<()>>,
@@ -545,6 +588,7 @@ impl ApiState {
             )),
             basin_grid_cache: Arc::new(BasinGridCache::new(BASIN_GRID_CACHE_MAX_BYTES)),
             basin_flow_cache: Arc::new(BasinFlowCache::default()),
+            catchment_rain_csr_cache: Arc::new(CatchmentRainCsrCache::default()),
             mcp_limiter: Arc::new(mcp::McpRateLimiter::from_env()),
             telemetry_limiter: Arc::new(TelemetryRateLimiter::new(
                 TELEMETRY_MAX_REQUESTS_PER_WINDOW,

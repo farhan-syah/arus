@@ -666,6 +666,271 @@ pub struct UpstreamRainAggregation {
     pub used_unmeasured_fallback: bool,
 }
 
+/// Weather grid metadata for validating a [`CatchmentRainOperator`] against loaded raster frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeatherGridSpec {
+    pub grid_id: String,
+    pub cols: usize,
+    pub rows: usize,
+    /// `[min_lon, min_lat, max_lon, max_lat]` in WGS84 degrees.
+    pub bounds_wgs84: [f64; 4],
+    pub row_order: String,
+}
+
+/// Evaluation result returned by [`CatchmentRainOperator::evaluate_upstream_rain`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CsrRainEvaluation {
+    pub mean_mm: Option<f64>,
+    pub max_mm: Option<f64>,
+    pub mapped_reach_fraction: f64,
+    pub mapped_area_m2: f64,
+    pub valid_area_m2: f64,
+    pub weather_valid_area_fraction: Option<f64>,
+    pub mapped_reaches: usize,
+    pub total_reaches: usize,
+}
+
+/// Area-conservative sparse CSR catchment-to-weather-grid intersection operator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatchmentRainOperator {
+    pub grid_id: String,
+    pub cols: usize,
+    pub rows: usize,
+    /// `[min_lon, min_lat, max_lon, max_lat]` in WGS84 degrees.
+    pub bounds_wgs84: [f64; 4],
+    pub row_order: String,
+    pub reach_ids: Vec<String>,
+    pub row_offsets: Vec<usize>,
+    pub weather_cell_ids: Vec<usize>,
+    pub intersection_area_m2: Vec<f64>,
+    pub catchment_area_m2: Vec<f64>,
+    #[serde(skip)]
+    reach_idx_by_id: HashMap<String, usize>,
+}
+
+impl CatchmentRainOperator {
+    /// Returns the grid specification header for matching against loaded raster frames.
+    pub fn grid_spec(&self) -> WeatherGridSpec {
+        WeatherGridSpec {
+            grid_id: self.grid_id.clone(),
+            cols: self.cols,
+            rows: self.rows,
+            bounds_wgs84: self.bounds_wgs84,
+            row_order: self.row_order.clone(),
+        }
+    }
+
+    /// Returns true if `(cols, rows, bounds_wgs84, row_order)` match this CSR operator within tolerance.
+    pub fn matches_grid(
+        &self,
+        cols: usize,
+        rows: usize,
+        bounds_wgs84: [f64; 4],
+        row_order: &str,
+    ) -> bool {
+        if self.cols != cols || self.rows != rows || self.row_order != row_order {
+            return false;
+        }
+        (0..4).all(|i| (self.bounds_wgs84[i] - bounds_wgs84[i]).abs() <= 0.05)
+    }
+
+    /// Builds the internal `reach_id -> row` lookup map for `O(1)` queries.
+    pub fn build_index(&mut self) {
+        self.reach_idx_by_id.clear();
+        self.reach_idx_by_id.reserve(self.reach_ids.len());
+        for (i, id) in self.reach_ids.iter().enumerate() {
+            self.reach_idx_by_id.insert(id.clone(), i);
+        }
+    }
+
+    /// Validates CSR shape, cell bounds, monotonicity, finiteness, and area conservation.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.cols == 0 || self.rows == 0 {
+            return Err(format!(
+                "invalid grid dims {}x{} for {}",
+                self.cols, self.rows, self.grid_id
+            ));
+        }
+        let n_cells = self
+            .cols
+            .checked_mul(self.rows)
+            .ok_or_else(|| format!("grid dims overflow for {}", self.grid_id))?;
+        let n_reaches = self.reach_ids.len();
+        if self.row_offsets.len() != n_reaches + 1 {
+            return Err(format!(
+                "row_offsets len {} != reach_ids len + 1 ({}) for {}",
+                self.row_offsets.len(),
+                n_reaches + 1,
+                self.grid_id
+            ));
+        }
+        if self.catchment_area_m2.len() != n_reaches {
+            return Err(format!(
+                "catchment_area_m2 len {} != reach_ids len {} for {}",
+                self.catchment_area_m2.len(),
+                n_reaches,
+                self.grid_id
+            ));
+        }
+        if self.weather_cell_ids.len() != self.intersection_area_m2.len() {
+            return Err(format!(
+                "weather_cell_ids len {} != intersection_area_m2 len {} for {}",
+                self.weather_cell_ids.len(),
+                self.intersection_area_m2.len(),
+                self.grid_id
+            ));
+        }
+        if self.row_offsets[0] != 0 || *self.row_offsets.last().unwrap() != self.weather_cell_ids.len()
+        {
+            return Err(format!("invalid row_offsets endpoints for {}", self.grid_id));
+        }
+        for (r, win) in self.row_offsets.windows(2).enumerate() {
+            if win[1] < win[0] {
+                return Err(format!(
+                    "non-monotonic row_offsets at row {r} for {}",
+                    self.grid_id
+                ));
+            }
+            let c_area = self.catchment_area_m2[r];
+            if !c_area.is_finite() || c_area < 0.0 {
+                return Err(format!(
+                    "invalid catchment_area_m2 {c_area} at row {r} for {}",
+                    self.grid_id
+                ));
+            }
+            let mut sum_a = 0.0_f64;
+            for idx in win[0]..win[1] {
+                let cid = self.weather_cell_ids[idx];
+                if cid >= n_cells {
+                    return Err(format!(
+                        "weather_cell_id {cid} >= {n_cells} at row {r} for {}",
+                        self.grid_id
+                    ));
+                }
+                let a = self.intersection_area_m2[idx];
+                if !a.is_finite() || a < 0.0 {
+                    return Err(format!(
+                        "invalid intersection_area_m2 {a} at idx {idx} for {}",
+                        self.grid_id
+                    ));
+                }
+                sum_a += a;
+            }
+            if c_area > 0.0 && sum_a > c_area * 1.001 + 1e-6 {
+                return Err(format!(
+                    "intersection area {sum_a} exceeds catchment_area_m2 {c_area} at row {r} for {}",
+                    self.grid_id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates area-weighted precipitation over `reach_ids`, excluding missing/invalid
+    /// weather cells from both numerator and denominator.
+    pub fn evaluate_upstream_rain(
+        &self,
+        reach_ids: &[&str],
+        weather_values: &[Option<f64>],
+    ) -> CsrRainEvaluation {
+        let total_reaches = reach_ids.len();
+        if total_reaches == 0 {
+            return CsrRainEvaluation {
+                mean_mm: None,
+                max_mm: None,
+                mapped_reach_fraction: 0.0,
+                mapped_area_m2: 0.0,
+                valid_area_m2: 0.0,
+                weather_valid_area_fraction: None,
+                mapped_reaches: 0,
+                total_reaches: 0,
+            };
+        }
+        let mut mapped_reaches = 0usize;
+        let mut mapped_area_m2 = 0.0_f64;
+        let mut total_inter_area_m2 = 0.0_f64;
+        let mut valid_area_m2 = 0.0_f64;
+        let mut weighted_rain = 0.0_f64;
+        let mut max_mm: Option<f64> = None;
+
+        for &rid in reach_ids {
+            let row_opt = if !self.reach_idx_by_id.is_empty() {
+                self.reach_idx_by_id.get(rid).copied()
+            } else {
+                self.reach_ids.iter().position(|x| x == rid)
+            };
+            let Some(row) = row_opt else {
+                continue;
+            };
+            let s = self.row_offsets[row];
+            let e = self.row_offsets[row + 1];
+            let c_area = self.catchment_area_m2[row];
+            if c_area <= 0.0 || e <= s {
+                continue;
+            }
+            mapped_reaches += 1;
+            mapped_area_m2 += c_area;
+            for idx in s..e {
+                let cid = self.weather_cell_ids[idx];
+                let a = self.intersection_area_m2[idx];
+                if !a.is_finite() || a <= 0.0 {
+                    continue;
+                }
+                total_inter_area_m2 += a;
+                if let Some(Some(p)) = weather_values.get(cid)
+                    && p.is_finite()
+                {
+                    valid_area_m2 += a;
+                    weighted_rain += a * p;
+                    max_mm = Some(max_mm.map_or(*p, |m| m.max(*p)));
+                }
+            }
+        }
+
+        let mean_mm = if valid_area_m2 > 0.0 {
+            Some(weighted_rain / valid_area_m2)
+        } else {
+            None
+        };
+        let weather_valid_area_fraction = if total_inter_area_m2 > 0.0 {
+            Some((valid_area_m2 / total_inter_area_m2).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        CsrRainEvaluation {
+            mean_mm,
+            max_mm,
+            mapped_reach_fraction: mapped_reaches as f64 / total_reaches as f64,
+            mapped_area_m2,
+            valid_area_m2,
+            weather_valid_area_fraction,
+            mapped_reaches,
+            total_reaches,
+        }
+    }
+}
+
+/// Complete serializable `arus.catchment_rain_csr.v1` artifact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatchmentRainCsrFile {
+    pub schema_version: String,
+    #[serde(default)]
+    pub atlas_revision: String,
+    pub grids: HashMap<String, CatchmentRainOperator>,
+}
+
+impl CatchmentRainCsrFile {
+    /// Parses, validates, and indexes a `catchment-rain-weights.csr.json` buffer.
+    pub fn from_json_slice(raw: &[u8]) -> Result<Self, String> {
+        let mut parsed: Self = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+        for op in parsed.grids.values_mut() {
+            op.validate()?;
+            op.build_index();
+        }
+        Ok(parsed)
+    }
+}
+
 /// Fast in-memory query index built once from [`BasinFlowGraph`] and cached in `ApiState`.
 #[derive(Debug, Clone)]
 pub struct BasinFlowIndex {
@@ -675,6 +940,11 @@ pub struct BasinFlowIndex {
     reaches_by_atlas_parent: HashMap<String, Vec<usize>>,
     upstream_reaches: HashMap<String, Vec<usize>>,
     station_to_reach: HashMap<String, (usize, usize)>,
+    reach_len_m: Vec<f64>,
+    dist_to_terminal_from_start_m: Vec<f64>,
+    dist_to_ocean_from_start_m: Vec<Option<f64>>,
+    is_true_junction_at_end: Vec<bool>,
+    dist_to_next_junction_from_start_m: Vec<Option<f64>>,
 }
 
 impl BasinFlowIndex {
@@ -718,6 +988,79 @@ impl BasinFlowIndex {
                 sa.total_cmp(&sb).then_with(|| a.cmp(&b))
             });
         }
+        // Precompute exact reach lengths and reverse-topological max_nodes-invariant distances.
+        let n = graph.reaches.len();
+        let reach_len_m: Vec<f64> = graph
+            .reaches
+            .iter()
+            .map(|r| {
+                if let (Some(cs), Some(ce)) = (r.chainage_start_m, r.chainage_end_m)
+                    && cs.is_finite()
+                    && ce.is_finite()
+                    && ce > cs
+                {
+                    ce - cs
+                } else {
+                    (r.dem_d8_distance_km * 1000.0).max(0.0)
+                }
+            })
+            .collect();
+        let ds_idx: Vec<Option<usize>> = graph
+            .reaches
+            .iter()
+            .map(|r| {
+                r.downstream_reach_id
+                    .as_deref()
+                    .and_then(|id| reach_by_id.get(id).copied())
+            })
+            .collect();
+        let mut in_degree = vec![0usize; n];
+        let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, &ds) in ds_idx.iter().enumerate() {
+            if let Some(d) = ds {
+                in_degree[d] += 1;
+                rev_adj[d].push(i);
+            }
+        }
+        let is_true_junction_at_end: Vec<bool> = ds_idx
+            .iter()
+            .map(|ds| ds.is_some_and(|d| in_degree[d] > 1))
+            .collect();
+
+        let mut dist_to_terminal_from_start_m = reach_len_m.clone();
+        let mut dist_to_ocean_from_start_m: Vec<Option<f64>> = vec![None; n];
+        let mut dist_to_next_junction_from_start_m: Vec<Option<f64>> = vec![None; n];
+        let mut visited = vec![false; n];
+        let mut queue = VecDeque::new();
+        for i in 0..n {
+            if ds_idx[i].is_none() {
+                visited[i] = true;
+                dist_to_terminal_from_start_m[i] = reach_len_m[i];
+                if graph.reaches[i].terminal_kind == Some(TerminalKind::OceanOutlet) {
+                    dist_to_ocean_from_start_m[i] = Some(reach_len_m[i]);
+                }
+                dist_to_next_junction_from_start_m[i] = None;
+                queue.push_back(i);
+            }
+        }
+        while let Some(d) = queue.pop_front() {
+            for &u in &rev_adj[d] {
+                if visited[u] {
+                    continue;
+                }
+                visited[u] = true;
+                dist_to_terminal_from_start_m[u] =
+                    reach_len_m[u] + dist_to_terminal_from_start_m[d];
+                dist_to_ocean_from_start_m[u] =
+                    dist_to_ocean_from_start_m[d].map(|od| reach_len_m[u] + od);
+                dist_to_next_junction_from_start_m[u] = if is_true_junction_at_end[u] {
+                    Some(reach_len_m[u])
+                } else {
+                    dist_to_next_junction_from_start_m[d].map(|jd| reach_len_m[u] + jd)
+                };
+                queue.push_back(u);
+            }
+        }
         Self {
             graph,
             basin_by_id,
@@ -725,6 +1068,11 @@ impl BasinFlowIndex {
             reaches_by_atlas_parent,
             upstream_reaches,
             station_to_reach,
+            reach_len_m,
+            dist_to_terminal_from_start_m,
+            dist_to_ocean_from_start_m,
+            is_true_junction_at_end,
+            dist_to_next_junction_from_start_m,
         }
     }
 
@@ -735,6 +1083,61 @@ impl BasinFlowIndex {
     /// Returns the reach vector index for `reach_id` in `O(1)` time.
     pub fn reach_index_by_id(&self, reach_id: &str) -> Option<usize> {
         self.reach_by_id.get(reach_id).copied()
+    }
+
+    /// Length (m) of reach `idx`.
+    pub fn reach_length_m(&self, idx: usize) -> f64 {
+        self.reach_len_m.get(idx).copied().unwrap_or(0.0)
+    }
+
+    /// Precomputed distance (m) from the start of reach `idx` to its terminal reach.
+    pub fn dist_to_terminal_from_start_m(&self, idx: usize) -> f64 {
+        self.dist_to_terminal_from_start_m
+            .get(idx)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Precomputed distance (m) from the start of reach `idx` to an `OceanOutlet` terminal.
+    pub fn dist_to_ocean_from_start_m(&self, idx: usize) -> Option<f64> {
+        self.dist_to_ocean_from_start_m.get(idx).copied().flatten()
+    }
+
+    /// True if the downstream node of reach `idx` is a real tributary confluence (`in_degree > 1`).
+    pub fn is_true_junction_at_end(&self, idx: usize) -> bool {
+        self.is_true_junction_at_end
+            .get(idx)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Precomputed distance (m) from the start of reach `idx` to the next true confluence.
+    pub fn dist_to_next_junction_from_start_m(&self, idx: usize) -> Option<f64> {
+        self.dist_to_next_junction_from_start_m
+            .get(idx)
+            .copied()
+            .flatten()
+    }
+
+    /// Collects all reach IDs in the upstream basin draining into `start_reach_idx` (inclusive).
+    pub fn upstream_reach_ids(&self, start_reach_idx: usize) -> Vec<&str> {
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(start_reach_idx);
+        queue.push_back(start_reach_idx);
+        let mut out = Vec::new();
+        while let Some(idx) = queue.pop_front() {
+            let r = &self.graph.reaches[idx];
+            out.push(r.reach_id.as_str());
+            if let Some(parents) = self.upstream_reaches.get(&r.reach_id) {
+                for &p in parents {
+                    if visited.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Returns all reach indices belonging to an Atlas parent key (e.g. `"atlas:3009"`),
@@ -1638,5 +2041,106 @@ mod tests {
             })
             .sum();
         assert!((mean_mm - (100.0 * 0.1 / 1.1)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn csr_operator_validate_and_evaluate_excludes_missing_cells() {
+        let op = CatchmentRainOperator {
+            grid_id: "radar_2x2".to_owned(),
+            cols: 2,
+            rows: 2,
+            bounds_wgs84: [112.0, 1.0, 113.0, 2.0],
+            row_order: "north_to_south".to_owned(),
+            reach_ids: vec!["r0".to_owned()],
+            row_offsets: vec![0, 3],
+            weather_cell_ids: vec![0, 1, 2],
+            intersection_area_m2: vec![25.0, 50.0, 25.0],
+            catchment_area_m2: vec![100.0],
+            reach_idx_by_id: HashMap::new(),
+        };
+        op.validate().expect("valid CSR");
+        // Cell 0 (25%) = 80 mm, cell 1 (50%) = 0 mm, cell 2 (25%) = missing (excluded from both num/den).
+        let eval = op.evaluate_upstream_rain(&["r0", "unmapped"], &[Some(80.0), Some(0.0), None, None]);
+        assert!((eval.mean_mm.unwrap() - (2000.0 / 75.0)).abs() < 1e-9);
+        assert_eq!(eval.max_mm, Some(80.0));
+        assert!((eval.mapped_reach_fraction - 0.5).abs() < 1e-12);
+        assert!((eval.weather_valid_area_fraction.unwrap() - 0.75).abs() < 1e-12);
+        assert_eq!(eval.mapped_area_m2, 100.0);
+
+        // Bad cell ID must fail validation.
+        let mut bad = op.clone();
+        bad.weather_cell_ids[0] = 99;
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn reverse_topo_distances_are_max_nodes_invariant_and_detect_true_junctions() {
+        let mut reaches = Vec::new();
+        for i in 0..200usize {
+            let ds = if i + 1 < 200 {
+                Some(format!("m{i}_next", i = i))
+            } else {
+                None
+            };
+            let id = if i == 0 {
+                "m0".to_owned()
+            } else {
+                format!("m{}_next", i - 1)
+            };
+            reaches.push(BasinFlowReach {
+                reach_id: id,
+                basin_id: "b1".to_owned(),
+                subbasin_id: None,
+                name: "Main".to_owned(),
+                strahler_order: 4,
+                downstream_reach_id: ds,
+                terminal_kind: if i == 199 {
+                    Some(TerminalKind::OceanOutlet)
+                } else {
+                    None
+                },
+                confluence_lat: None,
+                confluence_lon: None,
+                confluence_label: None,
+                dem_d8_distance_km: 1.0,
+                chainage_start_m: Some((i as f64) * 1000.0),
+                chainage_end_m: Some(((i + 1) as f64) * 1000.0),
+                head_elev_m: 200.0 - i as f64,
+                tail_elev_m: 199.0 - i as f64,
+                mean_slope: 0.001,
+                local_area_km2: 1.0,
+                upstream_area_km2: (i + 1) as f64,
+                catchment_area_source: Some("fabdem_d8_terrain_ownership".to_owned()),
+                regulated_by_dam: false,
+                tidal_backwater_zone: i >= 190,
+                rain_sample_points: vec![],
+                rain_cell_weights: vec![],
+                gauges: vec![],
+                travel_window_h: None,
+            });
+        }
+        // Attach a real tributary entering node `m9_next` (index 10) -> junction at end of index 9.
+        reaches.push(mk_rain_reach(
+            "trib1",
+            Some("m9_next"),
+            5.0,
+            Some("fabdem_d8_terrain_ownership"),
+            2.0,
+        ));
+        // Unresolved separate reach must have distance_to_ocean == None.
+        let mut unres = mk_rain_reach("unres", None, 2.0, Some("unknown"), 3.0);
+        unres.terminal_kind = Some(TerminalKind::Unresolved);
+        reaches.push(unres);
+
+        let idx = wrap_graph(reaches);
+        let m0 = idx.reach_index_by_id("m0").unwrap();
+        let u0 = idx.reach_index_by_id("unres").unwrap();
+        assert!((idx.dist_to_terminal_from_start_m(m0) - 200_000.0).abs() < 1e-6);
+        assert_eq!(idx.dist_to_ocean_from_start_m(m0), Some(200_000.0));
+        // Artificial segment boundary at index 0 is NOT a junction; index 9 IS a junction (10 km).
+        assert!(!idx.is_true_junction_at_end(m0));
+        assert!(idx.is_true_junction_at_end(idx.reach_index_by_id("m8_next").unwrap()));
+        assert_eq!(idx.dist_to_next_junction_from_start_m(m0), Some(10_000.0));
+        assert_eq!(idx.dist_to_ocean_from_start_m(u0), None);
     }
 }
