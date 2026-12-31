@@ -32,13 +32,14 @@ pub mod terrain;
 pub mod watershed_catalog;
 
 pub use basin_flow_graph::{
-    BASIN_FLOW_GRAPH_SCHEMA_VERSION, BasinExtractionInput, BasinFlowBasin, BasinFlowGauge,
-    BasinFlowGraph, BasinFlowGraphBuildConfig, BasinFlowIndex, BasinFlowReach, BasinSnapResult,
-    CatchmentRainCsrFile, CatchmentRainOperator, CoverageBbox, CsrRainEvaluation,
+    AtlasTerrainManifest, BASIN_FLOW_GRAPH_SCHEMA_VERSION, BasinExtractionInput, BasinFlowBasin,
+    BasinFlowGauge, BasinFlowGraph, BasinFlowGraphBuildConfig, BasinFlowIndex, BasinFlowReach,
+    BasinSnapResult, CatchmentRainCsrFile, CatchmentRainOperator, CoverageBbox, CsrRainEvaluation,
     DEFAULT_TIDAL_ELEV_THRESHOLD_M, DEFAULT_TILE_DEG, DownstreamChainNode, DownstreamTraceResult,
-    GridGeoTransform, HydraulicTravelWindow, NEAR_DIVIDE_THRESHOLD_KM, TerminalKind,
+    DrainageDestination, GraphTerminal, GridGeoTransform, HydraulicBoundary, HydraulicTravelWindow,
+    ManifestDigestEntry, NEAR_DIVIDE_THRESHOLD_KM, RainEncoding, RainGridSpec, TerminalKind,
     TerrainCoverage, TileReachEntry, UpstreamRainAggregation, WeatherGridSpec,
-    build_basin_flow_graph,
+    build_basin_flow_graph, decode_rain_u8, encode_rain_u8,
 };
 pub use capabilities::{all_component_capabilities, check_surface_admission, surface_capabilities};
 pub use codec::{decode_snapshot, encode_snapshot, package_from_bytes};

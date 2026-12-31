@@ -3356,6 +3356,10 @@ fn tool_get_system_status(state: &ApiState) -> Result<Value, String> {
         obj.insert("issued_utc".to_owned(), json!(g.generated_utc));
         obj.insert("dem_source".to_owned(), json!(g.dem_source));
         obj.insert("dem_resolution_m".to_owned(), json!(g.dem_resolution_m));
+        obj.insert("graph_revision".to_owned(), json!(g.graph_revision));
+        obj.insert("terrain_revision".to_owned(), json!(g.terrain_revision));
+        obj.insert("atlas_revision".to_owned(), json!(g.atlas_revision));
+        obj.insert("manifest_sha256".to_owned(), json!(g.manifest_sha256));
         obj.insert(
             "coverage_bbox".to_owned(),
             json!([
@@ -3392,7 +3396,57 @@ fn tool_get_system_status(state: &ApiState) -> Result<Value, String> {
         m.insert("note".to_owned(), json!(note));
     }
 
+    let manifest_loaded = state
+        .context_dir
+        .as_deref()
+        .and_then(|d| state.terrain_manifest_cache.load(d));
+    let manifest_sub = if let Some(ref mf) = manifest_loaded {
+        let m = &mf.data;
+        let mut obj = Map::new();
+        obj.insert("id".to_owned(), json!("terrain_manifest"));
+        obj.insert("category".to_owned(), json!("provenance"));
+        obj.insert("version".to_owned(), json!(m.schema_version));
+        obj.insert("status".to_owned(), json!("active"));
+        obj.insert("manifest_sha256".to_owned(), json!(m.manifest_sha256));
+        obj.insert("graph_revision".to_owned(), json!(m.graph_revision));
+        obj.insert("terrain_revision".to_owned(), json!(m.terrain_revision));
+        obj.insert("atlas_revision".to_owned(), json!(m.atlas_revision));
+        obj.insert(
+            "has_atlas_query_index".to_owned(),
+            json!(m.atlas_query_index.is_some() || m.artifacts.contains_key("atlas_query_index")),
+        );
+        obj.insert(
+            "has_reach_solver_crosswalk".to_owned(),
+            json!(
+                m.reach_solver_crosswalk.is_some()
+                    || m.artifacts.contains_key("reach_solver_crosswalk")
+            ),
+        );
+        obj.insert(
+            "has_solver_spec".to_owned(),
+            json!(m.solver_spec.is_some() || m.artifacts.contains_key("solver_spec")),
+        );
+        obj.insert(
+            "artifact_count".to_owned(),
+            json!(m.artifacts.len()),
+        );
+        Value::Object(obj)
+    } else {
+        make_sub(
+            "terrain_manifest",
+            "provenance",
+            "unavailable",
+            "Optional content-digest manifest (atlas-terrain-manifest.json) not loaded.",
+            None,
+            None,
+            None,
+            "unavailable",
+            false,
+        )
+    };
+
     let subsystems = vec![
+        manifest_sub,
         make_sub(
             "radar_nowcast",
             "precipitation",
@@ -5828,8 +5882,14 @@ fn sample_radar_frame_bilinear(
         + read(r0, c1) * tx * (1.0 - ty)
         + read(r1, c0) * (1.0 - tx) * ty
         + read(r1, c1) * tx * ty;
-    let f = b / 255.0;
-    Some(f * f * max_mm)
+    let b_u8 = b.round().clamp(0.0, 255.0) as u8;
+    // Canonical sqrt_u8 decoder when interpolated value is exact integer; preserve bilinear float otherwise.
+    if (b - f64::from(b_u8)).abs() < 1e-9 {
+        Some(arus_hydraulics::decode_rain_u8(b_u8, max_mm))
+    } else {
+        let f = b / 255.0;
+        Some(f * f * max_mm)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5968,9 +6028,8 @@ fn sample_upstream_catchment_rain(
                             let ch = fr.channels;
                             for cidx in 0..n_cells {
                                 let base = cidx * ch;
-                                let b = f64::from(*fr.rgba.get(base).unwrap_or(&0));
-                                let f = b / 255.0;
-                                acc[cidx] += f * f * max_mm * hr_scale;
+                                let b = *fr.rgba.get(base).unwrap_or(&0);
+                                acc[cidx] += arus_hydraulics::decode_rain_u8(b, max_mm) * hr_scale;
                                 hits[cidx] += 1;
                             }
                         }
@@ -6687,6 +6746,14 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
     let terminal_confidence = start_idx_opt
         .and_then(|i| bfg_loaded.data.terminal_confidence_for_reach(i))
         .map(str::to_owned);
+    let graph_terminal = start_idx_opt.and_then(|i| bfg_loaded.data.graph_terminal_for_reach(i));
+    let drainage_destination =
+        start_idx_opt.and_then(|i| bfg_loaded.data.drainage_destination_for_reach(i));
+    let hydraulic_boundary =
+        start_idx_opt.and_then(|i| bfg_loaded.data.hydraulic_boundary_for_reach(i));
+    let terminal_evidence = start_idx_opt
+        .and_then(|i| bfg_loaded.data.terminal_evidence_for_reach(i))
+        .map(str::to_owned);
     let start_reach_opt = start_idx_opt.map(|i| &graph.reaches[i]);
     let ownership_status = start_reach_opt.and_then(|r| r.ownership_status);
     let ownership_method = start_reach_opt.and_then(|r| r.ownership_method.as_deref());
@@ -6766,6 +6833,13 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
     snap_obj.insert("reach_name".to_owned(), json!(trace.snap.reach_name));
     snap_obj.insert("terminal_kind".to_owned(), json!(terminal_kind));
     snap_obj.insert("terminal_confidence".to_owned(), json!(terminal_confidence));
+    snap_obj.insert("graph_terminal".to_owned(), json!(graph_terminal));
+    snap_obj.insert(
+        "drainage_destination".to_owned(),
+        json!(drainage_destination),
+    );
+    snap_obj.insert("hydraulic_boundary".to_owned(), json!(hydraulic_boundary));
+    snap_obj.insert("terminal_evidence".to_owned(), json!(terminal_evidence));
     snap_obj.insert("ownership_status".to_owned(), json!(ownership_status));
     snap_obj.insert("ownership_method".to_owned(), json!(ownership_method));
     snap_obj.insert("graph_revision".to_owned(), json!(graph.graph_revision));
@@ -9153,6 +9227,10 @@ mod tests {
                     downstream_reach_id: None,
                     terminal_kind: None,
                     terminal_confidence: None,
+                    graph_terminal: None,
+                    drainage_destination: None,
+                    hydraulic_boundary: None,
+                    terminal_evidence: None,
                     ownership_status: None,
                     ownership_method: None,
                     terrain_resolution_m: None,
@@ -9184,6 +9262,10 @@ mod tests {
                     downstream_reach_id: None,
                     terminal_kind: None,
                     terminal_confidence: None,
+                    graph_terminal: None,
+                    drainage_destination: None,
+                    hydraulic_boundary: None,
+                    terminal_evidence: None,
                     ownership_status: None,
                     ownership_method: None,
                     terrain_resolution_m: None,
@@ -9319,6 +9401,10 @@ mod tests {
                 downstream_reach_id: Some("atlas:3010".into()),
                 terminal_kind: None,
                 terminal_confidence: None,
+                graph_terminal: None,
+                drainage_destination: None,
+                hydraulic_boundary: None,
+                terminal_evidence: None,
                 ownership_status: None,
                 ownership_method: None,
                 terrain_resolution_m: None,
@@ -9349,6 +9435,10 @@ mod tests {
                 downstream_reach_id: None,
                 terminal_kind: Some(arus_hydraulics::TerminalKind::OceanOutlet),
                 terminal_confidence: None,
+                graph_terminal: None,
+                drainage_destination: None,
+                hydraulic_boundary: None,
+                terminal_evidence: None,
                 ownership_status: None,
                 ownership_method: None,
                 terrain_resolution_m: None,
@@ -9456,6 +9546,10 @@ mod tests {
                 downstream_reach_id: None,
                 terminal_kind: Some(arus_hydraulics::TerminalKind::Unresolved),
                 terminal_confidence: None,
+                graph_terminal: None,
+                drainage_destination: None,
+                hydraulic_boundary: None,
+                terminal_evidence: None,
                 ownership_status: None,
                 ownership_method: None,
                 terrain_resolution_m: None,
@@ -9545,6 +9639,10 @@ mod tests {
                 downstream_reach_id: ds.map(str::to_owned),
                 terminal_kind: tk,
                 terminal_confidence: None,
+                graph_terminal: None,
+                drainage_destination: None,
+                hydraulic_boundary: None,
+                terminal_evidence: None,
                 ownership_status: None,
                 ownership_method: None,
                 terrain_resolution_m: None,
@@ -9699,6 +9797,10 @@ mod tests {
                 downstream_reach_id: ds,
                 terminal_kind: tk,
                 terminal_confidence: None,
+                graph_terminal: None,
+                drainage_destination: None,
+                hydraulic_boundary: None,
+                terminal_evidence: None,
                 ownership_status: None,
                 ownership_method: None,
                 terrain_resolution_m: None,
@@ -9841,6 +9943,10 @@ mod tests {
                 } else {
                     None
                 },
+                graph_terminal: None,
+                drainage_destination: None,
+                hydraulic_boundary: None,
+                terminal_evidence: None,
                 ownership_status: None,
                 ownership_method: None,
                 terrain_resolution_m: None,
@@ -10052,6 +10158,10 @@ mod tests {
                 downstream_reach_id: None,
                 terminal_kind: Some(arus_hydraulics::TerminalKind::OceanOutlet),
                 terminal_confidence: None,
+                graph_terminal: None,
+                drainage_destination: None,
+                hydraulic_boundary: None,
+                terminal_evidence: None,
                 ownership_status: None,
                 ownership_method: None,
                 terrain_resolution_m: None,

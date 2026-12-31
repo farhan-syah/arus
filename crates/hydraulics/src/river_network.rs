@@ -281,6 +281,137 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+/// Output of [`ReachSolverOperator::map_reach_discharges_to_cells`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MappedReachDischarges {
+    pub cell_discharges: std::collections::BTreeMap<(usize, usize), f64>,
+    pub unmapped_discharge_m3_per_s: f64,
+    pub unmapped_reaches: Vec<String>,
+}
+
+/// Persistent conservative CSR crosswalk mapping canonical river reaches to solver `(branch, cell)` nodes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReachSolverOperator {
+    pub schema_version: String,
+    #[serde(default)]
+    pub graph_revision: String,
+    #[serde(default)]
+    pub terrain_revision: String,
+    #[serde(default)]
+    pub solver_revision: String,
+    pub reach_ids: Vec<String>,
+    pub row_offsets: Vec<usize>,
+    pub branch_indices: Vec<usize>,
+    pub cell_indices: Vec<usize>,
+    pub weights: Vec<f64>,
+    #[serde(default)]
+    pub unresolved_reach_ids: Vec<String>,
+}
+
+impl ReachSolverOperator {
+    /// Validates CSR shape, non-negative weights, unit row sums, and branch/cell bounds.
+    pub fn validate(&self, branch_cell_counts: &[usize]) -> std::result::Result<(), String> {
+        let n_reaches = self.reach_ids.len();
+        if self.row_offsets.len() != n_reaches + 1 {
+            return Err(format!(
+                "row_offsets len {} != reach_ids len + 1 ({})",
+                self.row_offsets.len(),
+                n_reaches + 1
+            ));
+        }
+        let nnz = self.weights.len();
+        if self.branch_indices.len() != nnz || self.cell_indices.len() != nnz {
+            return Err("crosswalk column array lengths do not match weights".to_owned());
+        }
+        if self.row_offsets[0] != 0 || *self.row_offsets.last().unwrap() != nnz {
+            return Err("invalid row_offsets endpoints".to_owned());
+        }
+        for (r, win) in self.row_offsets.windows(2).enumerate() {
+            if win[1] < win[0] {
+                return Err(format!("non-monotonic row_offsets at row {r}"));
+            }
+            if win[0] == win[1] {
+                continue;
+            }
+            let mut sum_w = 0.0_f64;
+            for k in win[0]..win[1] {
+                let bi = self.branch_indices[k];
+                let ci = self.cell_indices[k];
+                let w = self.weights[k];
+                if bi >= branch_cell_counts.len() || ci >= branch_cell_counts[bi] {
+                    return Err(format!(
+                        "invalid solver node ({bi}, {ci}) on reach '{}'",
+                        self.reach_ids[r]
+                    ));
+                }
+                if !w.is_finite() || w < 0.0 {
+                    return Err(format!(
+                        "invalid weight {w} on reach '{}'",
+                        self.reach_ids[r]
+                    ));
+                }
+                sum_w += w;
+            }
+            if (sum_w - 1.0).abs() > 1e-6 {
+                return Err(format!(
+                    "row weights sum to {sum_w} (!= 1.0) on reach '{}'",
+                    self.reach_ids[r]
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps per-reach discharges exclusively onto their crosswalked solver cells.
+    ///
+    /// Unresolved reaches accumulate explicitly in `unmapped_discharge_m3_per_s` and are
+    /// never redistributed across unrelated branches.
+    pub fn map_reach_discharges_to_cells(
+        &self,
+        reach_discharges: &[(&str, f64)],
+    ) -> MappedReachDischarges {
+        let row_by_id: std::collections::HashMap<&str, usize> = self
+            .reach_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        let mut cell_discharges: std::collections::BTreeMap<(usize, usize), f64> =
+            std::collections::BTreeMap::new();
+        let mut unmapped_q = 0.0_f64;
+        let mut unmapped_reaches = Vec::new();
+
+        for &(rid, q) in reach_discharges {
+            if !q.is_finite() {
+                continue;
+            }
+            let Some(&row) = row_by_id.get(rid) else {
+                unmapped_q += q;
+                unmapped_reaches.push(rid.to_owned());
+                continue;
+            };
+            let s = self.row_offsets[row];
+            let e = self.row_offsets[row + 1];
+            if e <= s {
+                unmapped_q += q;
+                unmapped_reaches.push(rid.to_owned());
+                continue;
+            }
+            for k in s..e {
+                *cell_discharges
+                    .entry((self.branch_indices[k], self.cell_indices[k]))
+                    .or_insert(0.0) += q * self.weights[k];
+            }
+        }
+        unmapped_reaches.sort();
+        MappedReachDischarges {
+            cell_discharges,
+            unmapped_discharge_m3_per_s: unmapped_q,
+            unmapped_reaches,
+        }
+    }
+}
+
 /// Policy governing missing rainfall pixels when compiling CSR lateral branch inflows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3292,5 +3423,50 @@ mod tests {
         let total_vol: f64 = inc.iter().map(|b| b.observed_volume_m3).sum();
         let expected_vol = (100e6 + 10e6) * 0.010;
         assert!((total_vol - expected_vol).abs() < 1e-3);
+    }
+
+    #[test]
+    fn reach_solver_operator_isolates_tributaries_and_tracks_unmapped() {
+        let op = ReachSolverOperator {
+            schema_version: "arus.reach_solver_crosswalk.v1".to_owned(),
+            graph_revision: "g1".to_owned(),
+            terrain_revision: "t1".to_owned(),
+            solver_revision: "s1".to_owned(),
+            reach_ids: vec!["trib_a".to_owned(), "trib_b".to_owned()],
+            row_offsets: vec![0, 1, 2],
+            branch_indices: vec![0, 1],
+            cell_indices: vec![0, 0],
+            weights: vec![1.0, 1.0],
+            unresolved_reach_ids: vec!["orphan".to_owned()],
+        };
+        op.validate(&[2, 2]).expect("valid crosswalk");
+
+        // 100 m³/s on A -> [100, 0]
+        let only_a = op.map_reach_discharges_to_cells(&[("trib_a", 100.0), ("trib_b", 0.0)]);
+        assert_eq!(only_a.cell_discharges.get(&(0, 0)), Some(&100.0));
+        assert_eq!(only_a.cell_discharges.get(&(1, 0)), Some(&0.0));
+        assert_eq!(only_a.unmapped_discharge_m3_per_s, 0.0);
+
+        // 100 m³/s on B -> [0, 100]
+        let only_b = op.map_reach_discharges_to_cells(&[("trib_a", 0.0), ("trib_b", 100.0)]);
+        assert_eq!(only_b.cell_discharges.get(&(0, 0)), Some(&0.0));
+        assert_eq!(only_b.cell_discharges.get(&(1, 0)), Some(&100.0));
+
+        // Order invariance + explicit unmapped discharge accounting (never smeared basin-wide).
+        let fwd = op.map_reach_discharges_to_cells(&[
+            ("trib_a", 25.0),
+            ("trib_b", 75.0),
+            ("orphan", 12.5),
+        ]);
+        let rev = op.map_reach_discharges_to_cells(&[
+            ("orphan", 12.5),
+            ("trib_b", 75.0),
+            ("trib_a", 25.0),
+        ]);
+        assert_eq!(fwd, rev);
+        assert_eq!(fwd.cell_discharges.get(&(0, 0)), Some(&25.0));
+        assert_eq!(fwd.cell_discharges.get(&(1, 0)), Some(&75.0));
+        assert_eq!(fwd.unmapped_discharge_m3_per_s, 12.5);
+        assert_eq!(fwd.unmapped_reaches, vec!["orphan".to_owned()]);
     }
 }

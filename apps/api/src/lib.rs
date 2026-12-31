@@ -20,7 +20,7 @@ use arus_api_types::{
 use arus_assets::Archive;
 use arus_geo::TerrainGrid;
 use arus_hydraulics::{
-    BasinFlowGraph, BasinFlowIndex, CatchmentRainCsrFile, ExecutionPlanner, ExtractedRiverNetwork,
+    AtlasTerrainManifest, BasinFlowGraph, BasinFlowIndex, CatchmentRainCsrFile, ExecutionPlanner, ExtractedRiverNetwork,
     HydraulicGeometryConfig, RiverNetworkReport, RiverNetworkSpec, extract_river_network,
     run_river_network_cancellable,
 };
@@ -344,6 +344,48 @@ impl BasinFlowCache {
     }
 }
 
+/// Mtime-checked in-memory cache for `atlas-terrain-manifest.json`.
+#[derive(Debug, Default)]
+pub(crate) struct AtlasTerrainManifestCache {
+    inner: Mutex<Option<(PathBuf, u64, u32, Arc<LoadedFile<AtlasTerrainManifest>>)>>,
+}
+
+impl AtlasTerrainManifestCache {
+    pub(crate) fn load(
+        &self,
+        dir: &std::path::Path,
+    ) -> Option<Arc<LoadedFile<AtlasTerrainManifest>>> {
+        let path = resolve_data_file(dir, "atlas-terrain-manifest.json")?;
+        let (mtime_utc, mtime_epoch_s, (ms, mns)) = file_mtime_info(&path);
+        {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((ref p, s, ns, ref cached)) = *guard
+                && p == &path
+                && s == ms
+                && ns == mns
+            {
+                return Some(Arc::clone(cached));
+            }
+        }
+        let raw = std::fs::read(&path).ok()?;
+        let manifest: AtlasTerrainManifest = serde_json::from_slice(&raw).ok()?;
+        let loaded = Arc::new(LoadedFile {
+            data: manifest,
+            mtime_utc,
+            mtime_epoch_s,
+        });
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((path, ms, mns, Arc::clone(&loaded)));
+        Some(loaded)
+    }
+}
+
 /// Mtime-checked in-memory cache for `catchment-rain-weights.csr.json`.
 #[derive(Debug, Default)]
 pub(crate) struct CatchmentRainCsrCache {
@@ -566,6 +608,7 @@ pub struct ApiState {
     pub(crate) basin_grid_cache: Arc<BasinGridCache>,
     pub(crate) basin_flow_cache: Arc<BasinFlowCache>,
     pub(crate) catchment_rain_csr_cache: Arc<CatchmentRainCsrCache>,
+    pub(crate) terrain_manifest_cache: Arc<AtlasTerrainManifestCache>,
     pub(crate) mcp_limiter: Arc<mcp::McpRateLimiter>,
     telemetry_limiter: Arc<TelemetryRateLimiter>,
     telemetry_write_lock: Arc<Mutex<()>>,
@@ -590,6 +633,7 @@ impl ApiState {
             basin_grid_cache: Arc::new(BasinGridCache::new(BASIN_GRID_CACHE_MAX_BYTES)),
             basin_flow_cache: Arc::new(BasinFlowCache::default()),
             catchment_rain_csr_cache: Arc::new(CatchmentRainCsrCache::default()),
+            terrain_manifest_cache: Arc::new(AtlasTerrainManifestCache::default()),
             mcp_limiter: Arc::new(mcp::McpRateLimiter::from_env()),
             telemetry_limiter: Arc::new(TelemetryRateLimiter::new(
                 TELEMETRY_MAX_REQUESTS_PER_WINDOW,
@@ -2034,6 +2078,18 @@ struct AtlasHydroFeatureEntry {
     reach_id: Option<serde_json::Value>,
     river_name: Option<String>,
     width_m: Option<f64>,
+    provenance: String,
+}
+
+fn provenance_rank(prov: &str) -> u8 {
+    let p = prov.to_ascii_lowercase();
+    if p.contains("measured") {
+        0
+    } else if p.contains("derived") || p.contains("prior") {
+        1
+    } else {
+        2
+    }
 }
 
 struct CachedAtlasHydroIndex {
@@ -2277,6 +2333,11 @@ fn build_atlas_hydro_index(
             width_m: props
                 .and_then(|p| p.get("width_m"))
                 .and_then(|v| v.as_f64()),
+            provenance: props
+                .and_then(|p| p.get("provenance"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned(),
         });
 
         let (gx0, gy0) = atlas_cell_key(min_lon, min_lat);
@@ -2304,7 +2365,10 @@ fn query_atlas_index(
     lon: f64,
 ) -> serde_json::Value {
     let (cgx, cgy) = atlas_cell_key(lon, lat);
-    let mut best_corridor: Option<(&AtlasHydroFeatureEntry, f64)> = None;
+    let mut best_corridor: Option<(
+        (f64, f64, u8, f64, String),
+        &AtlasHydroFeatureEntry,
+    )> = None;
     let mut best_line: Option<(&AtlasHydroFeatureEntry, f64)> = None;
     let mut seen = std::collections::HashSet::new();
 
@@ -2332,8 +2396,39 @@ fn query_atlas_index(
                             .windows(2)
                             .map(|seg| point_to_segment_dist_m(lon, lat, seg[0], seg[1]))
                             .fold(f64::INFINITY, f64::min);
-                        if best_corridor.is_none() {
-                            best_corridor = Some((entry, d_edge));
+                        let cl_dist = reach_key(&entry.reach_id)
+                            .and_then(|rk| idx.lines_by_reach.get(&rk))
+                            .map(|line_idxs| {
+                                line_idxs
+                                    .iter()
+                                    .flat_map(|&li| idx.entries[li].line.windows(2))
+                                    .map(|seg| point_to_segment_dist_m(lon, lat, seg[0], seg[1]))
+                                    .fold(f64::INFINITY, f64::min)
+                            })
+                            .unwrap_or(f64::INFINITY);
+                        let rk_str = reach_key(&entry.reach_id).unwrap_or_default();
+                        let width_neg = -entry.width_m.unwrap_or(0.0);
+                        let rank = (
+                            cl_dist,
+                            d_edge,
+                            provenance_rank(&entry.provenance),
+                            width_neg,
+                            rk_str,
+                        );
+                        let is_better = match &best_corridor {
+                            None => true,
+                            Some((cur, _)) => {
+                                rank.0
+                                    .total_cmp(&cur.0)
+                                    .then_with(|| rank.1.total_cmp(&cur.1))
+                                    .then_with(|| rank.2.cmp(&cur.2))
+                                    .then_with(|| rank.3.total_cmp(&cur.3))
+                                    .then_with(|| rank.4.cmp(&cur.4))
+                                    .is_lt()
+                            }
+                        };
+                        if is_better {
+                            best_corridor = Some((rank, entry));
                         }
                     }
                 } else {
@@ -2355,7 +2450,7 @@ fn query_atlas_index(
         }
     }
 
-    if let Some((c, _)) = best_corridor {
+    if let Some((_, c)) = best_corridor {
         // Project specifically onto centerlines belonging to the containing reach.
         // Never substitute a neighbor reach's distance or a synthetic 0.0 when absent.
         let proj = reach_key(&c.reach_id)
@@ -5817,6 +5912,71 @@ mod job_queue_tests {
             serde_json::from_slice(&body).map_err(|e| e.to_string())?;
         assert_eq!(val["found"], true);
         assert_eq!(val["reach_id"], 1671);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_corridor_selection_is_order_invariant() -> Result<(), String> {
+        let f_a_poly = serde_json::json!({
+            "type": "Feature",
+            "properties": {
+                "feature_type": "corridor", "reach_id": 10, "river_id": "r:a",
+                "river_name": "River A", "width_m": 100.0, "provenance": "prior"
+            },
+            "geometry": { "type": "Polygon", "coordinates": [[
+                [10.0, 1.0], [10.1, 1.0], [10.1, 1.1], [10.0, 1.1], [10.0, 1.0]
+            ]]}
+        });
+        let f_a_line = serde_json::json!({
+            "type": "Feature",
+            "properties": {
+                "feature_type": "centerline", "reach_id": 10, "river_id": "r:a",
+                "river_name": "River A", "width_m": 100.0, "provenance": "prior"
+            },
+            "geometry": { "type": "LineString", "coordinates": [[10.0, 1.04], [10.1, 1.04]] }
+        });
+        let f_b_poly = serde_json::json!({
+            "type": "Feature",
+            "properties": {
+                "feature_type": "corridor", "reach_id": 20, "river_id": "r:b",
+                "river_name": "River B", "width_m": 150.0, "provenance": "measured"
+            },
+            "geometry": { "type": "Polygon", "coordinates": [[
+                [10.0, 1.0], [10.1, 1.0], [10.1, 1.1], [10.0, 1.1], [10.0, 1.0]
+            ]]}
+        });
+        let f_b_line = serde_json::json!({
+            "type": "Feature",
+            "properties": {
+                "feature_type": "centerline", "reach_id": 20, "river_id": "r:b",
+                "river_name": "River B", "width_m": 150.0, "provenance": "measured"
+            },
+            "geometry": { "type": "LineString", "coordinates": [[10.0, 1.05], [10.1, 1.05]] }
+        });
+
+        let orders = [
+            vec![&f_a_poly, &f_a_line, &f_b_poly, &f_b_line],
+            vec![&f_b_poly, &f_b_line, &f_a_poly, &f_a_line],
+            vec![&f_b_line, &f_a_poly, &f_b_poly, &f_a_line],
+            vec![&f_a_line, &f_b_line, &f_b_poly, &f_a_poly],
+        ];
+        let mut results = Vec::new();
+        for ord in orders {
+            let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let p = dir.path().join("idx.geojson");
+            let gj = serde_json::json!({ "type": "FeatureCollection", "features": ord });
+            std::fs::write(&p, serde_json::to_string(&gj).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            let meta = std::fs::metadata(&p).map_err(|e| e.to_string())?;
+            let idx = build_atlas_hydro_index(p, meta.modified().unwrap(), meta.len()).unwrap();
+            let q = query_atlas_index(&idx, 1.049, 10.05);
+            results.push((q["reach_id"].clone(), q["distance_m"].clone()));
+        }
+        // Closer centerline (reach 20 at 1.05) wins regardless of feature order.
+        for r in &results {
+            assert_eq!(r.0, 20);
+            assert_eq!(r.1, results[0].1);
+        }
         Ok(())
     }
 }

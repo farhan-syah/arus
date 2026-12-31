@@ -122,6 +122,107 @@ pub enum TerminalKind {
     Unresolved,
 }
 
+/// Canonical rainfall raster encoding specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RainEncoding {
+    LinearF32,
+    LinearU16,
+    SqrtU8,
+}
+
+/// Producer/consumer contract for decoding encoded precipitation raster pixels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RainGridSpec {
+    pub encoding: RainEncoding,
+    pub scale: f64,
+    #[serde(default)]
+    pub offset: f64,
+    pub interval_s: u32,
+    #[serde(default)]
+    pub nodata: Option<f64>,
+}
+
+/// Decodes a canonical `sqrt_u8` rainfall pixel (`0..=255`) into `mm/hr`.
+#[inline]
+pub fn decode_rain_u8(encoded: u8, max_mm_hr: f64) -> f64 {
+    let f = f64::from(encoded) / 255.0;
+    f * f * max_mm_hr
+}
+
+/// Encodes a rainfall rate (`mm/hr`) into a canonical `sqrt_u8` pixel (`0..=255`).
+#[inline]
+pub fn encode_rain_u8(mm_hr: f64, max_mm_hr: f64) -> u8 {
+    if !mm_hr.is_finite() || !max_mm_hr.is_finite() || max_mm_hr <= 0.0 || mm_hr <= 0.0 {
+        return 0;
+    }
+    ((mm_hr / max_mm_hr).clamp(0.0, 1.0).sqrt() * 255.0).round() as u8
+}
+
+/// Structural graph termination state independent of downstream physical destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphTerminal {
+    OceanMouth,
+    Lake,
+    Reservoir,
+    ExternalDomain,
+    Disconnected,
+    Unresolved,
+}
+
+/// Physical destination of drainage from a reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrainageDestination {
+    Ocean,
+    InlandWater,
+    Endorheic,
+    ExternalDomain,
+    Unknown,
+}
+
+/// Downstream hydraulic boundary condition type assigned to a solver reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HydraulicBoundary {
+    TidalStage,
+    PrescribedStage,
+    NormalDepth,
+    CoupledReach,
+    Storage,
+    Unresolved,
+}
+
+/// Content digest entry inside [`AtlasTerrainManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestDigestEntry {
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+/// Content-digest manifest binding atlas, terrain, graph, CSR, and solver artifacts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AtlasTerrainManifest {
+    pub schema_version: String,
+    pub manifest_sha256: String,
+    pub graph_revision: String,
+    pub terrain_revision: String,
+    pub atlas_revision: String,
+    #[serde(default)]
+    pub inputs: HashMap<String, ManifestDigestEntry>,
+    #[serde(default)]
+    pub artifacts: HashMap<String, ManifestDigestEntry>,
+    #[serde(default)]
+    pub atlas_query_index: Option<ManifestDigestEntry>,
+    #[serde(default)]
+    pub reach_solver_crosswalk: Option<ManifestDigestEntry>,
+    #[serde(default)]
+    pub solver_spec: Option<ManifestDigestEntry>,
+    #[serde(default)]
+    pub terrain_inputs: HashMap<String, ManifestDigestEntry>,
+}
+
 /// Explicit terrain ownership completeness classification for a reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,6 +251,14 @@ pub struct BasinFlowReach {
     pub terminal_kind: Option<TerminalKind>,
     #[serde(default)]
     pub terminal_confidence: Option<String>,
+    #[serde(default)]
+    pub graph_terminal: Option<GraphTerminal>,
+    #[serde(default)]
+    pub drainage_destination: Option<DrainageDestination>,
+    #[serde(default)]
+    pub hydraulic_boundary: Option<HydraulicBoundary>,
+    #[serde(default)]
+    pub terminal_evidence: Option<String>,
     #[serde(default)]
     pub ownership_status: Option<TerrainCoverage>,
     #[serde(default)]
@@ -498,6 +607,10 @@ pub fn build_basin_flow_graph(
                 downstream_reach_id,
                 terminal_kind: None,
                 terminal_confidence: None,
+                graph_terminal: None,
+                drainage_destination: None,
+                hydraulic_boundary: None,
+                terminal_evidence: None,
                 ownership_status: None,
                 ownership_method: None,
                 terrain_resolution_m: None,
@@ -1181,6 +1294,10 @@ pub struct BasinFlowIndex {
     dist_to_next_junction_from_start_m: Vec<Option<f64>>,
     terminal_kind_by_reach: Vec<Option<TerminalKind>>,
     terminal_confidence_by_reach: Vec<Option<String>>,
+    graph_terminal_by_reach: Vec<Option<GraphTerminal>>,
+    drainage_destination_by_reach: Vec<Option<DrainageDestination>>,
+    hydraulic_boundary_by_reach: Vec<Option<HydraulicBoundary>>,
+    terminal_evidence_by_reach: Vec<Option<String>>,
 }
 
 impl BasinFlowIndex {
@@ -1268,15 +1385,30 @@ impl BasinFlowIndex {
         let mut dist_to_next_junction_from_start_m: Vec<Option<f64>> = vec![None; n];
         let mut terminal_kind_by_reach: Vec<Option<TerminalKind>> = vec![None; n];
         let mut terminal_confidence_by_reach: Vec<Option<String>> = vec![None; n];
+        let mut graph_terminal_by_reach: Vec<Option<GraphTerminal>> = vec![None; n];
+        let mut drainage_destination_by_reach: Vec<Option<DrainageDestination>> = vec![None; n];
+        let mut hydraulic_boundary_by_reach: Vec<Option<HydraulicBoundary>> = vec![None; n];
+        let mut terminal_evidence_by_reach: Vec<Option<String>> = vec![None; n];
         let mut visited = vec![false; n];
         let mut queue = VecDeque::new();
         for i in 0..n {
             if ds_idx[i].is_none() {
+                let r = &graph.reaches[i];
                 visited[i] = true;
                 dist_to_terminal_from_start_m[i] = reach_len_m[i];
-                terminal_kind_by_reach[i] = graph.reaches[i].terminal_kind;
-                terminal_confidence_by_reach[i] = graph.reaches[i].terminal_confidence.clone();
-                if graph.reaches[i].terminal_kind == Some(TerminalKind::OceanOutlet) {
+                terminal_kind_by_reach[i] = r.terminal_kind;
+                terminal_confidence_by_reach[i] = r.terminal_confidence.clone();
+                graph_terminal_by_reach[i] = r.graph_terminal;
+                drainage_destination_by_reach[i] = r.drainage_destination;
+                // Safety invariant: disconnected inland terminal NEVER receives tidal_stage.
+                hydraulic_boundary_by_reach[i] = match (r.graph_terminal, r.hydraulic_boundary) {
+                    (Some(GraphTerminal::Disconnected), Some(HydraulicBoundary::TidalStage)) => {
+                        Some(HydraulicBoundary::Unresolved)
+                    }
+                    (_, hb) => hb,
+                };
+                terminal_evidence_by_reach[i] = r.terminal_evidence.clone();
+                if r.terminal_kind == Some(TerminalKind::OceanOutlet) {
                     dist_to_ocean_from_start_m[i] = Some(reach_len_m[i]);
                 }
                 dist_to_next_junction_from_start_m[i] = None;
@@ -1295,6 +1427,10 @@ impl BasinFlowIndex {
                     dist_to_ocean_from_start_m[d].map(|od| reach_len_m[u] + od);
                 terminal_kind_by_reach[u] = terminal_kind_by_reach[d];
                 terminal_confidence_by_reach[u] = terminal_confidence_by_reach[d].clone();
+                graph_terminal_by_reach[u] = graph_terminal_by_reach[d];
+                drainage_destination_by_reach[u] = drainage_destination_by_reach[d];
+                hydraulic_boundary_by_reach[u] = hydraulic_boundary_by_reach[d];
+                terminal_evidence_by_reach[u] = terminal_evidence_by_reach[d].clone();
                 dist_to_next_junction_from_start_m[u] = if is_true_junction_at_end[u] {
                     Some(reach_len_m[u])
                 } else {
@@ -1317,6 +1453,10 @@ impl BasinFlowIndex {
             dist_to_next_junction_from_start_m,
             terminal_kind_by_reach,
             terminal_confidence_by_reach,
+            graph_terminal_by_reach,
+            drainage_destination_by_reach,
+            hydraulic_boundary_by_reach,
+            terminal_evidence_by_reach,
         }
     }
 
@@ -1371,6 +1511,27 @@ impl BasinFlowIndex {
     /// Precomputed `max_nodes`-invariant terminal confidence for reach `idx`.
     pub fn terminal_confidence_for_reach(&self, idx: usize) -> Option<&str> {
         self.terminal_confidence_by_reach
+            .get(idx)
+            .and_then(|o| o.as_deref())
+    }
+
+    pub fn graph_terminal_for_reach(&self, idx: usize) -> Option<GraphTerminal> {
+        self.graph_terminal_by_reach.get(idx).copied().flatten()
+    }
+
+    pub fn drainage_destination_for_reach(&self, idx: usize) -> Option<DrainageDestination> {
+        self.drainage_destination_by_reach
+            .get(idx)
+            .copied()
+            .flatten()
+    }
+
+    pub fn hydraulic_boundary_for_reach(&self, idx: usize) -> Option<HydraulicBoundary> {
+        self.hydraulic_boundary_by_reach.get(idx).copied().flatten()
+    }
+
+    pub fn terminal_evidence_for_reach(&self, idx: usize) -> Option<&str> {
+        self.terminal_evidence_by_reach
             .get(idx)
             .and_then(|o| o.as_deref())
     }
@@ -2092,6 +2253,10 @@ mod tests {
                 downstream_reach_id: ds,
                 terminal_kind: tk,
                 terminal_confidence: None,
+                graph_terminal: None,
+                drainage_destination: None,
+                hydraulic_boundary: None,
+                terminal_evidence: None,
                 ownership_status: None,
                 ownership_method: None,
                 terrain_resolution_m: None,
@@ -2225,6 +2390,10 @@ mod tests {
             downstream_reach_id: ds.map(str::to_owned),
             terminal_kind: None,
             terminal_confidence: None,
+            graph_terminal: None,
+            drainage_destination: None,
+            hydraulic_boundary: None,
+            terminal_evidence: None,
             ownership_status: None,
             ownership_method: None,
             terrain_resolution_m: None,
@@ -2426,6 +2595,10 @@ mod tests {
                 } else {
                     None
                 },
+                graph_terminal: None,
+                drainage_destination: None,
+                hydraulic_boundary: None,
+                terminal_evidence: None,
                 ownership_status: Some(TerrainCoverage::Complete),
                 ownership_method: Some("fabdem_d8".to_owned()),
                 terrain_resolution_m: Some(120),
@@ -2472,5 +2645,38 @@ mod tests {
         assert!(idx.is_true_junction_at_end(idx.reach_index_by_id("m8_next").unwrap()));
         assert_eq!(idx.dist_to_next_junction_from_start_m(m0), Some(10_000.0));
         assert_eq!(idx.dist_to_ocean_from_start_m(u0), None);
+    }
+
+    #[test]
+    fn sqrt_u8_rain_encoding_roundtrips_all_256_values() {
+        let max_mm_hr = 80.0;
+        for b in 0u8..=255u8 {
+            let mm = decode_rain_u8(b, max_mm_hr);
+            let expected = ((b as f64) / 255.0).powi(2) * max_mm_hr;
+            assert!((mm - expected).abs() < 1e-12);
+            assert_eq!(encode_rain_u8(mm, max_mm_hr), b);
+        }
+    }
+
+    #[test]
+    fn disconnected_inland_reach_never_gets_tidal_stage_boundary() {
+        let mut r = mk_rain_reach("inland_disc", None, 2.0, Some("fabdem_d8"), 2.0);
+        r.graph_terminal = Some(GraphTerminal::Disconnected);
+        r.drainage_destination = Some(DrainageDestination::Ocean);
+        r.hydraulic_boundary = Some(HydraulicBoundary::TidalStage);
+        let idx = wrap_graph(vec![r]);
+        let i = idx.reach_index_by_id("inland_disc").unwrap();
+        assert_eq!(
+            idx.graph_terminal_for_reach(i),
+            Some(GraphTerminal::Disconnected)
+        );
+        assert_eq!(
+            idx.drainage_destination_for_reach(i),
+            Some(DrainageDestination::Ocean)
+        );
+        assert_eq!(
+            idx.hydraulic_boundary_for_reach(i),
+            Some(HydraulicBoundary::Unresolved)
+        );
     }
 }
