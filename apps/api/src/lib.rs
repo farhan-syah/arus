@@ -627,6 +627,10 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/atlas/hydro.pmtiles",
             get(serve_atlas_hydro_pmtiles).head(serve_atlas_hydro_pmtiles),
         )
+        .route(
+            "/api/v1/atlas/catchments.pmtiles",
+            get(serve_atlas_catchments_pmtiles).head(serve_atlas_catchments_pmtiles),
+        )
         .route("/api/v1/atlas/query", get(get_atlas_query))
         .route("/api/v1/live/basins", get(list_live_basins))
         .route("/api/v1/live/shelters", get(get_live_shelters))
@@ -2031,6 +2035,68 @@ fn point_in_f64_ring(lon: f64, lat: f64, ring: &[[f64; 2]]) -> bool {
     inside
 }
 
+/// Projects `(lon, lat)` onto a polyline in local metric coordinates.
+/// Returns `(distance_m, chainage_m, total_length_m, bank_side)` where `bank_side` is
+/// `"left"`, `"right"`, or `"centerline"` relative to the downstream tangent `a -> b`.
+fn project_point_onto_polyline_m(
+    lon: f64,
+    lat: f64,
+    line: &[[f64; 2]],
+) -> Option<(f64, f64, f64, &'static str)> {
+    if line.len() < 2 {
+        return None;
+    }
+    let cos_lat = lat.to_radians().cos().max(0.05);
+    let m_per_deg_lat = 111_320.0_f64;
+    let m_per_deg_lon = 111_320.0_f64 * cos_lat;
+
+    let mut cum_len = 0.0_f64;
+    let mut best_dist = f64::INFINITY;
+    let mut best_chainage = 0.0_f64;
+    let mut best_bank = "centerline";
+
+    for seg in line.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        let ax = (a[0] - lon) * m_per_deg_lon;
+        let ay = (a[1] - lat) * m_per_deg_lat;
+        let bx = (b[0] - lon) * m_per_deg_lon;
+        let by = (b[1] - lat) * m_per_deg_lat;
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len_sq = dx * dx + dy * dy;
+        let seg_len = len_sq.sqrt();
+        let t = if len_sq > 1e-12 {
+            (-(ax * dx + ay * dy) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let px = ax + t * dx;
+        let py = ay + t * dy;
+        let dist = px.hypot(py);
+        if dist < best_dist {
+            best_dist = dist;
+            best_chainage = cum_len + t * seg_len;
+            // Point relative to `a` is `(-ax, -ay)`. Cross `(b - a) × (p - a)`.
+            let cross = dx * (-ay) - dy * (-ax);
+            best_bank = if dist < 1e-3 || cross.abs() < 1e-6 {
+                "centerline"
+            } else if cross > 0.0 {
+                "left"
+            } else {
+                "right"
+            };
+        }
+        cum_len += seg_len;
+    }
+
+    if best_dist.is_finite() {
+        Some((best_dist, best_chainage, cum_len, best_bank))
+    } else {
+        None
+    }
+}
+
 fn point_to_segment_dist_m(lon: f64, lat: f64, a: [f64; 2], b: [f64; 2]) -> f64 {
     let cos_lat = lat.to_radians().cos().max(0.05);
     let m_per_deg_lat = 111_320.0_f64;
@@ -2241,22 +2307,30 @@ fn query_atlas_index(
     }
 
     if let Some((c, _)) = best_corridor {
-        // Compute distance specifically against centerlines belonging to the containing reach.
+        // Project specifically onto centerlines belonging to the containing reach.
         // Never substitute a neighbor reach's distance or a synthetic 0.0 when absent.
-        let dist_m: Option<f64> = reach_key(&c.reach_id)
+        let proj = reach_key(&c.reach_id)
             .and_then(|rk| idx.lines_by_reach.get(&rk))
             .and_then(|line_idxs| {
-                let d_min = line_idxs
-                    .iter()
-                    .flat_map(|&li| idx.entries[li].line.windows(2))
-                    .map(|seg| point_to_segment_dist_m(lon, lat, seg[0], seg[1]))
-                    .fold(f64::INFINITY, f64::min);
-                if d_min.is_finite() {
-                    Some((d_min * 100.0).round() / 100.0)
-                } else {
-                    None
+                let mut best_p: Option<(f64, f64, f64, &'static str)> = None;
+                for &li in line_idxs {
+                    if let Some(p) = project_point_onto_polyline_m(lon, lat, &idx.entries[li].line)
+                        && p.0 < best_p.map(|bp| bp.0).unwrap_or(f64::INFINITY)
+                    {
+                        best_p = Some(p);
+                    }
                 }
+                best_p
             });
+        let (dist_m, chainage_m, total_length_m, bank_side) = match proj {
+            Some((d, ch, tot, bs)) => (
+                Some((d * 100.0).round() / 100.0),
+                Some((ch * 100.0).round() / 100.0),
+                Some((tot * 100.0).round() / 100.0),
+                Some(bs),
+            ),
+            None => (None, None, None, None),
+        };
         return serde_json::json!({
             "found": true,
             "in_corridor": true,
@@ -2265,11 +2339,23 @@ fn query_atlas_index(
             "river_name": c.river_name,
             "width_m": c.width_m,
             "distance_m": dist_m,
+            "chainage_m": chainage_m,
+            "total_length_m": total_length_m,
+            "bank_side": bank_side,
         });
     }
 
     if let Some((l, d)) = best_line {
         if d <= 500.0 {
+            let proj = project_point_onto_polyline_m(lon, lat, &l.line);
+            let (chainage_m, total_length_m, bank_side) = match proj {
+                Some((_, ch, tot, bs)) => (
+                    Some((ch * 100.0).round() / 100.0),
+                    Some((tot * 100.0).round() / 100.0),
+                    Some(bs),
+                ),
+                None => (None, None, None),
+            };
             return serde_json::json!({
                 "found": true,
                 "in_corridor": false,
@@ -2278,6 +2364,9 @@ fn query_atlas_index(
                 "river_name": l.river_name,
                 "width_m": l.width_m,
                 "distance_m": (d * 100.0).round() / 100.0,
+                "chainage_m": chainage_m,
+                "total_length_m": total_length_m,
+                "bank_side": bank_side,
             });
         }
     }
@@ -2290,6 +2379,9 @@ fn query_atlas_index(
         "river_name": null,
         "width_m": null,
         "distance_m": best_line.map(|(_, d)| (d * 100.0).round() / 100.0),
+        "chainage_m": null,
+        "total_length_m": null,
+        "bank_side": null,
     })
 }
 
@@ -2362,10 +2454,33 @@ async fn serve_atlas_hydro_pmtiles(
     State(state): State<ApiState>,
     headers: axum::http::HeaderMap,
 ) -> Response {
+    serve_atlas_pmtiles_file(method, state, headers, "river-atlas/compiled/hydro.pmtiles").await
+}
+
+async fn serve_atlas_catchments_pmtiles(
+    method: axum::http::Method,
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    serve_atlas_pmtiles_file(
+        method,
+        state,
+        headers,
+        "river-atlas/compiled/catchments.pmtiles",
+    )
+    .await
+}
+
+async fn serve_atlas_pmtiles_file(
+    method: axum::http::Method,
+    state: ApiState,
+    headers: axum::http::HeaderMap,
+    rel_path: &str,
+) -> Response {
     let Some(dir) = state.context_dir.as_deref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(path) = resolve_data_file(dir, "river-atlas/compiled/hydro.pmtiles") else {
+    let Some(path) = resolve_data_file(dir, rel_path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Ok(meta) = std::fs::metadata(&path) else {
@@ -5233,6 +5348,89 @@ mod job_queue_tests {
                 Request::builder()
                     .method("GET")
                     .uri("/api/v1/atlas/hydro.pmtiles")
+                    .header(header::RANGE, "bytes=9999-10000")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn atlas_catchments_pmtiles_supports_head_range_416_and_byod_404() -> Result<(), String> {
+        use axum::{body::to_bytes, http::Request};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let state = ApiState::open(dir.path())
+            .map_err(|e| e.to_string())?
+            .with_context_dir(dir.path().to_path_buf());
+        let app = router(state);
+
+        // Missing file -> 404 (BYOD-safe).
+        let r_404 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/catchments.pmtiles")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
+
+        let pm_dir = dir.path().join("river-atlas/compiled");
+        std::fs::create_dir_all(&pm_dir).map_err(|e| e.to_string())?;
+        let mut payload = b"PMTiles\x03".to_vec();
+        payload.extend_from_slice(&vec![0x5Au8; 128]);
+        std::fs::write(pm_dir.join("catchments.pmtiles"), &payload).map_err(|e| e.to_string())?;
+
+        let r_head = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/api/v1/atlas/catchments.pmtiles")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_head.status(), StatusCode::OK);
+        assert_eq!(r_head.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(
+            r_head.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &payload.len().to_string()
+        );
+
+        let r_206 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/catchments.pmtiles")
+                    .header(header::RANGE, "bytes=0-6")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_206.status(), StatusCode::PARTIAL_CONTENT);
+        let body = to_bytes(r_206.into_body(), 1024)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(&body[..], b"PMTiles");
+
+        let r_416 = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/catchments.pmtiles")
                     .header(header::RANGE, "bytes=9999-10000")
                     .body(Body::empty())
                     .map_err(|e| e.to_string())?,

@@ -727,6 +727,10 @@ const atlasHydroState = {
   pmtilesUrl: null,
   pmtilesProtocolRegistered: false,
   pmtilesArchive: null,
+  pmtilesArchives: new Map(),
+  catchmentsPmtilesUrl: null,
+  catchmentsMinZoom: 6,
+  catchmentsMaxZoom: 14,
   data: null,
   corridorIndex: [],
   interactionsBound: false,
@@ -923,13 +927,14 @@ function ensurePmtilesProtocolRegistered() {
   if (typeof maplibregl === 'undefined' || typeof maplibregl.addProtocol !== 'function') return;
   atlasHydroState.pmtilesProtocolRegistered = true;
   maplibregl.addProtocol('pmtiles', async (params, abortController) => {
-    const arch = atlasHydroState.pmtilesArchive;
-    if (!arch) return { data: new ArrayBuffer(0) };
-    const m = /^pmtiles:\/\/.+\/(\d+)\/(\d+)\/(\d+)$/.exec(params.url || '');
+    const m = /^pmtiles:\/\/(.+)\/(\d+)\/(\d+)\/(\d+)$/.exec(params.url || '');
     if (!m) return { data: new ArrayBuffer(0) };
-    const z = Number(m[1]);
-    const x = Number(m[2]);
-    const y = Number(m[3]);
+    const archiveUrl = m[1];
+    const arch = atlasHydroState.pmtilesArchives.get(archiveUrl) || atlasHydroState.pmtilesArchive;
+    if (!arch) return { data: new ArrayBuffer(0) };
+    const z = Number(m[2]);
+    const x = Number(m[3]);
+    const y = Number(m[4]);
     const buf = await arch.getZxy(z, x, y, abortController?.signal);
     return { data: buf || new ArrayBuffer(0) };
   });
@@ -1129,6 +1134,45 @@ function bindAtlasHydroInteractions() {
     map.getCanvas().style.cursor = '';
     setHoveredReach(-1);
   };
+function setSelectedCatchmentFilter(reachId) {
+  if (!map) return;
+  const hasId = reachId !== null && reachId !== undefined && reachId !== '' && Number(reachId) !== -1;
+  const idNum = hasId && Number.isFinite(Number(reachId)) ? Number(reachId) : -1;
+  const idStr = hasId ? String(reachId) : '';
+  const filter = hasId
+    ? [
+        'any',
+        ['==', ['to-number', ['coalesce', ['get', 'parent_reach_id'], -1]], idNum],
+        ['==', ['to-string', ['coalesce', ['get', 'parent_reach_id'], '']], idStr],
+        ['==', ['to-string', ['coalesce', ['get', 'reach_id'], '']], idStr],
+      ]
+    : ['==', ['get', 'parent_reach_id'], -1];
+  for (const lid of ['arus-atlas-catchment-fill', 'arus-atlas-catchment-line']) {
+    if (map.getLayer(lid)) {
+      try {
+        map.setFilter(lid, filter);
+      } catch (_) {}
+    }
+  }
+}
+
+function queryCatchmentPropsForReach(reachId) {
+  if (!map || !map.getSource('arus-atlas-catchments')) return null;
+  const idStr = String(reachId ?? '');
+  const idNum = Number.isFinite(Number(reachId)) ? Number(reachId) : NaN;
+  try {
+    const feats = map.querySourceFeatures('arus-atlas-catchments', { sourceLayer: 'catchments' });
+    for (const f of feats) {
+      const cp = f?.properties || {};
+      const pid = cp.parent_reach_id;
+      if (String(pid ?? '') === idStr || (Number.isFinite(idNum) && Number(pid) === idNum) || String(cp.reach_id ?? '') === idStr) {
+        return cp;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
   const onClick = (e) => {
     if (state.pinDropMode || state.pickingStressSite || state.tool === 'pick') return;
     const feat = e.features?.[0];
@@ -1138,13 +1182,30 @@ function bindAtlasHydroInteractions() {
       try { atlasHydroState.activePopup.remove(); } catch (_) {}
       atlasHydroState.activePopup = null;
     }
-    const riverName = _escAtlas(p.river_name || `Reach ${p.reach_id ?? ''}`.trim() || 'River Corridor');
+    setSelectedCatchmentFilter(p.reach_id);
+    const cp = queryCatchmentPropsForReach(p.reach_id) || {};
+    const riverName = _escAtlas(p.river_name || cp.river_name || `Reach ${p.reach_id ?? ''}`.trim() || 'River Corridor');
     const reachId = _escAtlas(p.reach_id ?? '—');
     const widthVal = Number(p.width_m);
     const widthStr = Number.isFinite(widthVal) ? `${widthVal.toFixed(1)} m` : '—';
     const depthVal = Number(p.bankfull_depth_m);
     const depthStr = Number.isFinite(depthVal) ? `${depthVal.toFixed(2)} m` : '—';
     const provStr = _escAtlas(p.provenance || '—');
+    const basinStr = _escAtlas(cp.basin_id || p.basin_id || '');
+    const subbasinStr = _escAtlas(cp.subbasin_id || p.subbasin_id || '');
+    const localAreaVal = Number(cp.local_area_km2);
+    const upAreaVal = Number(cp.upstream_area_km2);
+    const areaSrcStr = _escAtlas(cp.catchment_area_source || '');
+    const termStr = _escAtlas(cp.terminal_kind || '');
+    const hasCatchment = Boolean(basinStr || Number.isFinite(upAreaVal) || termStr);
+    const catchHtml = hasCatchment
+      ? `<div class="shelter-popup-grid" style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.35);">
+          ${basinStr ? `<div><div class="shelter-popup-k">Basin</div><div class="shelter-popup-v">${basinStr}${subbasinStr && subbasinStr !== basinStr ? ` · ${subbasinStr}` : ''}</div></div>` : ''}
+          ${termStr ? `<div><div class="shelter-popup-k">Terminal</div><div class="shelter-popup-v">${termStr}</div></div>` : ''}
+          ${Number.isFinite(localAreaVal) ? `<div><div class="shelter-popup-k">Local area</div><div class="shelter-popup-v">${localAreaVal.toFixed(1)} km²</div></div>` : ''}
+          ${Number.isFinite(upAreaVal) ? `<div><div class="shelter-popup-k">Upstream area</div><div class="shelter-popup-v">${upAreaVal.toFixed(1)} km²${areaSrcStr ? ` (${areaSrcStr})` : ''}</div></div>` : ''}
+        </div>`
+      : '';
     const html = `
       <div class="shelter-popup">
         <div class="shelter-popup-title">${riverName}</div>
@@ -1155,14 +1216,18 @@ function bindAtlasHydroInteractions() {
           <div><div class="shelter-popup-k">Bankfull depth</div><div class="shelter-popup-v">${depthStr}</div></div>
           <div><div class="shelter-popup-k">Provenance</div><div class="shelter-popup-v">${provStr}</div></div>
         </div>
+        ${catchHtml}
       </div>`;
-    const popup = new maplibregl.Popup({ offset: 10, closeButton: true, closeOnClick: true, maxWidth: '260px' })
+    const popup = new maplibregl.Popup({ offset: 10, closeButton: true, closeOnClick: true, maxWidth: '280px' })
       .setLngLat(e.lngLat)
       .setHTML(html)
       .addTo(map);
     atlasHydroState.activePopup = popup;
     popup.on('close', () => {
-      if (atlasHydroState.activePopup === popup) atlasHydroState.activePopup = null;
+      if (atlasHydroState.activePopup === popup) {
+        atlasHydroState.activePopup = null;
+        setSelectedCatchmentFilter(-1);
+      }
     });
   };
 
@@ -1281,7 +1346,71 @@ function applyAtlasHydroLayers() {
     );
   }
 
+  if (atlasHydroState.catchmentsPmtilesUrl) {
+    if (!map.getSource('arus-atlas-catchments')) {
+      map.addSource('arus-atlas-catchments', {
+        type: 'vector',
+        tiles: [`pmtiles://${atlasHydroState.catchmentsPmtilesUrl}/{z}/{x}/{y}`],
+        minzoom: atlasHydroState.catchmentsMinZoom ?? 6,
+        maxzoom: atlasHydroState.catchmentsMaxZoom ?? 14,
+      });
+    }
+    const corridorFillBefore = map.getLayer('arus-atlas-corridor-fill') ? 'arus-atlas-corridor-fill' : anchor;
+    if (!map.getLayer('arus-atlas-catchment-fill')) {
+      map.addLayer(
+        {
+          id: 'arus-atlas-catchment-fill',
+          type: 'fill',
+          source: 'arus-atlas-catchments',
+          'source-layer': 'catchments',
+          filter: ['==', ['get', 'parent_reach_id'], -1],
+          paint: {
+            'fill-color': isDark ? 'rgba(56, 189, 248, 0.18)' : 'rgba(14, 165, 233, 0.16)',
+            'fill-opacity': 1.0,
+          },
+        },
+        corridorFillBefore,
+      );
+    }
+    if (!map.getLayer('arus-atlas-catchment-line')) {
+      map.addLayer(
+        {
+          id: 'arus-atlas-catchment-line',
+          type: 'line',
+          source: 'arus-atlas-catchments',
+          'source-layer': 'catchments',
+          filter: ['==', ['get', 'parent_reach_id'], -1],
+          paint: {
+            'line-color': isDark ? '#38bdf8' : '#0284c7',
+            'line-width': 1.6,
+            'line-dasharray': [3, 2],
+            'line-opacity': 0.85,
+          },
+        },
+        corridorFillBefore,
+      );
+    }
+  }
+
   bindAtlasHydroInteractions();
+}
+
+async function probeAtlasCatchmentsPmtiles() {
+  try {
+    const catchUrl = new URL(apiUrl('api/v1/atlas/catchments.pmtiles'), window.location.href).href;
+    const headResp = await fetch(catchUrl, { method: 'HEAD', cache: 'no-cache' });
+    if (!headResp.ok || typeof DecompressionStream !== 'function') return;
+    ensurePmtilesProtocolRegistered();
+    const arch = createPmtilesArchive(catchUrl);
+    const hdr = await arch.getHeader();
+    atlasHydroState.pmtilesArchives.set(catchUrl, arch);
+    atlasHydroState.catchmentsPmtilesUrl = catchUrl;
+    atlasHydroState.catchmentsMinZoom = hdr.minZoom;
+    atlasHydroState.catchmentsMaxZoom = hdr.maxZoom;
+    if (layersReady && map && map.getStyle()) {
+      applyAtlasHydroLayers();
+    }
+  } catch (_) {}
 }
 
 async function loadAtlasHydro() {
@@ -1297,6 +1426,7 @@ async function loadAtlasHydro() {
         ensurePmtilesProtocolRegistered();
         const arch = createPmtilesArchive(pmtilesUrl);
         const hdr = await arch.getHeader();
+        atlasHydroState.pmtilesArchives.set(pmtilesUrl, arch);
         atlasHydroState.pmtilesUrl = pmtilesUrl;
         atlasHydroState.pmtilesArchive = arch;
         atlasHydroState.pmtilesMinZoom = hdr.minZoom;
@@ -1308,6 +1438,7 @@ async function loadAtlasHydro() {
         if (layersReady && map && map.getStyle()) {
           applyAtlasHydroLayers();
         }
+        probeAtlasCatchmentsPmtiles();
       }
     } catch (_) {
       usePmtiles = false;

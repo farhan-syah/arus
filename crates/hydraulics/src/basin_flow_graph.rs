@@ -142,6 +142,10 @@ pub struct BasinFlowReach {
     #[serde(default)]
     pub confluence_label: Option<String>,
     pub dem_d8_distance_km: f64,
+    #[serde(default)]
+    pub chainage_start_m: Option<f64>,
+    #[serde(default)]
+    pub chainage_end_m: Option<f64>,
     pub head_elev_m: f64,
     pub tail_elev_m: f64,
     pub mean_slope: f64,
@@ -466,6 +470,8 @@ pub fn build_basin_flow_graph(
                 confluence_lon: confluence_lon.map(round5),
                 confluence_label,
                 dem_d8_distance_km: round3(dist_km),
+                chainage_start_m: None,
+                chainage_end_m: None,
                 head_elev_m: round2(head_elev_m),
                 tail_elev_m: round2(tail_elev_m),
                 mean_slope: (mean_slope * 1.0e6).round() / 1.0e6,
@@ -651,6 +657,15 @@ pub struct DownstreamTraceResult {
     pub constraints: Vec<String>,
 }
 
+/// Area-weighted upstream rainfall sampling summary excluding unmeasured-area reaches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpstreamRainAggregation {
+    pub points: Vec<[f64; 3]>,
+    pub measured_area_km2: f64,
+    pub valid_area_coverage_frac: f64,
+    pub used_unmeasured_fallback: bool,
+}
+
 /// Fast in-memory query index built once from [`BasinFlowGraph`] and cached in `ApiState`.
 #[derive(Debug, Clone)]
 pub struct BasinFlowIndex {
@@ -695,6 +710,14 @@ impl BasinFlowIndex {
                 station_to_reach.insert(g.station_id.clone(), (i, gi));
             }
         }
+        // Sort segmented Atlas parent reaches by chainage_start_m for binary search.
+        for segs in reaches_by_atlas_parent.values_mut() {
+            segs.sort_by(|&a, &b| {
+                let sa = graph.reaches[a].chainage_start_m.unwrap_or(f64::INFINITY);
+                let sb = graph.reaches[b].chainage_start_m.unwrap_or(f64::INFINITY);
+                sa.total_cmp(&sb).then_with(|| a.cmp(&b))
+            });
+        }
         Self {
             graph,
             basin_by_id,
@@ -715,12 +738,46 @@ impl BasinFlowIndex {
     }
 
     /// Returns all reach indices belonging to an Atlas parent key (e.g. `"atlas:3009"`),
-    /// including longitudinally segmented sub-reaches (`"atlas:3009#0"`, `"atlas:3009#1"`, ...).
+    /// sorted by `chainage_start_m` when present.
     pub fn reach_indices_by_atlas_parent(&self, parent_id: &str) -> &[usize] {
         self.reaches_by_atlas_parent
             .get(parent_id)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Selects the sub-reach belonging to `parent_id` whose `[chainage_start_m, chainage_end_m]`
+    /// interval contains `chainage_m` via binary search. Returns `None` if intervals are absent.
+    pub fn reach_index_by_atlas_chainage(&self, parent_id: &str, chainage_m: f64) -> Option<usize> {
+        if !chainage_m.is_finite() {
+            return None;
+        }
+        let segs = self.reach_indices_by_atlas_parent(parent_id);
+        if segs.is_empty() {
+            return None;
+        }
+        if !segs.iter().all(|&idx| {
+            let r = &self.graph.reaches[idx];
+            r.chainage_start_m.is_some_and(f64::is_finite)
+                && r.chainage_end_m.is_some_and(f64::is_finite)
+        }) {
+            return None;
+        }
+        let pos = segs.partition_point(|&idx| {
+            self.graph.reaches[idx].chainage_start_m.unwrap_or(f64::INFINITY) <= chainage_m
+        });
+        if pos == 0 {
+            return Some(segs[0]);
+        }
+        let cand = segs[pos - 1];
+        let r = &self.graph.reaches[cand];
+        if let (Some(cs), Some(ce)) = (r.chainage_start_m, r.chainage_end_m)
+            && chainage_m >= cs - 1e-6
+            && chainage_m <= ce + 1e-6
+        {
+            return Some(cand);
+        }
+        Some(cand)
     }
 
     /// Returns the display name for `basin_id` in `O(1)` time without allocating.
@@ -829,29 +886,58 @@ impl BasinFlowIndex {
         Some(self.build_trace(reach_idx, snap, max_nodes))
     }
 
-    /// Aggregates area-weighted rainfall sample points across `reach_id` and all upstream reaches.
-    pub fn upstream_rain_sample_points(&self, start_reach_idx: usize) -> Vec<[f64; 3]> {
+    /// Aggregates exact area-weighted rainfall sample points across `reach_id` and all upstream
+    /// reaches. Excludes reaches with unknown or non-positive local area from measured weighting.
+    pub fn upstream_rain_aggregation(&self, start_reach_idx: usize) -> UpstreamRainAggregation {
         let mut visited = HashSet::new();
         let mut queue = VecDeque::new();
         visited.insert(start_reach_idx);
         queue.push_back(start_reach_idx);
 
         let mut weighted_pts: Vec<[f64; 3]> = Vec::new();
+        let mut fallback_pts: Vec<[f64; 3]> = Vec::new();
         let mut total_w = 0.0f64;
+        let mut fallback_w = 0.0f64;
+        let mut measured_area_km2 = 0.0f64;
+        let mut measured_reaches = 0usize;
+        let mut total_reaches = 0usize;
 
         while let Some(idx) = queue.pop_front() {
             let r = &self.graph.reaches[idx];
-            let area_w = r.local_area_km2.max(1.0);
+            total_reaches += 1;
             let pts = if !r.rain_cell_weights.is_empty() {
                 &r.rain_cell_weights
             } else {
                 &r.rain_sample_points
             };
-            for &[lat, lon, w] in pts {
-                let aw = area_w * w.max(0.0);
-                if aw > 0.0 {
-                    weighted_pts.push([lat, lon, aw]);
-                    total_w += aw;
+            let is_measured = r.local_area_km2.is_finite()
+                && r.local_area_km2 > 0.0
+                && r.catchment_area_source.as_deref() != Some("unknown");
+            if is_measured {
+                measured_reaches += 1;
+                measured_area_km2 += r.local_area_km2;
+                let area_w = r.local_area_km2;
+                let mut local_w_sum = 0.0f64;
+                for &[_, _, w] in pts {
+                    if w.is_finite() && w > 0.0 {
+                        local_w_sum += w;
+                    }
+                }
+                if local_w_sum > 0.0 {
+                    for &[lat, lon, w] in pts {
+                        if w.is_finite() && w > 0.0 {
+                            let aw = area_w * (w / local_w_sum);
+                            weighted_pts.push([lat, lon, aw]);
+                            total_w += aw;
+                        }
+                    }
+                }
+            } else {
+                for &[lat, lon, w] in pts {
+                    if w.is_finite() && w > 0.0 {
+                        fallback_pts.push([lat, lon, w]);
+                        fallback_w += w;
+                    }
                 }
             }
             if let Some(parents) = self.upstream_reaches.get(&r.reach_id) {
@@ -863,12 +949,45 @@ impl BasinFlowIndex {
             }
         }
 
+        let valid_area_coverage_frac = if total_reaches > 0 {
+            measured_reaches as f64 / total_reaches as f64
+        } else {
+            0.0
+        };
+
         if total_w > 0.0 {
             for pt in &mut weighted_pts {
                 pt[2] /= total_w;
             }
+            UpstreamRainAggregation {
+                points: weighted_pts,
+                measured_area_km2,
+                valid_area_coverage_frac,
+                used_unmeasured_fallback: false,
+            }
+        } else if fallback_w > 0.0 {
+            for pt in &mut fallback_pts {
+                pt[2] /= fallback_w;
+            }
+            UpstreamRainAggregation {
+                points: fallback_pts,
+                measured_area_km2: 0.0,
+                valid_area_coverage_frac,
+                used_unmeasured_fallback: true,
+            }
+        } else {
+            UpstreamRainAggregation {
+                points: Vec::new(),
+                measured_area_km2,
+                valid_area_coverage_frac,
+                used_unmeasured_fallback: false,
+            }
         }
-        weighted_pts
+    }
+
+    /// Aggregates area-weighted rainfall sample points across `reach_id` and all upstream reaches.
+    pub fn upstream_rain_sample_points(&self, start_reach_idx: usize) -> Vec<[f64; 3]> {
+        self.upstream_rain_aggregation(start_reach_idx).points
     }
 
     fn build_trace(
@@ -1273,6 +1392,8 @@ mod tests {
                 confluence_lon: None,
                 confluence_label: None,
                 dem_d8_distance_km: 1.5,
+                chainage_start_m: Some((i as f64) * 1500.0),
+                chainage_end_m: Some(((i + 1) as f64) * 1500.0),
                 head_elev_m: 30.0 - (i as f64) * 0.1,
                 tail_elev_m: 29.9 - (i as f64) * 0.1,
                 mean_slope: 0.0001,
@@ -1374,5 +1495,148 @@ mod tests {
         println!(
             "bfg_index_bench load_us={load_us} lookup_p50_ns={p50_ns} lookup_p95_ns={p95_ns} lookup_p99_ns={p99_ns}"
         );
+    }
+
+    fn mk_rain_reach(
+        id: &str,
+        ds: Option<&str>,
+        local_area_km2: f64,
+        source: Option<&str>,
+        lat: f64,
+    ) -> BasinFlowReach {
+        BasinFlowReach {
+            reach_id: id.to_owned(),
+            basin_id: "b1".to_owned(),
+            subbasin_id: None,
+            name: id.to_owned(),
+            strahler_order: 2,
+            downstream_reach_id: ds.map(str::to_owned),
+            terminal_kind: None,
+            confluence_lat: None,
+            confluence_lon: None,
+            confluence_label: None,
+            dem_d8_distance_km: 1.0,
+            chainage_start_m: None,
+            chainage_end_m: None,
+            head_elev_m: 10.0,
+            tail_elev_m: 5.0,
+            mean_slope: 0.005,
+            local_area_km2,
+            upstream_area_km2: local_area_km2,
+            catchment_area_source: source.map(str::to_owned),
+            regulated_by_dam: false,
+            tidal_backwater_zone: false,
+            rain_sample_points: vec![[lat, 100.0, 1.0]],
+            rain_cell_weights: vec![],
+            gauges: vec![],
+            travel_window_h: None,
+        }
+    }
+
+    fn wrap_graph(reaches: Vec<BasinFlowReach>) -> BasinFlowIndex {
+        BasinFlowIndex::from_graph(BasinFlowGraph {
+            schema_version: "basin-flow-graph.v3".to_owned(),
+            generated_utc: "2026-12-31T00:00:00Z".to_owned(),
+            dem_source: "synthetic".to_owned(),
+            dem_resolution_m: 30,
+            coverage_bbox: CoverageBbox {
+                south: 0.0,
+                west: 99.0,
+                north: 5.0,
+                east: 102.0,
+            },
+            tile_deg: DEFAULT_TILE_DEG,
+            basins: vec![BasinFlowBasin {
+                basin_id: "b1".to_owned(),
+                name: "Alpha".to_owned(),
+                outlet_lat: 1.0,
+                outlet_lon: 100.0,
+                area_km2: 10.0,
+                bbox: [99.0, 0.0, 102.0, 5.0],
+            }],
+            reaches,
+            tile_index: BTreeMap::new(),
+        })
+    }
+
+    #[test]
+    fn rainfall_weighting_exact_small_area_no_max_one_inflation() {
+        let idx = wrap_graph(vec![
+            mk_rain_reach("small", Some("big"), 0.1, Some("dem_net_v3_partition"), 1.0),
+            mk_rain_reach("big", None, 1.0, Some("dem_net_v3_partition"), 2.0),
+        ]);
+        let agg = idx.upstream_rain_aggregation(1);
+        assert!(!agg.used_unmeasured_fallback);
+        assert!((agg.valid_area_coverage_frac - 1.0).abs() < 1e-12);
+        let mean_mm: f64 = agg
+            .points
+            .iter()
+            .map(|&[lat, _, w]| w * if (lat - 1.0).abs() < 1e-6 { 100.0 } else { 0.0 })
+            .sum();
+        assert!(
+            (mean_mm - (100.0 * 0.1 / 1.1)).abs() < 1e-5,
+            "got {mean_mm}, expected 9.090909"
+        );
+    }
+
+    #[test]
+    fn rainfall_weighting_is_invariant_to_reach_subdivision() {
+        let rain_field = |lat: f64| 10.0 + 3.0 * lat;
+        let single = wrap_graph(vec![mk_rain_reach(
+            "whole",
+            None,
+            10.0,
+            Some("dem_net_v3_partition"),
+            2.0,
+        )]);
+        let mut subs = Vec::new();
+        for i in 0..10usize {
+            let id = format!("seg{i}");
+            let ds = if i + 1 < 10 {
+                Some(format!("seg{}", i + 1))
+            } else {
+                None
+            };
+            subs.push(mk_rain_reach(
+                &id,
+                ds.as_deref(),
+                1.0,
+                Some("dem_net_v3_partition"),
+                2.0,
+            ));
+        }
+        let split = wrap_graph(subs);
+        let a1 = single.upstream_rain_aggregation(0);
+        let a2 = split.upstream_rain_aggregation(9);
+        let m1: f64 = a1.points.iter().map(|&[lat, _, w]| w * rain_field(lat)).sum();
+        let m2: f64 = a2.points.iter().map(|&[lat, _, w]| w * rain_field(lat)).sum();
+        assert!((m1 - m2).abs() < 1e-9);
+        assert!((a1.measured_area_km2 * m1 - a2.measured_area_km2 * m2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rainfall_weighting_excludes_unknown_area_reaches() {
+        let idx = wrap_graph(vec![
+            mk_rain_reach("small", Some("big"), 0.1, Some("dem_net_v3_partition"), 1.0),
+            mk_rain_reach("unk", Some("big"), 50.0, Some("unknown"), 3.0),
+            mk_rain_reach("big", None, 1.0, Some("dem_net_v3_partition"), 2.0),
+        ]);
+        let agg = idx.upstream_rain_aggregation(2);
+        assert!(!agg.used_unmeasured_fallback);
+        assert!((agg.valid_area_coverage_frac - (2.0 / 3.0)).abs() < 1e-9);
+        let mean_mm: f64 = agg
+            .points
+            .iter()
+            .map(|&[lat, _, w]| {
+                w * if (lat - 1.0).abs() < 1e-6 {
+                    100.0
+                } else if (lat - 3.0).abs() < 1e-6 {
+                    999.0
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+        assert!((mean_mm - (100.0 * 0.1 / 1.1)).abs() < 1e-5);
     }
 }
