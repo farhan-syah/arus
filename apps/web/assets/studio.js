@@ -595,7 +595,7 @@ class LocateMeControl {
     lastRasterKey = '';
     atlasHydroState.origWaterFilters.clear();
     ensureMapLayers();
-    if (atlasHydroState.available && atlasHydroState.data) {
+    if (atlasHydroState.available && (atlasHydroState.mode === 'pmtiles' || atlasHydroState.data)) {
       applyAtlasHydroLayers();
     }
     if (webglFlood.isSupported()) {
@@ -723,12 +723,217 @@ const atlasHydroState = {
   loaded: false,
   available: false,
   loading: false,
+  mode: null, // 'pmtiles' | 'geojson' | null
+  pmtilesUrl: null,
+  pmtilesProtocolRegistered: false,
+  pmtilesArchive: null,
   data: null,
   corridorIndex: [],
   interactionsBound: false,
   activePopup: null,
   origWaterFilters: new Map(),
 };
+
+// Minimal dependency-free PMTiles v3 reader (root + leaf directories via HTTP Range).
+function _pmReadU64LE(dv, off) {
+  const lo = BigInt(dv.getUint32(off, true));
+  const hi = BigInt(dv.getUint32(off + 4, true));
+  return lo | (hi << 32n);
+}
+
+function _pmReadVarintBig(bytes, st) {
+  let result = 0n;
+  let shift = 0n;
+  while (st.pos < bytes.length) {
+    const b = BigInt(bytes[st.pos++]);
+    result |= (b & 0x7fn) << shift;
+    if ((b & 0x80n) === 0n) return result;
+    shift += 7n;
+  }
+  throw new Error('Truncated PMTiles varint');
+}
+
+function _pmZxyToTileId(z, x, y) {
+  if (z === 0) return 0n;
+  const zb = BigInt(z);
+  let acc = ((1n << (zb * 2n)) - 1n) / 3n;
+  const n = 1n << zb;
+  let tx = BigInt(x);
+  let ty = BigInt(y);
+  let d = 0n;
+  for (let s = n >> 1n; s > 0n; s >>= 1n) {
+    const rx = (tx & s) > 0n ? 1n : 0n;
+    const ry = (ty & s) > 0n ? 1n : 0n;
+    d += s * s * ((3n * rx) ^ ry);
+    if (ry === 0n) {
+      if (rx === 1n) {
+        tx = n - 1n - tx;
+        ty = n - 1n - ty;
+      }
+      const tmp = tx;
+      tx = ty;
+      ty = tmp;
+    }
+  }
+  return acc + d;
+}
+
+function _pmParseDir(buf) {
+  const bytes = new Uint8Array(buf);
+  const st = { pos: 0 };
+  const n = Number(_pmReadVarintBig(bytes, st));
+  const entries = new Array(n);
+  let lastId = 0n;
+  for (let i = 0; i < n; i++) {
+    lastId += _pmReadVarintBig(bytes, st);
+    entries[i] = { tileId: lastId, runLength: 0, length: 0, offset: 0n };
+  }
+  for (let i = 0; i < n; i++) {
+    entries[i].runLength = Number(_pmReadVarintBig(bytes, st));
+  }
+  for (let i = 0; i < n; i++) {
+    entries[i].length = Number(_pmReadVarintBig(bytes, st));
+  }
+  for (let i = 0; i < n; i++) {
+    const raw = _pmReadVarintBig(bytes, st);
+    if (raw === 0n && i > 0) {
+      entries[i].offset = entries[i - 1].offset + BigInt(entries[i - 1].length);
+    } else {
+      entries[i].offset = raw - 1n;
+    }
+  }
+  return entries;
+}
+
+function _pmFindEntry(entries, tileId) {
+  let lo = 0;
+  let hi = entries.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const e = entries[mid];
+    if (tileId < e.tileId) hi = mid - 1;
+    else if (tileId > e.tileId) lo = mid + 1;
+    else return e;
+  }
+  if (hi >= 0) {
+    const e = entries[hi];
+    if (e.runLength === 0) return e;
+    if (tileId < e.tileId + BigInt(e.runLength)) return e;
+  }
+  return null;
+}
+
+async function _pmDecompressGzip(buf) {
+  const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return new Response(stream).arrayBuffer();
+}
+
+function createPmtilesArchive(url) {
+  const leafCache = new Map();
+  let headerPromise = null;
+
+  async function fetchRange(offset, length, signal) {
+    const end = Number(offset) + Number(length) - 1;
+    const resp = await fetch(url, {
+      headers: { Range: `bytes=${Number(offset)}-${end}` },
+      signal,
+    });
+    if (resp.status !== 206 && resp.status !== 200) {
+      throw new Error(`PMTiles HTTP ${resp.status}`);
+    }
+    const buf = await resp.arrayBuffer();
+    if (resp.status === 200) {
+      return buf.slice(Number(offset), Number(offset) + Number(length));
+    }
+    return buf;
+  }
+
+  async function getHeader() {
+    if (!headerPromise) {
+      headerPromise = (async () => {
+        const initBuf = await fetchRange(0, 16384);
+        if (initBuf.byteLength < 127) throw new Error('Invalid PMTiles header length');
+        const dv = new DataView(initBuf);
+        const magic = String.fromCharCode(...new Uint8Array(initBuf, 0, 7));
+        if (magic !== 'PMTiles' || dv.getUint8(7) !== 3) {
+          throw new Error('Unsupported PMTiles version');
+        }
+        const rootOffset = Number(_pmReadU64LE(dv, 8));
+        const rootLength = Number(_pmReadU64LE(dv, 16));
+        const leafOffset = _pmReadU64LE(dv, 40);
+        const tileDataOffset = _pmReadU64LE(dv, 56);
+        const internalComp = dv.getUint8(97);
+        const tileComp = dv.getUint8(98);
+        const minZoom = dv.getUint8(100);
+        const maxZoom = dv.getUint8(101);
+        let rootBuf = (rootOffset + rootLength <= initBuf.byteLength)
+          ? initBuf.slice(rootOffset, rootOffset + rootLength)
+          : await fetchRange(rootOffset, rootLength);
+        if (internalComp === 2) rootBuf = await _pmDecompressGzip(rootBuf);
+        return {
+          rootEntries: _pmParseDir(rootBuf),
+          leafOffset,
+          tileDataOffset,
+          internalComp,
+          tileComp,
+          minZoom,
+          maxZoom,
+        };
+      })();
+    }
+    return headerPromise;
+  }
+
+  async function getLeafEntries(hdr, entry, signal) {
+    const key = `${entry.offset}:${entry.length}`;
+    if (!leafCache.has(key)) {
+      const p = (async () => {
+        let buf = await fetchRange(hdr.leafOffset + entry.offset, entry.length, signal);
+        if (hdr.internalComp === 2) buf = await _pmDecompressGzip(buf);
+        return _pmParseDir(buf);
+      })();
+      leafCache.set(key, p);
+    }
+    return leafCache.get(key);
+  }
+
+  async function getZxy(z, x, y, signal) {
+    const hdr = await getHeader();
+    if (z < hdr.minZoom || z > hdr.maxZoom) return null;
+    const tileId = _pmZxyToTileId(z, x, y);
+    let entries = hdr.rootEntries;
+    for (let depth = 0; depth < 4; depth++) {
+      const entry = _pmFindEntry(entries, tileId);
+      if (!entry) return null;
+      if (entry.runLength > 0) {
+        let buf = await fetchRange(hdr.tileDataOffset + entry.offset, entry.length, signal);
+        if (hdr.tileComp === 2) buf = await _pmDecompressGzip(buf);
+        return buf;
+      }
+      entries = await getLeafEntries(hdr, entry, signal);
+    }
+    return null;
+  }
+
+  return { getHeader, getZxy };
+}
+
+function ensurePmtilesProtocolRegistered() {
+  if (atlasHydroState.pmtilesProtocolRegistered) return;
+  if (typeof maplibregl === 'undefined' || typeof maplibregl.addProtocol !== 'function') return;
+  atlasHydroState.pmtilesProtocolRegistered = true;
+  maplibregl.addProtocol('pmtiles', async (params, abortController) => {
+    const arch = atlasHydroState.pmtilesArchive;
+    if (!arch) return { data: new ArrayBuffer(0) };
+    const m = /^pmtiles:\/\/.+\/(\d+)\/(\d+)\/(\d+)$/.exec(params.url || '');
+    if (!m) return { data: new ArrayBuffer(0) };
+    const z = Number(m[1]);
+    const x = Number(m[2]);
+    const y = Number(m[3]);
+    const buf = await arch.getZxy(z, x, y, abortController?.signal);
+    return { data: buf || new ArrayBuffer(0) };
+  });
+}
 
 function _ringBbox(ring) {
   let minLon = Infinity, minLat = Infinity, maxLon = -Infinity, maxLat = -Infinity;
@@ -899,12 +1104,11 @@ function bindAtlasHydroInteractions() {
   const setHoveredReach = (reachId) => {
     if (!map.getLayer('arus-atlas-corridor-highlight')) return;
     const idNum = Number.isFinite(Number(reachId)) ? Number(reachId) : -1;
+    const filter = atlasHydroState.mode === 'pmtiles'
+      ? ['==', ['get', 'reach_id'], idNum]
+      : ['all', ['==', ['get', 'feature_type'], 'corridor'], ['==', ['get', 'reach_id'], idNum]];
     try {
-      map.setFilter('arus-atlas-corridor-highlight', [
-        'all',
-        ['==', ['get', 'feature_type'], 'corridor'],
-        ['==', ['get', 'reach_id'], idNum],
-      ]);
+      map.setFilter('arus-atlas-corridor-highlight', filter);
     } catch (_) {}
   };
 
@@ -971,7 +1175,9 @@ function bindAtlasHydroInteractions() {
 }
 
 function applyAtlasHydroLayers() {
-  if (!map || !map.getStyle() || !atlasHydroState.available || !atlasHydroState.data) return;
+  if (!map || !map.getStyle() || !atlasHydroState.available) return;
+  const isPmtiles = atlasHydroState.mode === 'pmtiles' && Boolean(atlasHydroState.pmtilesUrl);
+  if (!isPmtiles && !atlasHydroState.data) return;
   const isDark = state.basemap !== 'topo';
   const beforeLabels = findFirstLabelLayerId();
   const anchor = findFloodInsertBeforeId() || beforeLabels;
@@ -979,15 +1185,34 @@ function applyAtlasHydroLayers() {
   suppressBasemapWaterwaysForAtlas();
 
   if (!map.getSource('arus-atlas-hydro')) {
-    map.addSource('arus-atlas-hydro', {
-      type: 'geojson',
-      data: atlasHydroState.data,
-    });
-  } else {
+    if (isPmtiles) {
+      map.addSource('arus-atlas-hydro', {
+        type: 'vector',
+        tiles: [`pmtiles://${atlasHydroState.pmtilesUrl}/{z}/{x}/{y}`],
+        minzoom: atlasHydroState.pmtilesMinZoom ?? 6,
+        maxzoom: atlasHydroState.pmtilesMaxZoom ?? 14,
+      });
+    } else {
+      map.addSource('arus-atlas-hydro', {
+        type: 'geojson',
+        data: atlasHydroState.data,
+      });
+    }
+  } else if (!isPmtiles) {
     try {
       map.getSource('arus-atlas-hydro').setData(atlasHydroState.data);
     } catch (_) {}
   }
+
+  const corridorExtra = isPmtiles
+    ? { 'source-layer': 'corridors' }
+    : { filter: ['==', ['get', 'feature_type'], 'corridor'] };
+  const centerlineExtra = isPmtiles
+    ? { 'source-layer': 'centerlines' }
+    : { filter: ['==', ['get', 'feature_type'], 'centerline'] };
+  const highlightExtra = isPmtiles
+    ? { 'source-layer': 'corridors', filter: ['==', ['get', 'reach_id'], -1] }
+    : { filter: ['all', ['==', ['get', 'feature_type'], 'corridor'], ['==', ['get', 'reach_id'], -1]] };
 
   if (!map.getLayer('arus-atlas-corridor-fill')) {
     map.addLayer(
@@ -995,7 +1220,7 @@ function applyAtlasHydroLayers() {
         id: 'arus-atlas-corridor-fill',
         type: 'fill',
         source: 'arus-atlas-hydro',
-        filter: ['==', ['get', 'feature_type'], 'corridor'],
+        ...corridorExtra,
         paint: {
           'fill-color': isDark ? '#1e4976' : '#8ecae6',
           'fill-opacity': isDark ? 0.88 : 0.90,
@@ -1010,7 +1235,7 @@ function applyAtlasHydroLayers() {
         id: 'arus-atlas-corridor-bank',
         type: 'line',
         source: 'arus-atlas-hydro',
-        filter: ['==', ['get', 'feature_type'], 'corridor'],
+        ...corridorExtra,
         paint: {
           'line-color': isDark ? '#38bdf8' : '#0284c7',
           'line-width': ['interpolate', ['linear'], ['zoom'], 8, 0.45, 12, 0.9, 15, 1.4],
@@ -1027,7 +1252,7 @@ function applyAtlasHydroLayers() {
         id: 'arus-atlas-centerline',
         type: 'line',
         source: 'arus-atlas-hydro',
-        filter: ['==', ['get', 'feature_type'], 'centerline'],
+        ...centerlineExtra,
         paint: {
           'line-color': isDark ? '#7dd3fc' : '#0369a1',
           'line-width': ['interpolate', ['linear'], ['zoom'], 6, 0.6, 10, 0.95, 13, 1.25, 15, 1.75],
@@ -1044,7 +1269,7 @@ function applyAtlasHydroLayers() {
         id: 'arus-atlas-corridor-highlight',
         type: 'line',
         source: 'arus-atlas-hydro',
-        filter: ['all', ['==', ['get', 'feature_type'], 'corridor'], ['==', ['get', 'reach_id'], -1]],
+        ...highlightExtra,
         paint: {
           'line-color': isDark ? '#facc15' : '#0c4a6e',
           'line-width': 2.2,
@@ -1063,6 +1288,33 @@ async function loadAtlasHydro() {
   if (atlasHydroState.loaded || atlasHydroState.loading) return;
   atlasHydroState.loading = true;
   try {
+    // 1. Prefer HTTP Range-streamed PMTiles v3 vector tiles (no 9.6 MB GeoJSON download)
+    const pmtilesUrl = new URL(apiUrl('api/v1/atlas/hydro.pmtiles'), window.location.href).href;
+    let usePmtiles = false;
+    try {
+      const headResp = await fetch(pmtilesUrl, { method: 'HEAD', cache: 'no-cache' });
+      if (headResp.ok && typeof DecompressionStream === 'function') {
+        ensurePmtilesProtocolRegistered();
+        const arch = createPmtilesArchive(pmtilesUrl);
+        const hdr = await arch.getHeader();
+        atlasHydroState.pmtilesUrl = pmtilesUrl;
+        atlasHydroState.pmtilesArchive = arch;
+        atlasHydroState.pmtilesMinZoom = hdr.minZoom;
+        atlasHydroState.pmtilesMaxZoom = hdr.maxZoom;
+        atlasHydroState.mode = 'pmtiles';
+        atlasHydroState.available = true;
+        atlasHydroState.loaded = true;
+        usePmtiles = true;
+        if (layersReady && map && map.getStyle()) {
+          applyAtlasHydroLayers();
+        }
+      }
+    } catch (_) {
+      usePmtiles = false;
+    }
+    if (usePmtiles) return;
+
+    // 2. Fallback to GeoJSON when PMTiles is absent (BYOD deployments)
     const resp = await fetch(apiUrl('api/v1/atlas/hydro'));
     if (resp.status === 404 || !resp.ok) {
       atlasHydroState.loaded = true;
@@ -1075,6 +1327,7 @@ async function loadAtlasHydro() {
       atlasHydroState.available = false;
       return;
     }
+    atlasHydroState.mode = 'geojson';
     atlasHydroState.data = geo;
     atlasHydroState.corridorIndex = buildAtlasCorridorIndex(geo);
     atlasHydroState.available = true;

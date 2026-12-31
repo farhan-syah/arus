@@ -309,7 +309,8 @@ pub(crate) struct BasinFlowCache {
 
 impl BasinFlowCache {
     pub(crate) fn load(&self, dir: &std::path::Path) -> Option<Arc<LoadedFile<BasinFlowIndex>>> {
-        let path = resolve_data_file(dir, "basin-flow-graph.v2.json")
+        let path = resolve_data_file(dir, "basin-flow-graph.v3.json")
+            .or_else(|| resolve_data_file(dir, "basin-flow-graph.v2.json"))
             .or_else(|| resolve_data_file(dir, "basin-flow-graph.v1.json"))?;
         let (mtime_utc, mtime_epoch_s, (ms, mns)) = file_mtime_info(&path);
         {

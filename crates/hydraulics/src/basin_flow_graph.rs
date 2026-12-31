@@ -110,15 +110,31 @@ pub struct HydraulicTravelWindow {
     pub does_not_predict_peak_stage: bool,
 }
 
-/// One directed confluence-to-confluence reach in `basin-flow-graph.v1`.
+/// Classification of a terminal reach's downstream boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalKind {
+    OceanOutlet,
+    Lake,
+    Reservoir,
+    ClosedDepression,
+    ExternalDomain,
+    Unresolved,
+}
+
+/// One directed confluence-to-confluence reach in `basin-flow-graph`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BasinFlowReach {
     pub reach_id: String,
     pub basin_id: String,
+    #[serde(default)]
+    pub subbasin_id: Option<String>,
     pub name: String,
     pub strahler_order: u32,
     #[serde(default)]
     pub downstream_reach_id: Option<String>,
+    #[serde(default)]
+    pub terminal_kind: Option<TerminalKind>,
     #[serde(default)]
     pub confluence_lat: Option<f64>,
     #[serde(default)]
@@ -131,10 +147,15 @@ pub struct BasinFlowReach {
     pub mean_slope: f64,
     pub local_area_km2: f64,
     pub upstream_area_km2: f64,
+    #[serde(default)]
+    pub catchment_area_source: Option<String>,
     pub regulated_by_dam: bool,
     pub tidal_backwater_zone: bool,
     /// Representative area-weighted `[lat, lon, weight]` points (weights sum to 1.0).
     pub rain_sample_points: Vec<[f64; 3]>,
+    /// Precomputed area-conservative catchment cell `[lat, lon, weight]` samples (`sum == 1.0`).
+    #[serde(default)]
+    pub rain_cell_weights: Vec<[f64; 3]>,
     #[serde(default)]
     pub gauges: Vec<BasinFlowGauge>,
     #[serde(default)]
@@ -436,9 +457,11 @@ pub fn build_basin_flow_graph(
             reaches.push(BasinFlowReach {
                 reach_id: reach_ids[b_idx].clone(),
                 basin_id: input.basin_id.clone(),
+                subbasin_id: None,
                 name: reach_name,
                 strahler_order: br.strahler_order,
                 downstream_reach_id,
+                terminal_kind: None,
                 confluence_lat: confluence_lat.map(round5),
                 confluence_lon: confluence_lon.map(round5),
                 confluence_label,
@@ -448,9 +471,11 @@ pub fn build_basin_flow_graph(
                 mean_slope: (mean_slope * 1.0e6).round() / 1.0e6,
                 local_area_km2: round2(local_area_km2),
                 upstream_area_km2: round2(upstream_area_km2),
+                catchment_area_source: None,
                 regulated_by_dam: dam_flags[b_idx],
                 tidal_backwater_zone: tail_elev_m <= input.tidal_elev_threshold_m,
                 rain_sample_points,
+                rain_cell_weights: Vec::new(),
                 gauges: branch_gauges,
                 travel_window_h: None,
             });
@@ -582,8 +607,14 @@ pub fn build_basin_flow_graph(
 pub struct BasinSnapResult {
     pub basin_id: String,
     pub basin_name: String,
+    #[serde(default)]
+    pub subbasin_id: Option<String>,
     pub reach_id: String,
     pub reach_name: String,
+    #[serde(default)]
+    pub terminal_kind: Option<TerminalKind>,
+    #[serde(default)]
+    pub catchment_area_source: Option<String>,
     pub snap_distance_km: f64,
     pub divide_distance_km: Option<f64>,
     pub near_divide: bool,
@@ -603,6 +634,8 @@ pub struct DownstreamChainNode {
     pub mean_slope: f64,
     pub regulated_by_dam: bool,
     pub tidal_backwater_zone: bool,
+    #[serde(default)]
+    pub terminal_kind: Option<TerminalKind>,
     pub confluence_label: Option<String>,
     pub gauges: Vec<BasinFlowGauge>,
     pub hydraulic_travel_window_h: Option<HydraulicTravelWindow>,
@@ -624,6 +657,7 @@ pub struct BasinFlowIndex {
     graph: BasinFlowGraph,
     basin_by_id: HashMap<String, usize>,
     reach_by_id: HashMap<String, usize>,
+    reaches_by_atlas_parent: HashMap<String, Vec<usize>>,
     upstream_reaches: HashMap<String, Vec<usize>>,
     station_to_reach: HashMap<String, (usize, usize)>,
 }
@@ -638,10 +672,22 @@ impl BasinFlowIndex {
             basin_by_id.insert(b.basin_id.clone(), i);
         }
         let mut reach_by_id = HashMap::with_capacity(graph.reaches.len());
+        let mut reaches_by_atlas_parent: HashMap<String, Vec<usize>> = HashMap::new();
         let mut upstream_reaches: HashMap<String, Vec<usize>> = HashMap::new();
         let mut station_to_reach = HashMap::new();
         for (i, r) in graph.reaches.iter().enumerate() {
             reach_by_id.insert(r.reach_id.clone(), i);
+            if r.reach_id.starts_with("atlas:") {
+                let parent = r
+                    .reach_id
+                    .split_once('#')
+                    .map(|(p, _)| p)
+                    .unwrap_or(r.reach_id.as_str());
+                reaches_by_atlas_parent
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .push(i);
+            }
             if let Some(ds) = &r.downstream_reach_id {
                 upstream_reaches.entry(ds.clone()).or_default().push(i);
             }
@@ -653,6 +699,7 @@ impl BasinFlowIndex {
             graph,
             basin_by_id,
             reach_by_id,
+            reaches_by_atlas_parent,
             upstream_reaches,
             station_to_reach,
         }
@@ -660,6 +707,28 @@ impl BasinFlowIndex {
 
     pub fn graph(&self) -> &BasinFlowGraph {
         &self.graph
+    }
+
+    /// Returns the reach vector index for `reach_id` in `O(1)` time.
+    pub fn reach_index_by_id(&self, reach_id: &str) -> Option<usize> {
+        self.reach_by_id.get(reach_id).copied()
+    }
+
+    /// Returns all reach indices belonging to an Atlas parent key (e.g. `"atlas:3009"`),
+    /// including longitudinally segmented sub-reaches (`"atlas:3009#0"`, `"atlas:3009#1"`, ...).
+    pub fn reach_indices_by_atlas_parent(&self, parent_id: &str) -> &[usize] {
+        self.reaches_by_atlas_parent
+            .get(parent_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Returns the display name for `basin_id` in `O(1)` time without allocating.
+    pub fn basin_name_str<'a>(&'a self, basin_id: &'a str) -> &'a str {
+        self.basin_by_id
+            .get(basin_id)
+            .map(|&i| self.graph.basins[i].name.as_str())
+            .unwrap_or(basin_id)
     }
 
     /// Traces downstream from a WGS84 `(lat, lon)` coordinate. Returns `None` outside coverage.
@@ -715,8 +784,11 @@ impl BasinFlowIndex {
         let snap = BasinSnapResult {
             basin_id: start_reach.basin_id.clone(),
             basin_name,
+            subbasin_id: start_reach.subbasin_id.clone(),
             reach_id: start_reach.reach_id.clone(),
             reach_name: start_reach.name.clone(),
+            terminal_kind: start_reach.terminal_kind,
+            catchment_area_source: start_reach.catchment_area_source.clone(),
             snap_distance_km: round3(snap_dist_km),
             divide_distance_km: entry.divide_distance_km,
             near_divide,
@@ -741,8 +813,11 @@ impl BasinFlowIndex {
         let snap = BasinSnapResult {
             basin_id: reach.basin_id.clone(),
             basin_name: self.basin_name(&reach.basin_id),
+            subbasin_id: reach.subbasin_id.clone(),
             reach_id: reach.reach_id.clone(),
             reach_name: reach.name.clone(),
+            terminal_kind: reach.terminal_kind,
+            catchment_area_source: reach.catchment_area_source.clone(),
             snap_distance_km: gauge.snap_distance_km,
             divide_distance_km: None,
             near_divide: false,
@@ -767,7 +842,12 @@ impl BasinFlowIndex {
         while let Some(idx) = queue.pop_front() {
             let r = &self.graph.reaches[idx];
             let area_w = r.local_area_km2.max(1.0);
-            for &[lat, lon, w] in &r.rain_sample_points {
+            let pts = if !r.rain_cell_weights.is_empty() {
+                &r.rain_cell_weights
+            } else {
+                &r.rain_sample_points
+            };
+            for &[lat, lon, w] in pts {
                 let aw = area_w * w.max(0.0);
                 if aw > 0.0 {
                     weighted_pts.push([lat, lon, aw]);
@@ -820,6 +900,7 @@ impl BasinFlowIndex {
                 mean_slope: r.mean_slope,
                 regulated_by_dam: r.regulated_by_dam,
                 tidal_backwater_zone: r.tidal_backwater_zone,
+                terminal_kind: r.terminal_kind,
                 confluence_label: r.confluence_label.clone(),
                 gauges: r.gauges.clone(),
                 hydraulic_travel_window_h: if r.regulated_by_dam || r.tidal_backwater_zone {
@@ -1161,5 +1242,137 @@ mod tests {
         graph.tile_deg = 0.0;
         let safe_index = BasinFlowIndex::from_graph(graph);
         assert!(safe_index.trace_from_lat_lon(4.912, 101.85, 10).is_some());
+    }
+
+    #[test]
+    fn v3_schema_terminal_kind_rain_cell_weights_and_persistent_index_bench() {
+        let mut reaches = Vec::new();
+        let mut tile_index: BTreeMap<String, Vec<TileReachEntry>> = BTreeMap::new();
+        for i in 0..200usize {
+            let ds = if i + 1 < 200 {
+                Some(format!("atlas:{}", i + 1))
+            } else {
+                None
+            };
+            let tk = if i + 1 == 200 {
+                Some(TerminalKind::OceanOutlet)
+            } else {
+                None
+            };
+            let lat = 2.01 + (i as f64) * 0.001;
+            let lon = 112.85 + (i as f64) * 0.001;
+            reaches.push(BasinFlowReach {
+                reach_id: format!("atlas:{i}"),
+                basin_id: "alpha-basin".to_owned(),
+                subbasin_id: Some("alpha-upper".to_owned()),
+                name: "Alpha Mainstem".to_owned(),
+                strahler_order: 5,
+                downstream_reach_id: ds,
+                terminal_kind: tk,
+                confluence_lat: None,
+                confluence_lon: None,
+                confluence_label: None,
+                dem_d8_distance_km: 1.5,
+                head_elev_m: 30.0 - (i as f64) * 0.1,
+                tail_elev_m: 29.9 - (i as f64) * 0.1,
+                mean_slope: 0.0001,
+                local_area_km2: 20.0,
+                upstream_area_km2: 20.0 * (i as f64 + 1.0),
+                catchment_area_source: Some("dem_watershed".to_owned()),
+                regulated_by_dam: false,
+                tidal_backwater_zone: false,
+                rain_sample_points: vec![[lat, lon, 1.0]],
+                rain_cell_weights: vec![[lat + 0.002, lon, 0.75], [lat - 0.002, lon, 0.25]],
+                gauges: vec![],
+                travel_window_h: None,
+            });
+            let key = tile_key(lat, lon, DEFAULT_TILE_DEG);
+            tile_index.entry(key).or_default().push(TileReachEntry {
+                reach_id: format!("atlas:{i}"),
+                basin_id: "alpha-basin".to_owned(),
+                rep_lat: lat,
+                rep_lon: lon,
+                divide_distance_km: None,
+                alt_reach_id: None,
+                alt_basin_id: None,
+            });
+        }
+
+        let graph = BasinFlowGraph {
+            schema_version: "basin-flow-graph.v3".to_owned(),
+            generated_utc: "2026-12-31T00:00:00Z".to_owned(),
+            dem_source: "synthetic".to_owned(),
+            dem_resolution_m: 30,
+            coverage_bbox: CoverageBbox {
+                south: 1.9,
+                west: 112.7,
+                north: 2.5,
+                east: 113.5,
+            },
+            tile_deg: DEFAULT_TILE_DEG,
+            basins: vec![BasinFlowBasin {
+                basin_id: "alpha-basin".to_owned(),
+                name: "Alpha Basin".to_owned(),
+                outlet_lat: 2.21,
+                outlet_lon: 113.05,
+                area_km2: 4000.0,
+                bbox: [112.7, 1.9, 113.5, 2.5],
+            }],
+            reaches,
+            tile_index,
+        };
+
+        let raw = serde_json::to_vec(&graph).expect("serialize v3");
+        let parsed: BasinFlowGraph = serde_json::from_slice(&raw).expect("deserialize v3");
+        assert_eq!(parsed.reaches[199].terminal_kind, Some(TerminalKind::OceanOutlet));
+
+        let t_load = std::time::Instant::now();
+        let idx = std::sync::Arc::new(BasinFlowIndex::from_graph(parsed));
+        let load_us = t_load.elapsed().as_micros();
+
+        assert_eq!(idx.reach_index_by_id("atlas:0"), Some(0));
+        assert_eq!(idx.basin_name_str("alpha-basin"), "Alpha Basin");
+
+        // Verify rain_cell_weights are used instead of rain_sample_points.
+        let pts = idx.upstream_rain_sample_points(0);
+        assert_eq!(pts.len(), 2);
+        assert!((pts[0][0] - 2.012).abs() < 1e-6);
+        assert!((pts[0][2] - 0.75).abs() < 1e-6);
+
+        // Multi-node downstream trace to OceanOutlet.
+        let tr = idx.trace_from_lat_lon(2.01346, 112.85664, 40).expect("trace");
+        assert!(tr.downstream_chain.len() > 1);
+        assert_eq!(tr.snap.subbasin_id.as_deref(), Some("alpha-upper"));
+        assert_eq!(tr.snap.catchment_area_source.as_deref(), Some("dem_watershed"));
+
+        // Latency benchmark: 1,000 warm lookups.
+        let mut samples_us = Vec::with_capacity(1000);
+        for k in 0..1000usize {
+            let t0 = std::time::Instant::now();
+            let _ = idx.reach_index_by_id(&format!("atlas:{}", k % 200));
+            samples_us.push(t0.elapsed().as_nanos());
+        }
+        samples_us.sort_unstable();
+        let p50_ns = samples_us[500];
+        let p95_ns = samples_us[950];
+        let p99_ns = samples_us[990];
+
+        // Concurrent read safety across 4 threads.
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let shared = std::sync::Arc::clone(&idx);
+                std::thread::spawn(move || {
+                    for k in 0..100usize {
+                        assert!(shared.reach_index_by_id(&format!("atlas:{}", k % 200)).is_some());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread join");
+        }
+        println!(
+            "bfg_index_bench load_us={load_us} lookup_p50_ns={p50_ns} lookup_p95_ns={p95_ns} lookup_p99_ns={p99_ns}"
+        );
     }
 }
