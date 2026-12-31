@@ -309,7 +309,8 @@ pub(crate) struct BasinFlowCache {
 
 impl BasinFlowCache {
     pub(crate) fn load(&self, dir: &std::path::Path) -> Option<Arc<LoadedFile<BasinFlowIndex>>> {
-        let path = resolve_data_file(dir, "basin-flow-graph.v1.json")?;
+        let path = resolve_data_file(dir, "basin-flow-graph.v2.json")
+            .or_else(|| resolve_data_file(dir, "basin-flow-graph.v1.json"))?;
         let (mtime_utc, mtime_epoch_s, (ms, mns)) = file_mtime_info(&path);
         {
             let guard = self
@@ -621,6 +622,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/context", get(get_context))
         .route("/api/v1/boundaries", get(get_boundaries))
         .route("/api/v1/atlas/hydro", get(get_atlas_hydro))
+        .route(
+            "/api/v1/atlas/hydro.pmtiles",
+            get(serve_atlas_hydro_pmtiles).head(serve_atlas_hydro_pmtiles),
+        )
         .route("/api/v1/atlas/query", get(get_atlas_query))
         .route("/api/v1/live/basins", get(list_live_basins))
         .route("/api/v1/live/shelters", get(get_live_shelters))
@@ -2316,6 +2321,148 @@ pub(crate) fn query_atlas_hydro_at(
     let guard = lock.read().ok()?;
     let cached = guard.as_ref()?;
     Some(query_atlas_index(cached, lat, lon))
+}
+
+/// Parses a single HTTP `Range: bytes=...` header against total file length `len`.
+fn parse_single_byte_range(header_val: &str, len: u64) -> Option<(u64, u64)> {
+    let spec = header_val.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') || len == 0 {
+        return None;
+    }
+    let (s_part, e_part) = spec.split_once('-')?;
+    let s_trim = s_part.trim();
+    let e_trim = e_part.trim();
+    if s_trim.is_empty() {
+        let suffix: u64 = e_trim.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let take = suffix.min(len);
+        return Some((len - take, len - 1));
+    }
+    let start: u64 = s_trim.parse().ok()?;
+    if start >= len {
+        return None;
+    }
+    let end = if e_trim.is_empty() {
+        len - 1
+    } else {
+        let parsed: u64 = e_trim.parse().ok()?;
+        parsed.min(len - 1)
+    };
+    if start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+async fn serve_atlas_hydro_pmtiles(
+    method: axum::http::Method,
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let Some(dir) = state.context_dir.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(path) = resolve_data_file(dir, "river-atlas/compiled/hydro.pmtiles") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let len = meta.len();
+    let (mtime_s, mtime_ns) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let etag = format!("W/\"{len}-{mtime_s:x}-{mtime_ns:x}\"");
+
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && etag_matches_if_none_match(inm, &etag)
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, &etag)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        let Some((start, end)) = parse_single_byte_range(range_hdr, len) else {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_RANGE, format!("bytes */{len}"))
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+        };
+        let chunk_len = (end - start + 1) as usize;
+        if method == axum::http::Method::HEAD {
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::ETAG, &etag)
+                .header(header::CACHE_CONTROL, "public, max-age=300")
+                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
+                .header(header::CONTENT_LENGTH, chunk_len.to_string())
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        let read_path = path.clone();
+        let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = std::fs::File::open(read_path)?;
+            f.seek(SeekFrom::Start(start))?;
+            let mut buf = vec![0_u8; chunk_len];
+            f.read_exact(&mut buf)?;
+            Ok(buf)
+        })
+        .await;
+        return match bytes {
+            Ok(Ok(buf)) => Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::ETAG, &etag)
+                .header(header::CACHE_CONTROL, "public, max-age=300")
+                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
+                .header(header::CONTENT_LENGTH, buf.len().to_string())
+                .body(Body::from(buf))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+            _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
+
+    if method == axum::http::Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, "public, max-age=300")
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    match tokio::fs::read(&path).await {
+        Ok(buf) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, "public, max-age=300")
+            .header(header::CONTENT_LENGTH, buf.len().to_string())
+            .body(Body::from(buf))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn get_atlas_query(
@@ -5003,6 +5150,96 @@ mod job_queue_tests {
 
         drop(p1);
         drop(p2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn atlas_hydro_pmtiles_supports_head_range_416_and_byod_404() -> Result<(), String> {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let state = ApiState::open(dir.path())
+            .map_err(|e| e.to_string())?
+            .with_context_dir(dir.path().to_path_buf());
+        let app = router(state);
+
+        // Missing file -> 404 (BYOD-safe).
+        let r_missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/hydro.pmtiles")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_missing.status(), StatusCode::NOT_FOUND);
+
+        let pm_dir = dir.path().join("river-atlas/compiled");
+        std::fs::create_dir_all(&pm_dir).map_err(|e| e.to_string())?;
+        let mut payload = b"PMTiles\x03".to_vec();
+        payload.extend_from_slice(&vec![0_u8; 120]);
+        std::fs::write(pm_dir.join("hydro.pmtiles"), &payload).map_err(|e| e.to_string())?;
+
+        // HEAD -> 200 with Accept-Ranges and Content-Length.
+        let r_head = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/api/v1/atlas/hydro.pmtiles")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_head.status(), StatusCode::OK);
+        assert_eq!(r_head.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(
+            r_head.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &payload.len().to_string()
+        );
+
+        // Range: bytes=0-6 -> 206 Partial Content with "PMTiles" magic.
+        let r_206 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/hydro.pmtiles")
+                    .header(header::RANGE, "bytes=0-6")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_206.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r_206.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes 0-6/{}", payload.len())
+        );
+        let body = axum::body::to_bytes(r_206.into_body(), 1024)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(&body[..], b"PMTiles");
+
+        // Invalid range -> 416 Range Not Satisfiable.
+        let r_416 = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/hydro.pmtiles")
+                    .header(header::RANGE, "bytes=9999-10000")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
         Ok(())
     }
 }
