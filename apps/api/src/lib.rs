@@ -676,6 +676,10 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/atlas/catchments.pmtiles",
             get(serve_atlas_catchments_pmtiles).head(serve_atlas_catchments_pmtiles),
         )
+        .route(
+            "/api/v1/atlas/tiles/{archive}",
+            get(serve_atlas_named_pmtiles).head(serve_atlas_named_pmtiles),
+        )
         .route("/api/v1/atlas/query", get(get_atlas_query))
         .route("/api/v1/live/basins", get(list_live_basins))
         .route("/api/v1/live/shelters", get(get_live_shelters))
@@ -2436,7 +2440,8 @@ pub(crate) fn query_atlas_hydro_at(
     lat: f64,
     lon: f64,
 ) -> Option<serde_json::Value> {
-    let path = resolve_data_file(dir, "river-atlas/compiled/hydro-corridors.geojson")?;
+    let path = resolve_data_file(dir, "river-atlas/compiled/atlas-query-index.geojson")
+        .or_else(|| resolve_data_file(dir, "river-atlas/compiled/hydro-corridors.geojson"))?;
     let meta = std::fs::metadata(&path).ok()?;
     let mtime = meta.modified().ok()?;
     let len = meta.len();
@@ -2516,6 +2521,35 @@ async fn serve_atlas_catchments_pmtiles(
     .await
 }
 
+async fn serve_atlas_named_pmtiles(
+    method: axum::http::Method,
+    Path(archive): Path<String>,
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let rel = match archive.as_str() {
+        "hydro.pmtiles" => "river-atlas/compiled/hydro.pmtiles",
+        "catchments.pmtiles" => "river-atlas/compiled/catchments.pmtiles",
+        "coastal-terminal-audit.pmtiles" => "river-atlas/compiled/coastal-terminal-audit.pmtiles",
+        "drainage-divides.pmtiles" => "river-atlas/compiled/drainage-divides.pmtiles",
+        "solver-forcing-audit.pmtiles" => "river-atlas/compiled/solver-forcing-audit.pmtiles",
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    serve_atlas_pmtiles_file(method, state, headers, rel).await
+}
+
+fn validate_pmtiles_v3_header(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 8];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    &hdr[..7] == b"PMTiles" && hdr[7] == 3
+}
+
 async fn serve_atlas_pmtiles_file(
     method: axum::http::Method,
     state: ApiState,
@@ -2531,6 +2565,16 @@ async fn serve_atlas_pmtiles_file(
     let Ok(meta) = std::fs::metadata(&path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if !validate_pmtiles_v3_header(&path) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "invalid or corrupt PMTiles v3 archive",
+                "archive": rel_path,
+            })),
+        )
+            .into_response();
+    }
     let len = meta.len();
     let (mtime_s, mtime_ns) = meta
         .modified()
@@ -2661,20 +2705,40 @@ async fn get_atlas_query(
                     _ => None,
                 });
                 let ch_m = obj.get("chainage_m").and_then(|v| v.as_f64());
-                let seg_idx = rid_str.as_deref().and_then(|rid| {
-                    let key = format!("atlas:{rid}");
-                    if let Some(ch) = ch_m
-                        && let Some(i) = bfg.data.reach_index_by_atlas_chainage(&key, ch)
-                    {
-                        return Some(i);
+                let (seg_idx, seg_status) = match rid_str.as_deref() {
+                    Some(rid) => {
+                        let key = format!("atlas:{rid}");
+                        let segs = bfg.data.reach_indices_by_atlas_parent(&key);
+                        if segs.len() > 1 {
+                            if let Some(ch) = ch_m
+                                && let Some(i) = bfg.data.reach_index_by_atlas_chainage(&key, ch)
+                            {
+                                (Some(i), "resolved_chainage")
+                            } else {
+                                // Never silently fall back to segs[0] on multi-segment parents.
+                                (None, "unresolved_chainage")
+                            }
+                        } else if segs.len() == 1 {
+                            (Some(segs[0]), "resolved_single")
+                        } else if let Some(i) = bfg.data.reach_index_by_id(&key) {
+                            (Some(i), "resolved_single")
+                        } else {
+                            (None, "unmapped")
+                        }
                     }
-                    let segs = bfg.data.reach_indices_by_atlas_parent(&key);
-                    if !segs.is_empty() {
-                        Some(segs[0])
-                    } else {
-                        bfg.data.reach_index_by_id(&key)
-                    }
-                });
+                    None => (None, "unmapped"),
+                };
+                obj.insert(
+                    "atlas_reach_id".to_owned(),
+                    obj.get("reach_id").cloned().unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "segment_resolution_status".to_owned(),
+                    serde_json::json!(seg_status),
+                );
+                if seg_idx.is_none() {
+                    obj.insert("segment_id".to_owned(), serde_json::Value::Null);
+                }
                 if let Some(ridx) = seg_idx {
                     let r = &graph.reaches[ridx];
                     let upstream_ids: Vec<&str> = bfg.data.upstream_reach_ids(ridx);
@@ -5470,6 +5534,7 @@ mod job_queue_tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(r_416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
+        // Corrupt PMTiles v3 header check lives in atlas_catchments_pmtiles_supports_head_range_416_and_byod_404.
         Ok(())
     }
 
@@ -5541,6 +5606,7 @@ mod job_queue_tests {
         assert_eq!(&body[..], b"PMTiles");
 
         let r_416 = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -5553,6 +5619,204 @@ mod job_queue_tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(r_416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
+        // Corrupt PMTiles v3 header must return HTTP 503 (never serve corrupt bytes).
+        std::fs::write(pm_dir.join("catchments.pmtiles"), b"BADDATA_NOT_PMTILES")
+            .map_err(|e| e.to_string())?;
+        let r_503 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/catchments.pmtiles")
+                    .header(header::RANGE, "bytes=0-6")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Allowlisted diagnostic archive name returns 404 when absent; unknown name returns 404.
+        let r_diag = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/tiles/coastal-terminal-audit.pmtiles")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_diag.status(), StatusCode::NOT_FOUND);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn atlas_query_multi_segment_unresolved_chainage_never_falls_back() -> Result<(), String> {
+        use axum::{body::to_bytes, http::Request};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let atlas_dir = dir.path().join("river-atlas/compiled");
+        std::fs::create_dir_all(&atlas_dir).map_err(|e| e.to_string())?;
+        // Corridor WITHOUT matching centerline -> chainage_m is null.
+        let geojson = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {
+                    "kind": "corridor",
+                    "reach_id": 77,
+                    "river_id": "river:1:alpha",
+                    "river_name": "Alpha River",
+                    "width_m": 120.0
+                },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [10.0, 1.0], [10.1, 1.0], [10.1, 1.1], [10.0, 1.1], [10.0, 1.0]
+                    ]]
+                }
+            }]
+        });
+        std::fs::write(
+            atlas_dir.join("hydro-corridors.geojson"),
+            serde_json::to_string(&geojson).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Two segments sharing parent atlas:77 without chainage_start/end.
+        let bfg = serde_json::json!({
+            "schema_version": "basin-flow-graph.v3",
+            "generated_utc": "2026-12-31T00:00:00Z",
+            "legacy_compat": true,
+            "dem_source": "synthetic",
+            "dem_resolution_m": 30,
+            "coverage_bbox": { "south": 0.0, "west": 9.0, "north": 2.0, "east": 11.0 },
+            "tile_deg": 0.05,
+            "basins": [{
+                "basin_id": "b1",
+                "name": "Alpha",
+                "outlet_lat": 1.0,
+                "outlet_lon": 10.1,
+                "area_km2": 100.0,
+                "bbox": [9.0, 0.0, 11.0, 2.0]
+            }],
+            "reaches": [
+                {
+                    "reach_id": "atlas:77#0", "basin_id": "b1", "name": "Alpha",
+                    "strahler_order": 3, "downstream_reach_id": "atlas:77#1",
+                    "dem_d8_distance_km": 1.0, "head_elev_m": 20.0, "tail_elev_m": 10.0,
+                    "mean_slope": 0.01, "local_area_km2": 50.0, "upstream_area_km2": 50.0,
+                    "regulated_by_dam": false, "tidal_backwater_zone": false,
+                    "rain_sample_points": []
+                },
+                {
+                    "reach_id": "atlas:77#1", "basin_id": "b1", "name": "Alpha",
+                    "strahler_order": 3, "downstream_reach_id": null,
+                    "dem_d8_distance_km": 1.0, "head_elev_m": 10.0, "tail_elev_m": 1.0,
+                    "mean_slope": 0.009, "local_area_km2": 50.0, "upstream_area_km2": 100.0,
+                    "regulated_by_dam": false, "tidal_backwater_zone": false,
+                    "rain_sample_points": []
+                }
+            ],
+            "tile_index": {}
+        });
+        std::fs::write(
+            dir.path().join("basin-flow-graph.v3.json"),
+            serde_json::to_string(&bfg).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let state = ApiState::open(dir.path())
+            .map_err(|e| e.to_string())?
+            .with_context_dir(dir.path().to_path_buf());
+        let app = router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/query?lat=1.05&lon=10.05")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .map_err(|e| e.to_string())?;
+        let val: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        assert_eq!(val["found"], true);
+        assert_eq!(val["atlas_reach_id"], 77);
+        assert!(val["segment_id"].is_null());
+        assert_eq!(val["segment_resolution_status"], "unresolved_chainage");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn atlas_query_prefers_atlas_query_index_over_hydro_corridors() -> Result<(), String> {
+        use axum::{body::to_bytes, http::Request};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let atlas_dir = dir.path().join("river-atlas/compiled");
+        std::fs::create_dir_all(&atlas_dir).map_err(|e| e.to_string())?;
+        // Display corridors omits reach 1671.
+        let display_gj = serde_json::json!({ "type": "FeatureCollection", "features": [] });
+        std::fs::write(
+            atlas_dir.join("hydro-corridors.geojson"),
+            serde_json::to_string(&display_gj).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        // Full server-side query index includes reach 1671 centerline.
+        let query_gj = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {
+                    "feature_type": "centerline",
+                    "reach_id": 1671,
+                    "river_id": "river:37:alpha-1671",
+                    "river_name": "Alpha Reach 1671",
+                    "width_m": 13.8
+                },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[100.6340, 4.60485], [100.6350, 4.60485]]
+                }
+            }]
+        });
+        std::fs::write(
+            atlas_dir.join("atlas-query-index.geojson"),
+            serde_json::to_string(&query_gj).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let state = ApiState::open(dir.path())
+            .map_err(|e| e.to_string())?
+            .with_context_dir(dir.path().to_path_buf());
+        let app = router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/query?lat=4.60485&lon=100.63451")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .map_err(|e| e.to_string())?;
+        let val: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        assert_eq!(val["found"], true);
+        assert_eq!(val["reach_id"], 1671);
         Ok(())
     }
 }

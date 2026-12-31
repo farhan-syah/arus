@@ -216,6 +216,10 @@ pub struct BasinFlowGraph {
     pub terrain_revision: Option<String>,
     #[serde(default)]
     pub atlas_revision: Option<String>,
+    #[serde(default)]
+    pub manifest_sha256: Option<String>,
+    #[serde(default)]
+    pub legacy_compat: bool,
     pub dem_source: String,
     pub dem_resolution_m: u32,
     pub coverage_bbox: CoverageBbox,
@@ -632,6 +636,8 @@ pub fn build_basin_flow_graph(
         graph_revision: None,
         terrain_revision: None,
         atlas_revision: None,
+        manifest_sha256: None,
+        legacy_compat: true,
         dem_source: cfg.dem_source.clone(),
         dem_resolution_m: cfg.dem_resolution_m,
         coverage_bbox,
@@ -704,11 +710,27 @@ pub struct UpstreamRainAggregation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeatherGridSpec {
     pub grid_id: String,
+    #[serde(default)]
+    pub crs: Option<String>,
+    #[serde(default)]
+    pub pixel_registration: Option<String>,
     pub cols: usize,
     pub rows: usize,
     /// `[min_lon, min_lat, max_lon, max_lat]` in WGS84 degrees.
     pub bounds_wgs84: [f64; 4],
     pub row_order: String,
+    #[serde(default)]
+    pub dx_deg: Option<f64>,
+    #[serde(default)]
+    pub dy_deg: Option<f64>,
+    #[serde(default)]
+    pub origin_lon: Option<f64>,
+    #[serde(default)]
+    pub origin_lat: Option<f64>,
+    #[serde(default)]
+    pub lon_wrap: Option<String>,
+    #[serde(default)]
+    pub accumulation_interval_min: Option<u32>,
 }
 
 /// Evaluation result returned by [`CatchmentRainOperator::evaluate_upstream_rain`].
@@ -759,16 +781,31 @@ pub struct CatchmentRainOperator {
 impl CatchmentRainOperator {
     /// Returns the grid specification header for matching against loaded raster frames.
     pub fn grid_spec(&self) -> WeatherGridSpec {
+        let dx = (self.bounds_wgs84[2] - self.bounds_wgs84[0]) / self.cols.max(1) as f64;
+        let dy = (self.bounds_wgs84[3] - self.bounds_wgs84[1]) / self.rows.max(1) as f64;
         WeatherGridSpec {
             grid_id: self.grid_id.clone(),
+            crs: Some("EPSG:4326".to_owned()),
+            pixel_registration: Some("area".to_owned()),
             cols: self.cols,
             rows: self.rows,
             bounds_wgs84: self.bounds_wgs84,
             row_order: self.row_order.clone(),
+            dx_deg: Some(dx),
+            dy_deg: Some(dy),
+            origin_lon: Some(self.bounds_wgs84[0]),
+            origin_lat: Some(if self.row_order == "north_to_south" {
+                self.bounds_wgs84[3]
+            } else {
+                self.bounds_wgs84[1]
+            }),
+            lon_wrap: None,
+            accumulation_interval_min: None,
         }
     }
 
-    /// Returns true if `(cols, rows, bounds_wgs84, row_order)` match this CSR operator within tolerance.
+    /// Returns true if `(cols, rows, bounds_wgs84, row_order)` match this CSR operator
+    /// within resolution-aware tolerance (`max(min(dx, dy) * 1e-3, 1e-6)` deg).
     pub fn matches_grid(
         &self,
         cols: usize,
@@ -779,7 +816,10 @@ impl CatchmentRainOperator {
         if self.cols != cols || self.rows != rows || self.row_order != row_order {
             return false;
         }
-        (0..4).all(|i| (self.bounds_wgs84[i] - bounds_wgs84[i]).abs() <= 0.05)
+        let dx = (self.bounds_wgs84[2] - self.bounds_wgs84[0]).abs() / self.cols.max(1) as f64;
+        let dy = (self.bounds_wgs84[3] - self.bounds_wgs84[1]).abs() / self.rows.max(1) as f64;
+        let tol = (dx.min(dy) * 1e-3).max(1e-6);
+        (0..4).all(|i| (self.bounds_wgs84[i] - bounds_wgs84[i]).abs() <= tol)
     }
 
     /// Builds the internal `reach_id -> row` lookup map for `O(1)` queries.
@@ -923,7 +963,22 @@ impl CatchmentRainOperator {
             let s = self.row_offsets[row];
             let e = self.row_offsets[row + 1];
             let c_area = self.catchment_area_m2[row];
-            if c_area <= 0.0 || e <= s {
+            let out_km2 = self
+                .outside_domain_area_km2
+                .get(row)
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            if c_area <= 0.0 {
+                continue;
+            }
+            // Preserve entirely out-of-domain rows so outside_weather_domain_area_fraction stays honest.
+            if e <= s {
+                if out_km2 > 0.0 {
+                    mapped_reaches += 1;
+                    mapped_area_m2 += c_area;
+                    outside_domain_m2 += out_km2 * 1.0e6;
+                }
                 continue;
             }
             mapped_reaches += 1;
@@ -943,12 +998,7 @@ impl CatchmentRainOperator {
             } else if om == "legacy_partition" {
                 legacy_area_m2 += c_area;
             }
-            if let Some(&out_km2) = self.outside_domain_area_km2.get(row)
-                && out_km2.is_finite()
-                && out_km2 > 0.0
-            {
-                outside_domain_m2 += out_km2 * 1.0e6;
-            }
+            outside_domain_m2 += out_km2 * 1.0e6;
             for idx in s..e {
                 let cid = self.weather_cell_ids[idx];
                 let a = self.intersection_area_m2[idx];
@@ -1036,6 +1086,10 @@ pub struct CatchmentRainCsrFile {
     pub graph_revision: Option<String>,
     #[serde(default)]
     pub terrain_revision: Option<String>,
+    #[serde(default)]
+    pub manifest_sha256: Option<String>,
+    #[serde(default)]
+    pub legacy_compat: bool,
     pub grids: HashMap<String, CatchmentRainOperator>,
 }
 
@@ -1050,29 +1104,62 @@ impl CatchmentRainCsrFile {
         Ok(parsed)
     }
 
-    /// Checks whether this CSR artifact matches the loaded `BasinFlowGraph` revisions.
-    /// Returns `Ok(())` when compatible or when either side omits revision metadata.
+    /// Strictly checks whether this CSR artifact matches the loaded `BasinFlowGraph` revisions.
+    /// Omitted revisions are rejected unless `legacy_compat` is enabled on either side.
     pub fn validate_against_graph(&self, graph: &BasinFlowGraph) -> Result<(), String> {
-        if let (Some(a), Some(b)) = (self.graph_revision.as_deref(), graph.graph_revision.as_deref())
-            && a != b
-        {
-            return Err(format!("CSR graph_revision mismatch: csr={a}, graph={b}"));
+        let allow_missing = self.legacy_compat || graph.legacy_compat;
+        match (self.graph_revision.as_deref(), graph.graph_revision.as_deref()) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(format!("CSR graph_revision mismatch: csr={a}, graph={b}"));
+            }
+            (Some(_), Some(_)) => {}
+            _ if allow_missing => {}
+            (a, b) => {
+                return Err(format!(
+                    "CSR graph_revision missing without legacy_compat: csr={a:?}, graph={b:?}"
+                ));
+            }
         }
-        if let (Some(a), Some(b)) = (
+        match (
             self.terrain_revision.as_deref(),
             graph.terrain_revision.as_deref(),
+        ) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(format!("CSR terrain_revision mismatch: csr={a}, graph={b}"));
+            }
+            (Some(_), Some(_)) => {}
+            _ if allow_missing => {}
+            (a, b) => {
+                return Err(format!(
+                    "CSR terrain_revision missing without legacy_compat: csr={a:?}, graph={b:?}"
+                ));
+            }
+        }
+        match (
+            if self.atlas_revision.is_empty() {
+                None
+            } else {
+                Some(self.atlas_revision.as_str())
+            },
+            graph.atlas_revision.as_deref(),
+        ) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(format!("CSR atlas_revision mismatch: csr={a}, graph={b}"));
+            }
+            (Some(_), Some(_)) => {}
+            _ if allow_missing => {}
+            (a, b) => {
+                return Err(format!(
+                    "CSR atlas_revision missing without legacy_compat: csr={a:?}, graph={b:?}"
+                ));
+            }
+        }
+        if let (Some(a), Some(b)) = (
+            self.manifest_sha256.as_deref(),
+            graph.manifest_sha256.as_deref(),
         ) && a != b
         {
-            return Err(format!("CSR terrain_revision mismatch: csr={a}, graph={b}"));
-        }
-        if let Some(gb) = graph.atlas_revision.as_deref()
-            && !self.atlas_revision.is_empty()
-            && self.atlas_revision != gb
-        {
-            return Err(format!(
-                "CSR atlas_revision mismatch: csr={}, graph={gb}",
-                self.atlas_revision
-            ));
+            return Err(format!("CSR manifest_sha256 mismatch: csr={a}, graph={b}"));
         }
         Ok(())
     }
@@ -2045,6 +2132,8 @@ mod tests {
             graph_revision: None,
             terrain_revision: None,
             atlas_revision: None,
+            manifest_sha256: None,
+            legacy_compat: true,
             dem_source: "synthetic".to_owned(),
             dem_resolution_m: 30,
             coverage_bbox: CoverageBbox {
@@ -2167,6 +2256,8 @@ mod tests {
             graph_revision: None,
             terrain_revision: None,
             atlas_revision: None,
+            manifest_sha256: None,
+            legacy_compat: true,
             dem_source: "synthetic".to_owned(),
             dem_resolution_m: 30,
             coverage_bbox: CoverageBbox {

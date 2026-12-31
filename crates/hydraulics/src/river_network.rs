@@ -281,8 +281,153 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+/// Policy governing missing rainfall pixels when compiling CSR lateral branch inflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingRainPolicy {
+    Reject,
+    ObservedAreaOnly,
+    ExplicitAreaExtrapolation,
+    AlternativeWeatherSource,
+}
+
+/// Structured conservative lateral inflow produced from a CSR catchment operator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BranchRainRelease {
+    pub release: BranchReleaseSpec,
+    pub observed_discharge_m3_per_s: Vec<f64>,
+    pub extrapolated_discharge_m3_per_s: Vec<f64>,
+    pub total_discharge_m3_per_s: Vec<f64>,
+    pub observed_volume_m3: f64,
+    pub extrapolated_volume_m3: f64,
+    pub valid_area_m2: f64,
+    pub missing_area_m2: f64,
+    pub outside_domain_area_m2: f64,
+    pub missing_weather: bool,
+}
+
+/// Converts a CSR catchment-weighted rainfall series (`mm` per step) into a conservative
+/// [`BranchRainRelease`] honoring `policy`.
+///
+/// Under `ObservedAreaOnly`, runoff volume is computed strictly from valid observed cells
+/// (`sum_{j in valid} C * A_j * P_j`) and never extrapolated across missing area.
+#[allow(clippy::too_many_arguments)]
+pub fn csr_rain_to_branch_release_with_policy(
+    op: &crate::basin_flow_graph::CatchmentRainOperator,
+    reach_ids: &[&str],
+    weather_steps_mm: &[Vec<Option<f64>>],
+    policy: MissingRainPolicy,
+    runoff_coeff: f64,
+    step_dt_s: f64,
+    branch_index: usize,
+    cell_index: usize,
+) -> std::result::Result<BranchRainRelease, String> {
+    let c = runoff_coeff.clamp(0.0, 1.0);
+    let dt = step_dt_s.max(1e-9);
+    let mut obs_q = Vec::with_capacity(weather_steps_mm.len());
+    let mut ext_q = Vec::with_capacity(weather_steps_mm.len());
+    let mut tot_q = Vec::with_capacity(weather_steps_mm.len());
+    let mut obs_vol_m3 = 0.0_f64;
+    let mut ext_vol_m3 = 0.0_f64;
+    let mut last_valid_m2 = 0.0_f64;
+    let mut last_missing_m2 = 0.0_f64;
+    let mut last_outside_m2 = 0.0_f64;
+    let mut any_missing_weather = false;
+
+    for vals in weather_steps_mm {
+        let eval = op.evaluate_upstream_rain(reach_ids, vals);
+        let mapped_m2 = eval.mapped_area_m2;
+        let outside_m2 = (mapped_m2 * eval.outside_weather_domain_area_fraction).clamp(0.0, mapped_m2);
+        let valid_m2 = eval.valid_area_m2;
+        let missing_m2 = (mapped_m2 - outside_m2 - valid_m2).max(0.0);
+        let is_missing = missing_m2 > 1e-6 || eval.mean_mm.is_none();
+        any_missing_weather |= is_missing;
+        last_valid_m2 = valid_m2;
+        last_missing_m2 = missing_m2;
+        last_outside_m2 = outside_m2;
+
+        if matches!(policy, MissingRainPolicy::Reject) && is_missing {
+            return Err(format!(
+                "missing rainfall over {missing_m2:.1} m² (outside={outside_m2:.1} m²)"
+            ));
+        }
+
+        let obs_step_vol = match eval.mean_mm {
+            Some(mm) if valid_m2 > 0.0 && mm >= 0.0 => c * (mm * 1.0e-3) * valid_m2,
+            _ => 0.0,
+        };
+        let ext_step_vol = match (policy, eval.mean_mm) {
+            (MissingRainPolicy::ExplicitAreaExtrapolation, Some(mm))
+                if missing_m2 > 0.0 && mm >= 0.0 =>
+            {
+                c * (mm * 1.0e-3) * missing_m2
+            }
+            _ => 0.0,
+        };
+        obs_vol_m3 += obs_step_vol;
+        ext_vol_m3 += ext_step_vol;
+        let oq = obs_step_vol / dt;
+        let eq = ext_step_vol / dt;
+        obs_q.push(oq);
+        ext_q.push(eq);
+        tot_q.push(oq + eq);
+    }
+
+    let prov = match policy {
+        MissingRainPolicy::Reject => "csr_observed_strict_v1",
+        MissingRainPolicy::ObservedAreaOnly => "csr_observed_area_only_v1",
+        MissingRainPolicy::ExplicitAreaExtrapolation => "csr_extrapolated_area_v1",
+        MissingRainPolicy::AlternativeWeatherSource => "csr_alternative_source_v1",
+    };
+
+    Ok(BranchRainRelease {
+        release: BranchReleaseSpec {
+            branch_index,
+            cell_index,
+            release_m3_per_s: tot_q.clone(),
+            provenance: prov.to_owned(),
+        },
+        observed_discharge_m3_per_s: obs_q,
+        extrapolated_discharge_m3_per_s: ext_q,
+        total_discharge_m3_per_s: tot_q,
+        observed_volume_m3: obs_vol_m3,
+        extrapolated_volume_m3: ext_vol_m3,
+        valid_area_m2: last_valid_m2,
+        missing_area_m2: last_missing_m2,
+        outside_domain_area_m2: last_outside_m2,
+        missing_weather: any_missing_weather,
+    })
+}
+
+/// Converts local incremental CSR catchments into one [`BranchRainRelease`] per `(reach_id, branch, cell)`
+/// so each incremental catchment injects runoff exactly once without cumulative upstream double counting.
+pub fn csr_local_incremental_rain_to_branch_releases(
+    op: &crate::basin_flow_graph::CatchmentRainOperator,
+    mappings: &[(&str, usize, usize)],
+    weather_steps_mm: &[Vec<Option<f64>>],
+    policy: MissingRainPolicy,
+    runoff_coeff: f64,
+    step_dt_s: f64,
+) -> std::result::Result<Vec<BranchRainRelease>, String> {
+    mappings
+        .iter()
+        .map(|&(rid, bi, ci)| {
+            csr_rain_to_branch_release_with_policy(
+                op,
+                &[rid],
+                weather_steps_mm,
+                policy,
+                runoff_coeff,
+                step_dt_s,
+                bi,
+                ci,
+            )
+        })
+        .collect()
+}
+
 /// Converts a CSR catchment-weighted rainfall series (`mm` per step) into a [`BranchReleaseSpec`]
-/// lateral runoff inflow series (`m³/s`) for injection into a 1D river network branch cell.
+/// using [`MissingRainPolicy::ObservedAreaOnly`].
 pub fn csr_rain_to_branch_release(
     op: &crate::basin_flow_graph::CatchmentRainOperator,
     reach_ids: &[&str],
@@ -292,26 +437,18 @@ pub fn csr_rain_to_branch_release(
     branch_index: usize,
     cell_index: usize,
 ) -> BranchReleaseSpec {
-    let c = runoff_coeff.clamp(0.0, 1.0);
-    let dt = step_dt_s.max(1e-9);
-    let release_m3_per_s = weather_steps_mm
-        .iter()
-        .map(|vals| {
-            let eval = op.evaluate_upstream_rain(reach_ids, vals);
-            match eval.mean_mm {
-                Some(mm) if eval.mapped_area_m2 > 0.0 && mm > 0.0 => {
-                    c * (mm * 1.0e-3) * eval.mapped_area_m2 / dt
-                }
-                _ => 0.0,
-            }
-        })
-        .collect();
-    BranchReleaseSpec {
+    csr_rain_to_branch_release_with_policy(
+        op,
+        reach_ids,
+        weather_steps_mm,
+        MissingRainPolicy::ObservedAreaOnly,
+        runoff_coeff,
+        step_dt_s,
         branch_index,
         cell_index,
-        release_m3_per_s,
-        provenance: "csr_area_weighted_v1".to_owned(),
-    }
+    )
+    .expect("ObservedAreaOnly cannot fail")
+    .release
 }
 
 /// Runs basin-wide subsurface spin-up followed by conservative hourly-lockstep multi-branch routing.
@@ -3054,5 +3191,106 @@ mod tests {
             storm.hydrographs[0].stages_m[0] >= base.hydrographs[0].stages_m[0],
             "hillside storm must not lower stage"
         );
+    }
+
+    #[test]
+    fn missing_rain_policies_conserve_observed_area_and_avoid_double_counting() {
+        let csr_json = br#"{
+            "schema_version": "arus.catchment_rain_csr.v1",
+            "atlas_revision": "test",
+            "legacy_compat": true,
+            "grids": {
+                "g": {
+                    "grid_id": "g",
+                    "cols": 2,
+                    "rows": 1,
+                    "bounds_wgs84": [0.0, 0.0, 2.0, 1.0],
+                    "row_order": "north_to_south",
+                    "reach_ids": ["r1", "r2"],
+                    "row_offsets": [0, 2, 3],
+                    "weather_cell_ids": [0, 1, 1],
+                    "intersection_area_m2": [25000000.0, 75000000.0, 10000000.0],
+                    "catchment_area_m2": [100000000.0, 10000000.0],
+                    "ownership_method": ["fabdem_d8", "legacy_partition"],
+                    "terrain_resolution_m": [120, 120]
+                }
+            }
+        }"#;
+        let csr = crate::basin_flow_graph::CatchmentRainCsrFile::from_json_slice(csr_json)
+            .expect("valid csr");
+        let op = &csr.grids["g"];
+        // 100 km² catchment: 25 km² valid at 80 mm, 75 km² missing.
+        let steps = vec![vec![Some(80.0), None]];
+
+        let obs = csr_rain_to_branch_release_with_policy(
+            op,
+            &["r1"],
+            &steps,
+            MissingRainPolicy::ObservedAreaOnly,
+            1.0,
+            3_600.0,
+            0,
+            0,
+        )
+        .expect("observed area only");
+        assert!((obs.observed_volume_m3 - 2_000_000.0).abs() < 1e-3);
+        assert_eq!(obs.extrapolated_volume_m3, 0.0);
+        assert!(obs.missing_weather);
+
+        let ext = csr_rain_to_branch_release_with_policy(
+            op,
+            &["r1"],
+            &steps,
+            MissingRainPolicy::ExplicitAreaExtrapolation,
+            1.0,
+            3_600.0,
+            0,
+            0,
+        )
+        .expect("explicit extrapolation");
+        assert!((ext.observed_volume_m3 - 2_000_000.0).abs() < 1e-3);
+        assert!((ext.extrapolated_volume_m3 - 6_000_000.0).abs() < 1e-3);
+        assert!((ext.total_discharge_m3_per_s[0] * 3_600.0 - 8_000_000.0).abs() < 1e-3);
+
+        let rej = csr_rain_to_branch_release_with_policy(
+            op,
+            &["r1"],
+            &steps,
+            MissingRainPolicy::Reject,
+            1.0,
+            3_600.0,
+            0,
+            0,
+        );
+        assert!(rej.is_err());
+
+        // Zero rainfall != missing rainfall.
+        let zero = csr_rain_to_branch_release_with_policy(
+            op,
+            &["r1"],
+            &[vec![Some(0.0), Some(0.0)]],
+            MissingRainPolicy::Reject,
+            1.0,
+            3_600.0,
+            0,
+            0,
+        )
+        .expect("zero rain is valid");
+        assert_eq!(zero.observed_volume_m3, 0.0);
+        assert!(!zero.missing_weather);
+
+        // Incremental 2-reach release avoids double counting.
+        let inc = csr_local_incremental_rain_to_branch_releases(
+            op,
+            &[("r1", 0, 0), ("r2", 0, 1)],
+            &[vec![Some(10.0), Some(10.0)]],
+            MissingRainPolicy::ObservedAreaOnly,
+            1.0,
+            3_600.0,
+        )
+        .expect("incremental");
+        let total_vol: f64 = inc.iter().map(|b| b.observed_volume_m3).sum();
+        let expected_vol = (100e6 + 10e6) * 0.010;
+        assert!((total_vol - expected_vol).abs() < 1e-3);
     }
 }

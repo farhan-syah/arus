@@ -6692,23 +6692,49 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
     let ownership_method = start_reach_opt.and_then(|r| r.ownership_method.as_deref());
     let mut missing_dem_upstream = 0usize;
     let mut owned_upstream = 0usize;
+    let mut total_dem_area = 0.0_f64;
+    let mut total_up_area = 0.0_f64;
     for &rid in &upstream_reach_ids {
         if let Some(ri) = bfg_loaded.data.reach_index_by_id(rid) {
             let rr = &graph.reaches[ri];
+            let area = rr.local_area_km2.max(0.0);
+            total_up_area += area;
             if rr.ownership_status == Some(arus_hydraulics::TerrainCoverage::MissingDem) {
                 missing_dem_upstream += 1;
+            } else {
+                total_dem_area += area;
             }
-            if rr.ownership_status == Some(arus_hydraulics::TerrainCoverage::Complete)
-                || rr.ownership_method.as_deref() == Some("fabdem_d8")
-            {
+            // NoOwnedCells and MissingDem MUST NOT count as owned terrain.
+            let is_phys_owned = matches!(
+                rr.ownership_status,
+                Some(arus_hydraulics::TerrainCoverage::Complete)
+                    | Some(arus_hydraulics::TerrainCoverage::Partial)
+            ) && rr.ownership_method.as_deref() == Some("fabdem_d8")
+                && rr.local_area_km2 > 0.0;
+            if is_phys_owned {
                 owned_upstream += 1;
             }
         }
     }
     let up_total = upstream_reach_ids.len().max(1) as f64;
     let dem_coverage_fraction = (upstream_reach_ids.len() - missing_dem_upstream) as f64 / up_total;
+    let dem_area_coverage_fraction = if total_up_area > 0.0 {
+        total_dem_area / total_up_area
+    } else {
+        dem_coverage_fraction
+    };
     let ownership_coverage_fraction = owned_upstream as f64 / up_total;
-    let graph_coverage_fraction = if !upstream_reach_ids.is_empty() { 1.0 } else { 0.0 };
+    let physical_ownership_coverage_fraction = ownership_coverage_fraction;
+    let reach_coverage_fraction = if !upstream_reach_ids.is_empty() {
+        let valid_reaches = upstream_reach_ids
+            .iter()
+            .filter(|&&rid| bfg_loaded.data.reach_index_by_id(rid).is_some())
+            .count();
+        valid_reaches as f64 / upstream_reach_ids.len() as f64
+    } else {
+        0.0
+    };
+    let graph_coverage_fraction = reach_coverage_fraction;
     let csr_coverage_fraction = upstream_rain
         .as_ref()
         .and_then(|u| u.get("mapped_reach_fraction"))
@@ -6749,8 +6775,20 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
         json!(round3(dem_coverage_fraction)),
     );
     snap_obj.insert(
+        "dem_area_coverage_fraction".to_owned(),
+        json!(round3(dem_area_coverage_fraction)),
+    );
+    snap_obj.insert(
         "ownership_coverage_fraction".to_owned(),
         json!(round3(ownership_coverage_fraction)),
+    );
+    snap_obj.insert(
+        "physical_ownership_coverage_fraction".to_owned(),
+        json!(round3(physical_ownership_coverage_fraction)),
+    );
+    snap_obj.insert(
+        "reach_coverage_fraction".to_owned(),
+        json!(round3(reach_coverage_fraction)),
     );
     snap_obj.insert(
         "graph_coverage_fraction".to_owned(),
@@ -9076,6 +9114,8 @@ mod tests {
             graph_revision: None,
             terrain_revision: None,
             atlas_revision: None,
+            manifest_sha256: None,
+            legacy_compat: true,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9251,6 +9291,8 @@ mod tests {
             graph_revision: None,
             terrain_revision: None,
             atlas_revision: None,
+            manifest_sha256: None,
+            legacy_compat: true,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9386,6 +9428,8 @@ mod tests {
             graph_revision: None,
             terrain_revision: None,
             atlas_revision: None,
+            manifest_sha256: None,
+            legacy_compat: true,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9531,6 +9575,8 @@ mod tests {
             graph_revision: None,
             terrain_revision: None,
             atlas_revision: None,
+            manifest_sha256: None,
+            legacy_compat: true,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9682,6 +9728,8 @@ mod tests {
             graph_revision: None,
             terrain_revision: None,
             atlas_revision: None,
+            manifest_sha256: None,
+            legacy_compat: true,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9835,6 +9883,8 @@ mod tests {
             graph_revision: None,
             terrain_revision: None,
             atlas_revision: None,
+            manifest_sha256: None,
+            legacy_compat: true,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9933,6 +9983,7 @@ mod tests {
         let csr = json!({
             "schema_version": "arus.catchment_rain_csr.v1",
             "atlas_revision": "test",
+            "legacy_compat": true,
             "grids": {
                 "radar_2x2": {
                     "grid_id": "radar_2x2",
@@ -9973,6 +10024,8 @@ mod tests {
             graph_revision: None,
             terrain_revision: None,
             atlas_revision: None,
+            manifest_sha256: None,
+            legacy_compat: true,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {

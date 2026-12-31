@@ -28,6 +28,7 @@ pub mod spec;
 pub mod subgrid;
 pub mod surface;
 pub mod surface_f32;
+pub mod terrain;
 pub mod watershed_catalog;
 
 pub use basin_flow_graph::{

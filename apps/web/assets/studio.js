@@ -1216,16 +1216,26 @@ function setSelectedCatchmentSegments(segmentIds) {
       .then((r) => (r.ok ? r.json() : null))
       .then((q) => {
         if (!q || atlasHydroState.clickSeq !== clickSeq || atlasHydroState.activePopup !== popup) return;
-        const segId = q.segment_id ? String(q.segment_id) : '';
-        const upIds = Array.isArray(q.upstream_segment_ids)
+        const segStatus = String(q.segment_resolution_status || '');
+        const isUnresolvedChainage = segStatus === 'unresolved_chainage';
+        const segId = (!isUnresolvedChainage && q.segment_id) ? String(q.segment_id) : '';
+        const upIds = (!isUnresolvedChainage && Array.isArray(q.upstream_segment_ids))
           ? q.upstream_segment_ids.map((s) => String(s)).filter(Boolean)
           : [];
-        // Highlight ONLY the exact resolved segment by default (never every segment under parent_reach_id).
+        // Highlight ONLY the exact resolved segment by default (never fabricate on unresolved_chainage).
         if (segId) {
           setSelectedCatchmentSegments([segId]);
+        } else {
+          setSelectedCatchmentSegments([]);
         }
         const host = popup.getElement()?.querySelector('.atlas-popup-canonical');
         if (!host) return;
+        if (isUnresolvedChainage) {
+          const revHtml = _escAtlas(q.graph_revision || '—');
+          host.style.color = '#b45309';
+          host.innerHTML = `<div style="font-weight:600;">Unresolved segment (chainage unavailable)</div><div class="shelter-popup-k" style="margin-top:3px;overflow-wrap:anywhere;">Graph rev: ${revHtml}</div>`;
+          return;
+        }
         const chVal = Number(q.chainage_m);
         const locVal = q.local_area_km2 === null || q.local_area_km2 === undefined ? NaN : Number(q.local_area_km2);
         const upVal = q.upstream_area_km2 === null || q.upstream_area_km2 === undefined ? NaN : Number(q.upstream_area_km2);
@@ -1442,6 +1452,204 @@ function applyAtlasHydroLayers() {
   }
 
   bindAtlasHydroInteractions();
+  mountEngineeringDiagnosticsControls();
+  applyActiveDiagnosticLayers();
+}
+
+const DIAGNOSTIC_PMTILES_SPECS = [
+  {
+    key: 'coastal_audit',
+    checkboxId: 'ov-diag-coastal-audit',
+    label: 'Coastal Terminal Audit',
+    file: 'coastal-terminal-audit.pmtiles',
+    sourceId: 'arus-diag-coastal-audit',
+    lineLayerId: null,
+    pointLayerId: 'arus-diag-coastal-audit-pt',
+    sourceLayer: 'terminal_endpoints',
+    color: '#e11d48',
+  },
+  {
+    key: 'drainage_divides',
+    checkboxId: 'ov-diag-drainage-divides',
+    label: 'Drainage Divides',
+    file: 'drainage-divides.pmtiles',
+    sourceId: 'arus-diag-drainage-divides',
+    lineLayerId: 'arus-diag-drainage-divides-line',
+    pointLayerId: null,
+    sourceLayer: 'drainage_divides',
+    color: '#9333ea',
+  },
+  {
+    key: 'solver_forcing',
+    checkboxId: 'ov-diag-solver-forcing',
+    label: 'Solver Forcing Audit',
+    file: 'solver-forcing-audit.pmtiles',
+    sourceId: 'arus-diag-solver-forcing',
+    lineLayerId: null,
+    pointLayerId: 'arus-diag-solver-forcing-pt',
+    sourceLayer: 'solver_forcing_reaches',
+    color: '#d97706',
+  },
+];
+
+const diagnosticLayerState = {
+  mounted: false,
+  enabled: { coastal_audit: false, drainage_divides: false, solver_forcing: false },
+  loadedUrls: new Map(),
+  unavailable: new Set(),
+};
+
+async function ensureDiagnosticPmtilesLoaded(spec) {
+  if (diagnosticLayerState.loadedUrls.has(spec.key)) return diagnosticLayerState.loadedUrls.get(spec.key);
+  if (diagnosticLayerState.unavailable.has(spec.key)) return null;
+  try {
+    const url = new URL(apiUrl(`api/v1/atlas/tiles/${spec.file}`), window.location.href).href;
+    const head = await fetch(url, { method: 'HEAD', cache: 'no-cache' });
+    if (!head.ok || typeof DecompressionStream !== 'function') {
+      diagnosticLayerState.unavailable.add(spec.key);
+      return null;
+    }
+    ensurePmtilesProtocolRegistered();
+    const arch = createPmtilesArchive(url);
+    const hdr = await arch.getHeader();
+    atlasHydroState.pmtilesArchives.set(url, arch);
+    const rec = { url, minZoom: hdr.minZoom, maxZoom: hdr.maxZoom };
+    diagnosticLayerState.loadedUrls.set(spec.key, rec);
+    return rec;
+  } catch (_) {
+    diagnosticLayerState.unavailable.add(spec.key);
+    return null;
+  }
+}
+
+function applyActiveDiagnosticLayers() {
+  if (!map || !map.getStyle()) return;
+  for (const spec of DIAGNOSTIC_PMTILES_SPECS) {
+    const on = Boolean(diagnosticLayerState.enabled[spec.key]);
+    const rec = diagnosticLayerState.loadedUrls.get(spec.key);
+    if (!on || !rec) {
+      for (const lid of [spec.lineLayerId, spec.pointLayerId]) {
+        if (lid && map.getLayer(lid)) {
+          try { map.setLayoutProperty(lid, 'visibility', 'none'); } catch (_) {}
+        }
+      }
+      continue;
+    }
+    if (!map.getSource(spec.sourceId)) {
+      map.addSource(spec.sourceId, {
+        type: 'vector',
+        tiles: [`pmtiles://${rec.url}/{z}/{x}/{y}`],
+        minzoom: rec.minZoom ?? 6,
+        maxzoom: rec.maxZoom ?? 14,
+      });
+    }
+    if (spec.lineLayerId) {
+      if (!map.getLayer(spec.lineLayerId)) {
+        try {
+          map.addLayer({
+            id: spec.lineLayerId,
+            type: 'line',
+            source: spec.sourceId,
+            'source-layer': spec.sourceLayer,
+            paint: {
+              'line-color': spec.color,
+              'line-width': ['interpolate', ['linear'], ['zoom'], 6, 1.8, 12, 2.8, 15, 3.6],
+              'line-opacity': 0.95,
+              'line-dasharray': spec.key === 'drainage_divides' ? [4, 2] : [2, 0],
+            },
+          });
+        } catch (err) {
+          console.error('diag addLayer failed', spec.lineLayerId, err);
+        }
+      } else {
+        try { map.setLayoutProperty(spec.lineLayerId, 'visibility', 'visible'); } catch (_) {}
+      }
+    }
+    if (spec.pointLayerId) {
+      if (!map.getLayer(spec.pointLayerId)) {
+        try {
+          map.addLayer({
+            id: spec.pointLayerId,
+            type: 'circle',
+            source: spec.sourceId,
+            'source-layer': spec.sourceLayer,
+            paint: {
+              'circle-color': spec.key === 'coastal_audit'
+                ? ['case', ['==', ['get', 'code'], 'OK'], '#10b981', '#e11d48']
+                : spec.color,
+              'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 4.5, 12, 6.5, 15, 8.5],
+              'circle-stroke-color': '#ffffff',
+              'circle-stroke-width': 1.5,
+              'circle-opacity': 0.96,
+            },
+          });
+        } catch (err) {
+          console.error('diag addLayer failed', spec.pointLayerId, err);
+        }
+      } else {
+        try { map.setLayoutProperty(spec.pointLayerId, 'visibility', 'visible'); } catch (_) {}
+      }
+    }
+  }
+}
+
+function mountEngineeringDiagnosticsControls() {
+  if (diagnosticLayerState.mounted) return;
+  const anchorEl = $('weather-legend');
+  if (!anchorEl || !anchorEl.parentElement) return;
+  diagnosticLayerState.mounted = true;
+  const details = document.createElement('details');
+  details.id = 'eng-diag-section';
+  details.style.cssText = 'margin-top:8px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.3);font-size:11px;';
+  const summary = document.createElement('summary');
+  summary.textContent = 'Engineering Diagnostics';
+  summary.style.cssText = 'cursor:pointer;font-weight:600;color:var(--ink-2, #475569);user-select:none;';
+  details.appendChild(summary);
+  const note = document.createElement('div');
+  note.textContent = 'Terrain confidence: Configuration agreement (uncalibrated)';
+  note.style.cssText = 'margin:4px 0 5px;font-size:10px;color:#64748b;line-height:1.3;';
+  details.appendChild(note);
+  for (const spec of DIAGNOSTIC_PMTILES_SPECS) {
+    const label = document.createElement('label');
+    label.className = 'ov-toggle';
+    label.style.marginTop = '3px';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.id = spec.checkboxId;
+    cb.checked = false;
+    const sw = document.createElement('span');
+    sw.style.cssText = `display:inline-block;width:9px;height:9px;border-radius:2px;background:${spec.color};flex:0 0 9px;`;
+    const tx = document.createElement('span');
+    tx.textContent = spec.label;
+    label.appendChild(cb);
+    label.appendChild(sw);
+    label.appendChild(tx);
+    details.appendChild(label);
+    cb.addEventListener('change', async () => {
+      diagnosticLayerState.enabled[spec.key] = cb.checked;
+      if (cb.checked) {
+        const rec = await ensureDiagnosticPmtilesLoaded(spec);
+        if (!rec) {
+          cb.checked = false;
+          cb.disabled = true;
+          tx.textContent = `${spec.label} (unavailable)`;
+          diagnosticLayerState.enabled[spec.key] = false;
+          return;
+        }
+      }
+      // Toggle visibility across all created sublayers for this diagnostic spec
+      const st = map?.getStyle();
+      if (st && Array.isArray(st.layers)) {
+        for (const l of st.layers) {
+          if (l.id && ((spec.lineLayerId && l.id === spec.lineLayerId) || (spec.pointLayerId && l.id === spec.pointLayerId))) {
+            try { map.setLayoutProperty(l.id, 'visibility', cb.checked ? 'visible' : 'none'); } catch (_) {}
+          }
+        }
+      }
+      if (cb.checked) applyActiveDiagnosticLayers();
+    });
+  }
+  anchorEl.parentElement.appendChild(details);
 }
 
 async function probeAtlasCatchmentsPmtiles() {
