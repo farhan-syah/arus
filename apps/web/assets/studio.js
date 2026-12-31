@@ -690,6 +690,7 @@ class LocateMeControl {
     renderSecondaryLiveOverlays(false);
     updateFrameTelemetry();
     updateLiveMetrics();
+    updateHonestyPill();
     try {
       const c = map.getCenter();
       const z = map.getZoom();
@@ -5593,6 +5594,7 @@ async function fetchOnePrecomputedLiveBasin(id) {
     if (frames.length) {
       const { dx_m, tier } = resolveLiveBasinResolution(grid);
       state.liveOverlays.set(id, { grid, frames, rainGrid, lastKey: '', dx_m, tier });
+      updateHonestyPill();
       return true;
     }
   } catch (_) {
@@ -6524,12 +6526,84 @@ function updateFrameTelemetry() {
     : `${c.lat.toFixed(2)}°, ${c.lng.toFixed(2)}° · ${rainPart}${windPart}`;
 }
 
+function getProductCapabilities() {
+  if (map && state.liveOverlays && state.liveOverlays.size > 0) {
+    const c = map.getCenter();
+    if (c && Number.isFinite(c.lng) && Number.isFinite(c.lat)) {
+      let best = null;
+      let bestDx = Infinity;
+      for (const ov of state.liveOverlays.values()) {
+        const b = ov?.grid?.metadata?.wgs84_bounds;
+        if (!Array.isArray(b) || b.length !== 4) continue;
+        if (c.lng < b[0] || c.lng > b[2] || c.lat < b[1] || c.lat > b[3]) continue;
+        const caps = ov.grid?.metadata?.product_capabilities || ov.grid?.product_capabilities || null;
+        if (!caps) continue;
+        const dx = Number.isFinite(ov.dx_m) ? ov.dx_m : Number(ov.grid?.metadata?.dx_m || Infinity);
+        if (dx < bestDx) {
+          bestDx = dx;
+          best = caps;
+        }
+      }
+      if (best) return best;
+    }
+  }
+  return state.grid?.metadata?.product_capabilities || state.grid?.product_capabilities || null;
+}
+
+function isLayerAvailable(layer) {
+  const caps = getProductCapabilities();
+  if (!caps) return true;
+  if (layer === 'velocity') return caps.velocity_available !== false;
+  if (layer === 'hazard') return caps.hazard_available !== false;
+  if (layer === 'arrival') return caps.arrival_time_available !== false;
+  return true;
+}
+
+function syncLayerCapabilityButtons() {
+  let fellBack = false;
+  document.querySelectorAll('[data-layer]').forEach((el) => {
+    const l = el.dataset.layer;
+    if (l === 'depth' || l === 'diff') return;
+    const avail = isLayerAvailable(l);
+    el.disabled = !avail;
+    el.classList.toggle('unavailable', !avail);
+    el.setAttribute('aria-disabled', String(!avail));
+    el.style.opacity = avail ? '' : '0.45';
+    el.style.cursor = avail ? '' : 'not-allowed';
+    if (!avail) {
+      el.title = 'Unavailable in observation projection mode';
+      if (state.layer === l) fellBack = true;
+    } else if (el.title === 'Unavailable in observation projection mode') {
+      el.title = '';
+    }
+  });
+  if (fellBack && state.layer !== 'depth') {
+    setLayer('depth');
+  }
+}
+
 function updateHonestyPill() {
   const pill = $('honesty-pill');
   const txt = $('honesty-text');
   if (!state.grid) return;
-  const ok = state.grid.budget_assessment.passed;
-  const res = Math.abs(state.grid.water_budget.residual_m3);
+  syncLayerCapabilityButtons();
+  const caps = getProductCapabilities();
+  if (caps && (caps.water_balance_applicable === false || caps.hydraulic_simulation === false)) {
+    const demM = Number.isFinite(Number(caps.source_dem_resolution_m))
+      ? Math.round(Number(caps.source_dem_resolution_m))
+      : 30;
+    const rawDx = Number.isFinite(Number(caps.analytical_grid_resolution_m))
+      ? Number(caps.analytical_grid_resolution_m)
+      : Number(state.grid?.metadata?.dx_m);
+    const dxLabel = Number.isFinite(rawDx) && rawDx > 0 ? ` · Grid ${Math.round(rawDx)} m` : '';
+    pill.classList.remove('fail');
+    pill.title = `DEM ${demM} m${dxLabel} · Observation projection (non-conservative terrain view)`;
+    txt.textContent = 'Live · Observation Projection';
+    updateFrameTelemetry();
+    return;
+  }
+  const ok = state.grid.budget_assessment?.passed !== false;
+  const res = Math.abs(Number(state.grid.water_budget?.residual_m3 || 0));
   const prov = state.grid.metadata.terrain_provenance;
   const isPres = document.documentElement.dataset.presentation === 'true';
   const isLivePublic = state.profile === 'public';
@@ -7455,6 +7529,7 @@ function setLayer(layer) {
   syncDiffLayerVisibility();
   if (layer === 'diff' && !state.diffData) layer = 'depth';
   if (!['depth', 'velocity', 'hazard', 'arrival', 'diff'].includes(layer)) layer = 'depth';
+  if (!isLayerAvailable(layer)) layer = 'depth';
   state.layer = layer;
   document.querySelectorAll('[data-layer]').forEach((el) => {
     el.classList.toggle('active', el.dataset.layer === layer);

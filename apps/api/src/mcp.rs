@@ -3492,12 +3492,47 @@ fn tool_get_system_status(state: &ApiState) -> Result<Value, String> {
     }
 
     let regions_vec: Vec<String> = active_regions.into_iter().collect();
+    let product_capabilities = dir.and_then(|d| {
+        let live_dir = d.join("live");
+        let entries = std::fs::read_dir(live_dir).ok()?;
+        let mut caps = Vec::new();
+        for ent in entries.flatten() {
+            let gp = ent.path().join("grid.json");
+            if !gp.is_file() {
+                continue;
+            }
+            let Ok(txt) = std::fs::read_to_string(&gp) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                continue;
+            };
+            if let Some(pc) = val.get("product_capabilities") {
+                let basin_id = ent.file_name().to_string_lossy().into_owned();
+                caps.push(json!({
+                    "basin_id": basin_id,
+                    "product": pc.get("product"),
+                    "source_dem_resolution_m": pc.get("source_dem_resolution_m"),
+                    "analytical_grid_resolution_m": pc.get("analytical_grid_resolution_m"),
+                    "hydraulic_simulation": pc.get("hydraulic_simulation"),
+                }));
+            }
+        }
+        caps.sort_by(|a, b| {
+            a["basin_id"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["basin_id"].as_str().unwrap_or(""))
+        });
+        (!caps.is_empty()).then_some(Value::Array(caps))
+    });
     Ok(json!({
         "about": build_about_payload(state),
         "subsystems": subsystems,
         "coverage_bbox": Value::Object(coverage_bbox),
         "active_regions": regions_vec,
         "presets": presets,
+        "product_capabilities": product_capabilities,
         "recent_verification": recent_verification,
         "meta": meta.build(),
     }))
@@ -5983,6 +6018,215 @@ fn sample_upstream_catchment_rain(
     }))
 }
 
+/// Normalizes waterway names by stripping generic prefixes so Atlas and flow-graph names match.
+fn normalize_river_name_key(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    let cleaned: String = lower
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c.is_ascii_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let mut tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    while let Some(&first) = tokens.first() {
+        if matches!(first, "sungai" | "sg" | "batang" | "btg" | "river" | "kuala") {
+            tokens.remove(0);
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = tokens.last() {
+        if matches!(last, "river" | "sungai" | "sg") {
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+    tokens.join(" ")
+}
+
+/// Finds the canonical `BasinFlowGraph` reach matching an Atlas river name within `5 km`,
+/// ranking by Strahler order DESC, upstream contributing area DESC, and distance ASC.
+fn resolve_canonical_bfg_trace(
+    bfg_idx: &arus_hydraulics::BasinFlowIndex,
+    lat: f64,
+    lon: f64,
+    atlas_river_name: &str,
+    max_nodes: usize,
+) -> Option<arus_hydraulics::DownstreamTraceResult> {
+    let target_key = normalize_river_name_key(atlas_river_name);
+    if target_key.is_empty() {
+        return None;
+    }
+    let graph = bfg_idx.graph();
+    let ti = (lat / graph.tile_deg).floor() as i64;
+    let tj = (lon / graph.tile_deg).floor() as i64;
+
+    let reach_idx_by_id: HashMap<&str, usize> = graph
+        .reaches
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.reach_id.as_str(), i))
+        .collect();
+    let basin_name_by_id: HashMap<&str, &str> = graph
+        .basins
+        .iter()
+        .map(|b| (b.basin_id.as_str(), b.name.as_str()))
+        .collect();
+
+    let mut best: Option<(u32, f64, f64, usize)> = None; // (order, area_km2, -dist_km, reach_idx)
+    let mut best_dist_km = f64::INFINITY;
+    let mut best_reach_idx: Option<usize> = None;
+
+    for di in -1..=1 {
+        for dj in -1..=1 {
+            let key = format!("{}:{}", ti + di, tj + dj);
+            let Some(entries) = graph.tile_index.get(&key) else {
+                continue;
+            };
+            for e in entries {
+                let d_km = haversine_km(lat, lon, e.rep_lat, e.rep_lon);
+                if d_km > 5.0 {
+                    continue;
+                }
+                for cand_id in [Some(e.reach_id.as_str()), e.alt_reach_id.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(&ridx) = reach_idx_by_id.get(cand_id) else {
+                        continue;
+                    };
+                    let reach = &graph.reaches[ridx];
+                    if normalize_river_name_key(&reach.name) != target_key {
+                        continue;
+                    }
+                    let cand = (reach.strahler_order, reach.upstream_area_km2, -d_km, ridx);
+                    let is_better = match best {
+                        None => true,
+                        Some((bo, ba, bnd, _)) => {
+                            cand.0 > bo
+                                || (cand.0 == bo && cand.1 > ba + 1e-6)
+                                || (cand.0 == bo && (cand.1 - ba).abs() <= 1e-6 && cand.2 > bnd)
+                        }
+                    };
+                    if is_better {
+                        best = Some(cand);
+                        best_dist_km = d_km;
+                        best_reach_idx = Some(ridx);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback scan over named reaches using rain_sample_points / confluence / gauges within 5 km
+    // (covers reaches omitted from tile_index primary entries).
+    if best_reach_idx.is_none() {
+        for (ridx, reach) in graph.reaches.iter().enumerate() {
+            if normalize_river_name_key(&reach.name) != target_key {
+                continue;
+            }
+            let mut min_d = f64::INFINITY;
+            for &[rlat, rlon, _] in &reach.rain_sample_points {
+                min_d = min_d.min(haversine_km(lat, lon, rlat, rlon));
+            }
+            if let (Some(clat), Some(clon)) = (reach.confluence_lat, reach.confluence_lon) {
+                min_d = min_d.min(haversine_km(lat, lon, clat, clon));
+            }
+            for g in &reach.gauges {
+                min_d = min_d.min(haversine_km(lat, lon, g.lat, g.lon));
+            }
+            if min_d <= 5.0 {
+                let cand = (reach.strahler_order, reach.upstream_area_km2, -min_d, ridx);
+                let is_better = match best {
+                    None => true,
+                    Some((bo, ba, bnd, _)) => {
+                        cand.0 > bo
+                            || (cand.0 == bo && cand.1 > ba + 1e-6)
+                            || (cand.0 == bo && (cand.1 - ba).abs() <= 1e-6 && cand.2 > bnd)
+                    }
+                };
+                if is_better {
+                    best = Some(cand);
+                    best_dist_km = min_d;
+                    best_reach_idx = Some(ridx);
+                }
+            }
+        }
+    }
+
+    let start_idx = best_reach_idx?;
+    let start_reach = &graph.reaches[start_idx];
+    let mut chain = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut cur_idx = Some(start_idx);
+    let mut cum_km = 0.0_f64;
+    let mut order = 0usize;
+    let mut constraints = Vec::new();
+
+    while let Some(idx) = cur_idx {
+        if order >= max_nodes || !visited.insert(idx) {
+            break;
+        }
+        let r = &graph.reaches[idx];
+        if r.regulated_by_dam {
+            constraints.push(format!("regulated_by_dam:{}", r.reach_id));
+        }
+        if r.tidal_backwater_zone {
+            constraints.push(format!("tidal_backwater_zone:{}", r.reach_id));
+        }
+        chain.push(arus_hydraulics::DownstreamChainNode {
+            order,
+            reach_id: r.reach_id.clone(),
+            river_name: r.name.clone(),
+            cumulative_dem_d8_km: cum_km,
+            mean_slope: r.mean_slope,
+            regulated_by_dam: r.regulated_by_dam,
+            tidal_backwater_zone: r.tidal_backwater_zone,
+            confluence_label: r.confluence_label.clone(),
+            gauges: r.gauges.clone(),
+            hydraulic_travel_window_h: r.travel_window_h.clone(),
+        });
+        cum_km += r.dem_d8_distance_km.max(0.0);
+        order += 1;
+        cur_idx = r
+            .downstream_reach_id
+            .as_deref()
+            .and_then(|id| reach_idx_by_id.get(id).copied());
+    }
+
+    let bname = basin_name_by_id
+        .get(start_reach.basin_id.as_str())
+        .copied()
+        .unwrap_or(start_reach.basin_id.as_str())
+        .to_owned();
+    let upstream_rain_samples = bfg_idx.upstream_rain_sample_points(start_idx);
+
+    Some(arus_hydraulics::DownstreamTraceResult {
+        snap: arus_hydraulics::BasinSnapResult {
+            basin_id: start_reach.basin_id.clone(),
+            basin_name: bname,
+            reach_id: start_reach.reach_id.clone(),
+            reach_name: start_reach.name.clone(),
+            snap_distance_km: best_dist_km,
+            divide_distance_km: None,
+            near_divide: false,
+            alternative_basin_id: None,
+            alternative_basin_name: None,
+            alternative_reach_id: None,
+            alternative_reach_name: None,
+        },
+        upstream_area_km2: start_reach.upstream_area_km2,
+        upstream_rain_samples,
+        downstream_chain: chain,
+        constraints,
+    })
+}
+
 fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String> {
     let has_lat_lon = args.get("lat").is_some() || args.get("lon").is_some();
     let station_id = args.get("station_id").and_then(value_as_nonempty_str);
@@ -6035,8 +6279,38 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
     };
 
     let graph = bfg_loaded.data.graph();
+    let atlas_identity = match (lat_lon, dir) {
+        (Some((lat, lon)), Some(d)) => crate::query_atlas_hydro_at(d, lat, lon),
+        _ => None,
+    };
+    let mut crosswalk_status = "bfg_fallback";
+    let mut snap_source = "basin_flow_graph";
     let trace_opt = if let Some((lat, lon)) = lat_lon {
-        bfg_loaded.data.trace_from_lat_lon(lat, lon, max_nodes)
+        let mut canonical_hit = None;
+        if let Some(ref aid) = atlas_identity
+            && aid.get("found").and_then(|v| v.as_bool()).unwrap_or(false)
+            && let Some(rname) = aid
+                .get("river_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        {
+            if let Some(tr) =
+                resolve_canonical_bfg_trace(&bfg_loaded.data, lat, lon, rname, max_nodes)
+            {
+                let in_corr = aid
+                    .get("in_corridor")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                crosswalk_status = if in_corr {
+                    "canonical_corridor_match"
+                } else {
+                    "atlas_name_match"
+                };
+                snap_source = "atlas_corridor";
+                canonical_hit = Some(tr);
+            }
+        }
+        canonical_hit.or_else(|| bfg_loaded.data.trace_from_lat_lon(lat, lon, max_nodes))
     } else if let Some(ref sid) = station_id {
         bfg_loaded.data.trace_from_station_id(sid, max_nodes)
     } else {
@@ -6216,6 +6490,9 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
         "coverage": true,
         "forecast_status": "topology_and_observed_only",
         "live_gauges_status": live_gauges_status,
+        "crosswalk_status": crosswalk_status,
+        "snap_source": snap_source,
+        "atlas_identity": atlas_identity,
         "snap": Value::Object(snap_obj),
         "upstream_rain": upstream_rain,
         "downstream_chain": chain_out,
@@ -8318,6 +8595,190 @@ mod tests {
         )?;
         assert_eq!(br["top_alerts"][0]["ibf_tier"], "red");
         assert_eq!(br["top_alerts"][0]["hydro_status"], "danger");
+
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_trace_downstream_prefers_atlas_corridor_mainstem_over_closer_tributary()
+    -> Result<(), String> {
+        let (_tmp, state) = build_fixture_state()?;
+        let ctx_dir = state.context_dir.as_deref().unwrap();
+
+        // Build synthetic hydro-corridors.geojson with a wide mainstem corridor covering (2.01, 112.85).
+        let atlas_dir = ctx_dir.join("river-atlas/compiled");
+        std::fs::create_dir_all(&atlas_dir).map_err(|e| e.to_string())?;
+        let geojson = json!({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {
+                        "kind": "corridor",
+                        "reach_id": 3009,
+                        "river_id": "river:1:alpha",
+                        "river_name": "Alpha Mainstem",
+                        "width_m": 280.0
+                    },
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[
+                            [112.845, 2.005],
+                            [112.855, 2.005],
+                            [112.855, 2.015],
+                            [112.845, 2.015],
+                            [112.845, 2.005]
+                        ]]
+                    }
+                },
+                {
+                    "type": "Feature",
+                    "properties": {
+                        "kind": "centerline",
+                        "reach_id": 3009,
+                        "river_id": "river:1:alpha",
+                        "river_name": "Alpha Mainstem",
+                        "width_m": 280.0
+                    },
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": [
+                            [112.850, 2.005],
+                            [112.850, 2.015]
+                        ]
+                    }
+                }
+            ]
+        });
+        std::fs::write(
+            atlas_dir.join("hydro-corridors.geojson"),
+            serde_json::to_string(&geojson).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Build BasinFlowGraph where an unrelated order-1 creek is MUCH closer than the mainstem rep point.
+        let mut tile_index: std::collections::BTreeMap<String, Vec<arus_hydraulics::TileReachEntry>> =
+            std::collections::BTreeMap::new();
+        let ti = (2.01_f64 / 0.05).floor() as i64;
+        let tj = (112.85_f64 / 0.05).floor() as i64;
+        tile_index.insert(
+            format!("{ti}:{tj}"),
+            vec![
+                arus_hydraulics::TileReachEntry {
+                    reach_id: "b_side:1".into(),
+                    basin_id: "b_side".into(),
+                    rep_lat: 2.0102,
+                    rep_lon: 112.8502,
+                    divide_distance_km: Some(0.5),
+                    alt_reach_id: Some("b_main:200".into()),
+                    alt_basin_id: Some("b_main".into()),
+                },
+                arus_hydraulics::TileReachEntry {
+                    reach_id: "b_main:200".into(),
+                    basin_id: "b_main".into(),
+                    rep_lat: 2.020,
+                    rep_lon: 112.860,
+                    divide_distance_km: None,
+                    alt_reach_id: None,
+                    alt_basin_id: None,
+                },
+            ],
+        );
+        let graph = arus_hydraulics::BasinFlowGraph {
+            schema_version: arus_hydraulics::BASIN_FLOW_GRAPH_SCHEMA_VERSION.into(),
+            generated_utc: "2026-12-31T00:00:00Z".into(),
+            dem_source: "synthetic".into(),
+            dem_resolution_m: 30,
+            coverage_bbox: arus_hydraulics::CoverageBbox {
+                south: 1.9,
+                west: 112.7,
+                north: 2.2,
+                east: 113.0,
+            },
+            tile_deg: 0.05,
+            basins: vec![
+                arus_hydraulics::BasinFlowBasin {
+                    basin_id: "b_side".into(),
+                    name: "Side Creek Basin".into(),
+                    outlet_lat: 2.01,
+                    outlet_lon: 112.85,
+                    area_km2: 130.5,
+                    bbox: [112.7, 1.9, 113.0, 2.2],
+                },
+                arus_hydraulics::BasinFlowBasin {
+                    basin_id: "b_main".into(),
+                    name: "Alpha Basin".into(),
+                    outlet_lat: 2.02,
+                    outlet_lon: 112.86,
+                    area_km2: 12000.0,
+                    bbox: [112.7, 1.9, 113.0, 2.2],
+                },
+            ],
+            reaches: vec![
+                arus_hydraulics::BasinFlowReach {
+                    reach_id: "b_side:1".into(),
+                    basin_id: "b_side".into(),
+                    name: "Small Side Creek".into(),
+                    strahler_order: 1,
+                    downstream_reach_id: None,
+                    confluence_lat: None,
+                    confluence_lon: None,
+                    confluence_label: None,
+                    dem_d8_distance_km: 2.0,
+                    head_elev_m: 50.0,
+                    tail_elev_m: 40.0,
+                    mean_slope: 0.005,
+                    local_area_km2: 130.5,
+                    upstream_area_km2: 130.5,
+                    regulated_by_dam: false,
+                    tidal_backwater_zone: false,
+                    rain_sample_points: vec![[2.01, 112.85, 1.0]],
+                    gauges: vec![],
+                    travel_window_h: None,
+                },
+                arus_hydraulics::BasinFlowReach {
+                    reach_id: "b_main:200".into(),
+                    basin_id: "b_main".into(),
+                    name: "Alpha Mainstem".into(),
+                    strahler_order: 5,
+                    downstream_reach_id: None,
+                    confluence_lat: None,
+                    confluence_lon: None,
+                    confluence_label: None,
+                    dem_d8_distance_km: 15.0,
+                    head_elev_m: 20.0,
+                    tail_elev_m: 10.0,
+                    mean_slope: 0.0007,
+                    local_area_km2: 800.0,
+                    upstream_area_km2: 12000.0,
+                    regulated_by_dam: false,
+                    tidal_backwater_zone: false,
+                    rain_sample_points: vec![[2.02, 112.86, 1.0]],
+                    gauges: vec![],
+                    travel_window_h: None,
+                },
+            ],
+            tile_index,
+        };
+        std::fs::write(
+            ctx_dir.join("basin-flow-graph.v1.json"),
+            serde_json::to_string(&graph).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let res = run_tool(
+            &state,
+            "trace_downstream",
+            json!({ "lat": 2.01, "lon": 112.8501 }),
+        )?;
+        assert_eq!(res["status"], "ok");
+        assert_eq!(res["crosswalk_status"], "canonical_corridor_match");
+        assert_eq!(res["snap_source"], "atlas_corridor");
+        assert_eq!(res["atlas_identity"]["in_corridor"], true);
+        assert_eq!(res["atlas_identity"]["reach_id"], 3009);
+        assert_eq!(res["snap"]["reach_id"], "b_main:200");
+        assert_eq!(res["snap"]["reach_name"], "Alpha Mainstem");
+        assert_eq!(res["snap"]["near_divide"], false);
 
         Ok(())
     }

@@ -2287,6 +2287,37 @@ fn query_atlas_index(
     })
 }
 
+/// Synchronously queries the mtime+size-cached Atlas hydro corridor index for `(lat, lon)`.
+pub(crate) fn query_atlas_hydro_at(
+    dir: &std::path::Path,
+    lat: f64,
+    lon: f64,
+) -> Option<serde_json::Value> {
+    let path = resolve_data_file(dir, "river-atlas/compiled/hydro-corridors.geojson")?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let len = meta.len();
+
+    let lock = ATLAS_HYDRO_QUERY_CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    let needs_load = lock
+        .read()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .map(|c| c.path != path || c.mtime != mtime || c.len != len)
+        })
+        .unwrap_or(true);
+    if needs_load {
+        let built = build_atlas_hydro_index(path, mtime, len)?;
+        if let Ok(mut wg) = lock.write() {
+            *wg = Some(built);
+        }
+    }
+    let guard = lock.read().ok()?;
+    let cached = guard.as_ref()?;
+    Some(query_atlas_index(cached, lat, lon))
+}
+
 async fn get_atlas_query(
     State(state): State<ApiState>,
     Query(q): Query<AtlasQueryParams>,
@@ -2302,34 +2333,10 @@ async fn get_atlas_query(
         return StatusCode::NOT_FOUND.into_response();
     };
     let (lat, lon) = (q.lat, q.lon);
-    let result = tokio::task::spawn_blocking(move || -> Option<serde_json::Value> {
-        let path = resolve_data_file(&dir, "river-atlas/compiled/hydro-corridors.geojson")?;
-        let meta = std::fs::metadata(&path).ok()?;
-        let mtime = meta.modified().ok()?;
-        let len = meta.len();
-
-        let lock = ATLAS_HYDRO_QUERY_CACHE.get_or_init(|| std::sync::RwLock::new(None));
-        let needs_load = lock
-            .read()
-            .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .map(|c| c.path != path || c.mtime != mtime || c.len != len)
-            })
-            .unwrap_or(true);
-        if needs_load {
-            let built = build_atlas_hydro_index(path, mtime, len)?;
-            if let Ok(mut wg) = lock.write() {
-                *wg = Some(built);
-            }
-        }
-        let guard = lock.read().ok()?;
-        let cached = guard.as_ref()?;
-        Some(query_atlas_index(cached, lat, lon))
-    })
-    .await
-    .ok()
-    .flatten();
+    let result = tokio::task::spawn_blocking(move || query_atlas_hydro_at(&dir, lat, lon))
+        .await
+        .ok()
+        .flatten();
 
     match result {
         Some(payload) => (StatusCode::OK, Json(payload)).into_response(),
@@ -4380,6 +4387,7 @@ mod job_queue_tests {
             network,
             downstream_stage_m: 12.0,
             coastal_hat_m: None,
+            bank_interfaces: Vec::new(),
             spin_up_infiltration_m: Vec::new(),
             spin_up_pet_m: Vec::new(),
             spin_up_dt_s: 86_400.0,
@@ -4686,6 +4694,7 @@ mod job_queue_tests {
             network,
             downstream_stage_m: 12.0,
             coastal_hat_m: None,
+            bank_interfaces: Vec::new(),
             spin_up_infiltration_m: Vec::new(),
             spin_up_pet_m: Vec::new(),
             spin_up_dt_s: 86_400.0,
