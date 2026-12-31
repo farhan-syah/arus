@@ -1134,19 +1134,18 @@ function bindAtlasHydroInteractions() {
     map.getCanvas().style.cursor = '';
     setHoveredReach(-1);
   };
-function setSelectedCatchmentFilter(reachId) {
+function setSelectedCatchmentSegments(segmentIds) {
   if (!map) return;
-  const hasId = reachId !== null && reachId !== undefined && reachId !== '' && Number(reachId) !== -1;
-  const idNum = hasId && Number.isFinite(Number(reachId)) ? Number(reachId) : -1;
-  const idStr = hasId ? String(reachId) : '';
-  const filter = hasId
+  const list = Array.isArray(segmentIds)
+    ? [...new Set(segmentIds.map((s) => String(s ?? '').trim()).filter(Boolean))]
+    : (segmentIds ? [String(segmentIds).trim()].filter(Boolean) : []);
+  const filter = list.length > 0
     ? [
         'any',
-        ['==', ['to-number', ['coalesce', ['get', 'parent_reach_id'], -1]], idNum],
-        ['==', ['to-string', ['coalesce', ['get', 'parent_reach_id'], '']], idStr],
-        ['==', ['to-string', ['coalesce', ['get', 'reach_id'], '']], idStr],
+        ['in', ['to-string', ['coalesce', ['get', 'segment_id'], '']], ['literal', list]],
+        ['in', ['to-string', ['coalesce', ['get', 'reach_id'], '']], ['literal', list]],
       ]
-    : ['==', ['get', 'parent_reach_id'], -1];
+    : ['==', ['get', 'reach_id'], '__none__'];
   for (const lid of ['arus-atlas-catchment-fill', 'arus-atlas-catchment-line']) {
     if (map.getLayer(lid)) {
       try {
@@ -1154,23 +1153,6 @@ function setSelectedCatchmentFilter(reachId) {
       } catch (_) {}
     }
   }
-}
-
-function queryCatchmentPropsForReach(reachId) {
-  if (!map || !map.getSource('arus-atlas-catchments')) return null;
-  const idStr = String(reachId ?? '');
-  const idNum = Number.isFinite(Number(reachId)) ? Number(reachId) : NaN;
-  try {
-    const feats = map.querySourceFeatures('arus-atlas-catchments', { sourceLayer: 'catchments' });
-    for (const f of feats) {
-      const cp = f?.properties || {};
-      const pid = cp.parent_reach_id;
-      if (String(pid ?? '') === idStr || (Number.isFinite(idNum) && Number(pid) === idNum) || String(cp.reach_id ?? '') === idStr) {
-        return cp;
-      }
-    }
-  } catch (_) {}
-  return null;
 }
 
   const onClick = (e) => {
@@ -1182,53 +1164,120 @@ function queryCatchmentPropsForReach(reachId) {
       try { atlasHydroState.activePopup.remove(); } catch (_) {}
       atlasHydroState.activePopup = null;
     }
-    setSelectedCatchmentFilter(p.reach_id);
-    const cp = queryCatchmentPropsForReach(p.reach_id) || {};
-    const riverName = _escAtlas(p.river_name || cp.river_name || `Reach ${p.reach_id ?? ''}`.trim() || 'River Corridor');
+    setSelectedCatchmentSegments([]);
+    const clickSeq = (atlasHydroState.clickSeq = (atlasHydroState.clickSeq || 0) + 1);
+    const riverName = _escAtlas(p.river_name || `Reach ${p.reach_id ?? ''}`.trim() || 'River Corridor');
     const reachId = _escAtlas(p.reach_id ?? '—');
     const widthVal = Number(p.width_m);
     const widthStr = Number.isFinite(widthVal) ? `${widthVal.toFixed(1)} m` : '—';
     const depthVal = Number(p.bankfull_depth_m);
     const depthStr = Number.isFinite(depthVal) ? `${depthVal.toFixed(2)} m` : '—';
     const provStr = _escAtlas(p.provenance || '—');
-    const basinStr = _escAtlas(cp.basin_id || p.basin_id || '');
-    const subbasinStr = _escAtlas(cp.subbasin_id || p.subbasin_id || '');
-    const localAreaVal = Number(cp.local_area_km2);
-    const upAreaVal = Number(cp.upstream_area_km2);
-    const areaSrcStr = _escAtlas(cp.catchment_area_source || '');
-    const termStr = _escAtlas(cp.terminal_kind || '');
-    const hasCatchment = Boolean(basinStr || Number.isFinite(upAreaVal) || termStr);
-    const catchHtml = hasCatchment
-      ? `<div class="shelter-popup-grid" style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.35);">
-          ${basinStr ? `<div><div class="shelter-popup-k">Basin</div><div class="shelter-popup-v">${basinStr}${subbasinStr && subbasinStr !== basinStr ? ` · ${subbasinStr}` : ''}</div></div>` : ''}
-          ${termStr ? `<div><div class="shelter-popup-k">Terminal</div><div class="shelter-popup-v">${termStr}</div></div>` : ''}
-          ${Number.isFinite(localAreaVal) ? `<div><div class="shelter-popup-k">Local area</div><div class="shelter-popup-v">${localAreaVal.toFixed(1)} km²</div></div>` : ''}
-          ${Number.isFinite(upAreaVal) ? `<div><div class="shelter-popup-k">Upstream area</div><div class="shelter-popup-v">${upAreaVal.toFixed(1)} km²${areaSrcStr ? ` (${areaSrcStr})` : ''}</div></div>` : ''}
-        </div>`
-      : '';
-    const html = `
-      <div class="shelter-popup">
-        <div class="shelter-popup-title">${riverName}</div>
+    const rect = map.getContainer().getBoundingClientRect();
+    const w = rect.width || window.innerWidth || 1280;
+    const h = rect.height || window.innerHeight || 720;
+    const px = e.point ? e.point.x : w * 0.5;
+    const py = e.point ? e.point.y : h * 0.5;
+    // Middle vertical band: anchor left/right beside the river so neither top navbar nor bottom timeline overlaps.
+    const popupAnchor = (py > 260 && py < h - 260)
+      ? (px < w * 0.5 ? 'left' : 'right')
+      : (py < h * 0.45 ? 'top' : 'bottom');
+    const baseHtml = `
+      <div class="shelter-popup" style="box-sizing:border-box;width:100%;max-width:320px;padding-right:4px;overflow-wrap:anywhere;word-break:break-word;">
+        <div class="shelter-popup-title" style="padding-right:18px;">${riverName}</div>
         <div class="shelter-popup-sub">Atlas river corridor</div>
-        <div class="shelter-popup-grid">
+        <div class="shelter-popup-grid" style="gap:4px 10px;">
           <div><div class="shelter-popup-k">Reach ID</div><div class="shelter-popup-v">${reachId}</div></div>
           <div><div class="shelter-popup-k">Width</div><div class="shelter-popup-v">${widthStr}</div></div>
           <div><div class="shelter-popup-k">Bankfull depth</div><div class="shelter-popup-v">${depthStr}</div></div>
-          <div><div class="shelter-popup-k">Provenance</div><div class="shelter-popup-v">${provStr}</div></div>
+          <div><div class="shelter-popup-k">Provenance</div><div class="shelter-popup-v" style="overflow-wrap:anywhere;word-break:break-word;">${provStr}</div></div>
         </div>
-        ${catchHtml}
+        <div class="atlas-popup-canonical" style="margin-top:5px;padding-top:5px;border-top:1px solid rgba(148,163,184,0.35);font-size:11px;color:#64748b;overflow-wrap:anywhere;word-break:break-word;">
+          Resolving canonical segment…
+        </div>
       </div>`;
-    const popup = new maplibregl.Popup({ offset: 10, closeButton: true, closeOnClick: true, maxWidth: '280px' })
+    const popup = new maplibregl.Popup({ anchor: popupAnchor, offset: 12, closeButton: true, closeOnClick: true, maxWidth: '340px' })
       .setLngLat(e.lngLat)
-      .setHTML(html)
+      .setHTML(baseHtml)
       .addTo(map);
+    const popEl = popup.getElement();
+    if (popEl) popEl.style.zIndex = '40';
     atlasHydroState.activePopup = popup;
     popup.on('close', () => {
       if (atlasHydroState.activePopup === popup) {
         atlasHydroState.activePopup = null;
-        setSelectedCatchmentFilter(-1);
+        setSelectedCatchmentSegments([]);
       }
     });
+
+    const qLat = Number(e.lngLat.lat);
+    const qLon = Number(e.lngLat.lng);
+    fetch(apiUrl(`api/v1/atlas/query?lat=${qLat.toFixed(6)}&lon=${qLon.toFixed(6)}`))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((q) => {
+        if (!q || atlasHydroState.clickSeq !== clickSeq || atlasHydroState.activePopup !== popup) return;
+        const segId = q.segment_id ? String(q.segment_id) : '';
+        const upIds = Array.isArray(q.upstream_segment_ids)
+          ? q.upstream_segment_ids.map((s) => String(s)).filter(Boolean)
+          : [];
+        // Highlight ONLY the exact resolved segment by default (never every segment under parent_reach_id).
+        if (segId) {
+          setSelectedCatchmentSegments([segId]);
+        }
+        const host = popup.getElement()?.querySelector('.atlas-popup-canonical');
+        if (!host) return;
+        const chVal = Number(q.chainage_m);
+        const locVal = q.local_area_km2 === null || q.local_area_km2 === undefined ? NaN : Number(q.local_area_km2);
+        const upVal = q.upstream_area_km2 === null || q.upstream_area_km2 === undefined ? NaN : Number(q.upstream_area_km2);
+        const segHtml = segId ? _escAtlas(segId) : '—';
+        const chHtml = Number.isFinite(chVal) ? `${(chVal / 1000).toFixed(2)} km` : '—';
+        const locHtml = Number.isFinite(locVal) ? `${locVal.toFixed(1)} km²` : '—';
+        const upHtml = Number.isFinite(upVal) ? `${upVal.toFixed(1)} km²` : 'Unknown';
+        const statusHtml = _escAtlas(q.ownership_status || '—');
+        const srcHtml = _escAtlas(q.area_source || '—');
+        const revHtml = _escAtlas(q.graph_revision || '—');
+        const showUpBtn = upIds.length > 1 || (upIds.length === 1 && upIds[0] !== segId);
+        const btnHtml = showUpBtn
+          ? `<button type="button" class="atlas-up-toggle" style="margin-top:6px;width:100%;padding:4px 8px;font-size:11px;font-weight:600;border-radius:6px;border:1px solid #0284c7;background:rgba(14,165,233,0.10);color:#0369a1;cursor:pointer;">Highlight upstream catchment (${upIds.length})</button>`
+          : '';
+        host.style.color = '';
+        host.innerHTML = `
+          <div class="shelter-popup-grid" style="gap:4px 10px;">
+            <div><div class="shelter-popup-k">Segment ID</div><div class="shelter-popup-v" style="overflow-wrap:anywhere;">${segHtml}</div></div>
+            <div><div class="shelter-popup-k">Chainage</div><div class="shelter-popup-v">${chHtml}</div></div>
+            <div><div class="shelter-popup-k">Local area</div><div class="shelter-popup-v">${locHtml}</div></div>
+            <div><div class="shelter-popup-k">Upstream area</div><div class="shelter-popup-v">${upHtml}</div></div>
+            <div><div class="shelter-popup-k">Ownership</div><div class="shelter-popup-v">${statusHtml}</div></div>
+            <div><div class="shelter-popup-k">Area source</div><div class="shelter-popup-v" style="overflow-wrap:anywhere;word-break:break-word;">${srcHtml}</div></div>
+          </div>
+          <div class="shelter-popup-k" style="margin-top:4px;overflow-wrap:anywhere;">Graph rev: ${_escAtlas(revHtml)}</div>
+          ${btnHtml}`;
+        const btn = host.querySelector('.atlas-up-toggle');
+        if (btn) {
+          let showingUpstream = false;
+          btn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            showingUpstream = !showingUpstream;
+            if (showingUpstream) {
+              const allIds = segId ? [segId, ...upIds] : upIds;
+              setSelectedCatchmentSegments(allIds);
+              btn.textContent = 'Show selected segment only';
+              btn.style.background = '#0284c7';
+              btn.style.color = '#ffffff';
+            } else {
+              setSelectedCatchmentSegments(segId ? [segId] : []);
+              btn.textContent = `Highlight upstream catchment (${upIds.length})`;
+              btn.style.background = 'rgba(14,165,233,0.10)';
+              btn.style.color = '#0369a1';
+            }
+          });
+        }
+      })
+      .catch(() => {
+        if (atlasHydroState.clickSeq !== clickSeq || atlasHydroState.activePopup !== popup) return;
+        const host = popup.getElement()?.querySelector('.atlas-popup-canonical');
+        if (host) host.textContent = 'Canonical catchment lookup unavailable.';
+      });
   };
 
   for (const layerId of ['arus-atlas-corridor-fill', 'arus-atlas-centerline']) {
@@ -1363,7 +1412,7 @@ function applyAtlasHydroLayers() {
           type: 'fill',
           source: 'arus-atlas-catchments',
           'source-layer': 'catchments',
-          filter: ['==', ['get', 'parent_reach_id'], -1],
+          filter: ['==', ['get', 'reach_id'], '__none__'],
           paint: {
             'fill-color': isDark ? 'rgba(56, 189, 248, 0.18)' : 'rgba(14, 165, 233, 0.16)',
             'fill-opacity': 1.0,
@@ -1379,7 +1428,7 @@ function applyAtlasHydroLayers() {
           type: 'line',
           source: 'arus-atlas-catchments',
           'source-layer': 'catchments',
-          filter: ['==', ['get', 'parent_reach_id'], -1],
+          filter: ['==', ['get', 'reach_id'], '__none__'],
           paint: {
             'line-color': isDark ? '#38bdf8' : '#0284c7',
             'line-width': 1.6,

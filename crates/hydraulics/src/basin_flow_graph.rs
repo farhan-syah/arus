@@ -122,6 +122,19 @@ pub enum TerminalKind {
     Unresolved,
 }
 
+/// Explicit terrain ownership completeness classification for a reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerrainCoverage {
+    Complete,
+    Partial,
+    MissingDem,
+    NoOwnedCells,
+    ExternalDomain,
+    Ambiguous,
+    Unresolved,
+}
+
 /// One directed confluence-to-confluence reach in `basin-flow-graph`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BasinFlowReach {
@@ -135,6 +148,14 @@ pub struct BasinFlowReach {
     pub downstream_reach_id: Option<String>,
     #[serde(default)]
     pub terminal_kind: Option<TerminalKind>,
+    #[serde(default)]
+    pub terminal_confidence: Option<String>,
+    #[serde(default)]
+    pub ownership_status: Option<TerrainCoverage>,
+    #[serde(default)]
+    pub ownership_method: Option<String>,
+    #[serde(default)]
+    pub terrain_resolution_m: Option<u32>,
     #[serde(default)]
     pub confluence_lat: Option<f64>,
     #[serde(default)]
@@ -184,11 +205,17 @@ pub struct TileReachEntry {
     pub alt_basin_id: Option<String>,
 }
 
-/// Complete serializable `basin-flow-graph.v1` artifact.
+/// Complete serializable `basin-flow-graph` artifact.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BasinFlowGraph {
     pub schema_version: String,
     pub generated_utc: String,
+    #[serde(default)]
+    pub graph_revision: Option<String>,
+    #[serde(default)]
+    pub terrain_revision: Option<String>,
+    #[serde(default)]
+    pub atlas_revision: Option<String>,
     pub dem_source: String,
     pub dem_resolution_m: u32,
     pub coverage_bbox: CoverageBbox,
@@ -466,6 +493,10 @@ pub fn build_basin_flow_graph(
                 strahler_order: br.strahler_order,
                 downstream_reach_id,
                 terminal_kind: None,
+                terminal_confidence: None,
+                ownership_status: None,
+                ownership_method: None,
+                terrain_resolution_m: None,
                 confluence_lat: confluence_lat.map(round5),
                 confluence_lon: confluence_lon.map(round5),
                 confluence_label,
@@ -598,6 +629,9 @@ pub fn build_basin_flow_graph(
     BasinFlowGraph {
         schema_version: BASIN_FLOW_GRAPH_SCHEMA_VERSION.to_owned(),
         generated_utc: cfg.generated_utc.clone(),
+        graph_revision: None,
+        terrain_revision: None,
+        atlas_revision: None,
         dem_source: cfg.dem_source.clone(),
         dem_resolution_m: cfg.dem_resolution_m,
         coverage_bbox,
@@ -682,7 +716,13 @@ pub struct WeatherGridSpec {
 pub struct CsrRainEvaluation {
     pub mean_mm: Option<f64>,
     pub max_mm: Option<f64>,
+    pub ownership_method: String,
+    pub terrain_resolution_m: Option<u32>,
     pub mapped_reach_fraction: f64,
+    pub terrain_area_fraction: f64,
+    pub legacy_area_fraction: f64,
+    pub outside_weather_domain_area_fraction: f64,
+    pub missing_weather_area_fraction: f64,
     pub mapped_area_m2: f64,
     pub valid_area_m2: f64,
     pub weather_valid_area_fraction: Option<f64>,
@@ -704,6 +744,14 @@ pub struct CatchmentRainOperator {
     pub weather_cell_ids: Vec<usize>,
     pub intersection_area_m2: Vec<f64>,
     pub catchment_area_m2: Vec<f64>,
+    #[serde(default)]
+    pub ownership_method: Vec<String>,
+    #[serde(default)]
+    pub terrain_resolution_m: Vec<u32>,
+    #[serde(default)]
+    pub covered_area_km2: Vec<f64>,
+    #[serde(default)]
+    pub outside_domain_area_km2: Vec<f64>,
     #[serde(skip)]
     reach_idx_by_id: HashMap<String, usize>,
 }
@@ -827,7 +875,7 @@ impl CatchmentRainOperator {
     }
 
     /// Evaluates area-weighted precipitation over `reach_ids`, excluding missing/invalid
-    /// weather cells from both numerator and denominator.
+    /// weather cells (`None`, non-finite, or negative sentinel) from both numerator and denominator.
     pub fn evaluate_upstream_rain(
         &self,
         reach_ids: &[&str],
@@ -838,7 +886,13 @@ impl CatchmentRainOperator {
             return CsrRainEvaluation {
                 mean_mm: None,
                 max_mm: None,
+                ownership_method: "unknown".to_owned(),
+                terrain_resolution_m: None,
                 mapped_reach_fraction: 0.0,
+                terrain_area_fraction: 0.0,
+                legacy_area_fraction: 0.0,
+                outside_weather_domain_area_fraction: 0.0,
+                missing_weather_area_fraction: 0.0,
                 mapped_area_m2: 0.0,
                 valid_area_m2: 0.0,
                 weather_valid_area_fraction: None,
@@ -848,10 +902,14 @@ impl CatchmentRainOperator {
         }
         let mut mapped_reaches = 0usize;
         let mut mapped_area_m2 = 0.0_f64;
+        let mut terrain_area_m2 = 0.0_f64;
+        let mut legacy_area_m2 = 0.0_f64;
+        let mut outside_domain_m2 = 0.0_f64;
         let mut total_inter_area_m2 = 0.0_f64;
         let mut valid_area_m2 = 0.0_f64;
         let mut weighted_rain = 0.0_f64;
         let mut max_mm: Option<f64> = None;
+        let mut terrain_res_m: Option<u32> = None;
 
         for &rid in reach_ids {
             let row_opt = if !self.reach_idx_by_id.is_empty() {
@@ -870,6 +928,27 @@ impl CatchmentRainOperator {
             }
             mapped_reaches += 1;
             mapped_area_m2 += c_area;
+            let om = self
+                .ownership_method
+                .get(row)
+                .map(String::as_str)
+                .unwrap_or("legacy_partition");
+            if om == "fabdem_d8" {
+                terrain_area_m2 += c_area;
+                if let Some(&res) = self.terrain_resolution_m.get(row)
+                    && res > 0
+                {
+                    terrain_res_m = Some(terrain_res_m.map_or(res, |cur| cur.max(res)));
+                }
+            } else if om == "legacy_partition" {
+                legacy_area_m2 += c_area;
+            }
+            if let Some(&out_km2) = self.outside_domain_area_km2.get(row)
+                && out_km2.is_finite()
+                && out_km2 > 0.0
+            {
+                outside_domain_m2 += out_km2 * 1.0e6;
+            }
             for idx in s..e {
                 let cid = self.weather_cell_ids[idx];
                 let a = self.intersection_area_m2[idx];
@@ -879,6 +958,7 @@ impl CatchmentRainOperator {
                 total_inter_area_m2 += a;
                 if let Some(Some(p)) = weather_values.get(cid)
                     && p.is_finite()
+                    && *p >= 0.0
                 {
                     valid_area_m2 += a;
                     weighted_rain += a * p;
@@ -897,10 +977,46 @@ impl CatchmentRainOperator {
         } else {
             None
         };
+        let terrain_area_fraction = if mapped_area_m2 > 0.0 {
+            (terrain_area_m2 / mapped_area_m2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let legacy_area_fraction = if mapped_area_m2 > 0.0 {
+            (legacy_area_m2 / mapped_area_m2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let outside_weather_domain_area_fraction = if mapped_area_m2 > 0.0 {
+            (outside_domain_m2 / mapped_area_m2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let missing_weather_area_fraction = if total_inter_area_m2 > 0.0 {
+            ((total_inter_area_m2 - valid_area_m2).max(0.0) / total_inter_area_m2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ownership_method = if terrain_area_m2 > 0.0 && legacy_area_m2 > 0.0 {
+            "mixed"
+        } else if terrain_area_m2 > 0.0 {
+            "fabdem_d8"
+        } else if legacy_area_m2 > 0.0 {
+            "legacy_partition"
+        } else {
+            "unknown"
+        }
+        .to_owned();
         CsrRainEvaluation {
             mean_mm,
             max_mm,
+            ownership_method,
+            terrain_resolution_m: terrain_res_m,
             mapped_reach_fraction: mapped_reaches as f64 / total_reaches as f64,
+            terrain_area_fraction,
+            legacy_area_fraction,
+            outside_weather_domain_area_fraction,
+            missing_weather_area_fraction,
             mapped_area_m2,
             valid_area_m2,
             weather_valid_area_fraction,
@@ -916,6 +1032,10 @@ pub struct CatchmentRainCsrFile {
     pub schema_version: String,
     #[serde(default)]
     pub atlas_revision: String,
+    #[serde(default)]
+    pub graph_revision: Option<String>,
+    #[serde(default)]
+    pub terrain_revision: Option<String>,
     pub grids: HashMap<String, CatchmentRainOperator>,
 }
 
@@ -928,6 +1048,33 @@ impl CatchmentRainCsrFile {
             op.build_index();
         }
         Ok(parsed)
+    }
+
+    /// Checks whether this CSR artifact matches the loaded `BasinFlowGraph` revisions.
+    /// Returns `Ok(())` when compatible or when either side omits revision metadata.
+    pub fn validate_against_graph(&self, graph: &BasinFlowGraph) -> Result<(), String> {
+        if let (Some(a), Some(b)) = (self.graph_revision.as_deref(), graph.graph_revision.as_deref())
+            && a != b
+        {
+            return Err(format!("CSR graph_revision mismatch: csr={a}, graph={b}"));
+        }
+        if let (Some(a), Some(b)) = (
+            self.terrain_revision.as_deref(),
+            graph.terrain_revision.as_deref(),
+        ) && a != b
+        {
+            return Err(format!("CSR terrain_revision mismatch: csr={a}, graph={b}"));
+        }
+        if let Some(gb) = graph.atlas_revision.as_deref()
+            && !self.atlas_revision.is_empty()
+            && self.atlas_revision != gb
+        {
+            return Err(format!(
+                "CSR atlas_revision mismatch: csr={}, graph={gb}",
+                self.atlas_revision
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -945,6 +1092,8 @@ pub struct BasinFlowIndex {
     dist_to_ocean_from_start_m: Vec<Option<f64>>,
     is_true_junction_at_end: Vec<bool>,
     dist_to_next_junction_from_start_m: Vec<Option<f64>>,
+    terminal_kind_by_reach: Vec<Option<TerminalKind>>,
+    terminal_confidence_by_reach: Vec<Option<String>>,
 }
 
 impl BasinFlowIndex {
@@ -1030,12 +1179,16 @@ impl BasinFlowIndex {
         let mut dist_to_terminal_from_start_m = reach_len_m.clone();
         let mut dist_to_ocean_from_start_m: Vec<Option<f64>> = vec![None; n];
         let mut dist_to_next_junction_from_start_m: Vec<Option<f64>> = vec![None; n];
+        let mut terminal_kind_by_reach: Vec<Option<TerminalKind>> = vec![None; n];
+        let mut terminal_confidence_by_reach: Vec<Option<String>> = vec![None; n];
         let mut visited = vec![false; n];
         let mut queue = VecDeque::new();
         for i in 0..n {
             if ds_idx[i].is_none() {
                 visited[i] = true;
                 dist_to_terminal_from_start_m[i] = reach_len_m[i];
+                terminal_kind_by_reach[i] = graph.reaches[i].terminal_kind;
+                terminal_confidence_by_reach[i] = graph.reaches[i].terminal_confidence.clone();
                 if graph.reaches[i].terminal_kind == Some(TerminalKind::OceanOutlet) {
                     dist_to_ocean_from_start_m[i] = Some(reach_len_m[i]);
                 }
@@ -1053,6 +1206,8 @@ impl BasinFlowIndex {
                     reach_len_m[u] + dist_to_terminal_from_start_m[d];
                 dist_to_ocean_from_start_m[u] =
                     dist_to_ocean_from_start_m[d].map(|od| reach_len_m[u] + od);
+                terminal_kind_by_reach[u] = terminal_kind_by_reach[d];
+                terminal_confidence_by_reach[u] = terminal_confidence_by_reach[d].clone();
                 dist_to_next_junction_from_start_m[u] = if is_true_junction_at_end[u] {
                     Some(reach_len_m[u])
                 } else {
@@ -1073,6 +1228,8 @@ impl BasinFlowIndex {
             dist_to_ocean_from_start_m,
             is_true_junction_at_end,
             dist_to_next_junction_from_start_m,
+            terminal_kind_by_reach,
+            terminal_confidence_by_reach,
         }
     }
 
@@ -1117,6 +1274,62 @@ impl BasinFlowIndex {
             .get(idx)
             .copied()
             .flatten()
+    }
+
+    /// Precomputed `max_nodes`-invariant terminal kind for reach `idx`.
+    pub fn terminal_kind_for_reach(&self, idx: usize) -> Option<TerminalKind> {
+        self.terminal_kind_by_reach.get(idx).copied().flatten()
+    }
+
+    /// Precomputed `max_nodes`-invariant terminal confidence for reach `idx`.
+    pub fn terminal_confidence_for_reach(&self, idx: usize) -> Option<&str> {
+        self.terminal_confidence_by_reach
+            .get(idx)
+            .and_then(|o| o.as_deref())
+    }
+
+    /// Validates topology integrity (rejects dangling `downstream_reach_id` refs and cycles).
+    pub fn validate_topology(&self) -> Result<(), String> {
+        let n = self.graph.reaches.len();
+        let mut color = vec![0u8; n]; // 0=unvisited, 1=visiting, 2=done
+        for i in 0..n {
+            if let Some(ds) = self.graph.reaches[i].downstream_reach_id.as_deref()
+                && !self.reach_by_id.contains_key(ds)
+            {
+                return Err(format!(
+                    "dangling downstream_reach_id '{ds}' on reach '{}'",
+                    self.graph.reaches[i].reach_id
+                ));
+            }
+        }
+        for start in 0..n {
+            if color[start] != 0 {
+                continue;
+            }
+            let mut path = Vec::new();
+            let mut cur = Some(start);
+            while let Some(u) = cur {
+                if color[u] == 1 {
+                    return Err(format!(
+                        "directed cycle detected at reach '{}'",
+                        self.graph.reaches[u].reach_id
+                    ));
+                }
+                if color[u] == 2 {
+                    break;
+                }
+                color[u] = 1;
+                path.push(u);
+                cur = self.graph.reaches[u]
+                    .downstream_reach_id
+                    .as_deref()
+                    .and_then(|id| self.reach_by_id.get(id).copied());
+            }
+            for u in path {
+                color[u] = 2;
+            }
+        }
+        Ok(())
     }
 
     /// Collects all reach IDs in the upstream basin draining into `start_reach_idx` (inclusive).
@@ -1791,6 +2004,10 @@ mod tests {
                 strahler_order: 5,
                 downstream_reach_id: ds,
                 terminal_kind: tk,
+                terminal_confidence: None,
+                ownership_status: None,
+                ownership_method: None,
+                terrain_resolution_m: None,
                 confluence_lat: None,
                 confluence_lon: None,
                 confluence_label: None,
@@ -1825,6 +2042,9 @@ mod tests {
         let graph = BasinFlowGraph {
             schema_version: "basin-flow-graph.v3".to_owned(),
             generated_utc: "2026-12-31T00:00:00Z".to_owned(),
+            graph_revision: None,
+            terrain_revision: None,
+            atlas_revision: None,
             dem_source: "synthetic".to_owned(),
             dem_resolution_m: 30,
             coverage_bbox: CoverageBbox {
@@ -1915,6 +2135,10 @@ mod tests {
             strahler_order: 2,
             downstream_reach_id: ds.map(str::to_owned),
             terminal_kind: None,
+            terminal_confidence: None,
+            ownership_status: None,
+            ownership_method: None,
+            terrain_resolution_m: None,
             confluence_lat: None,
             confluence_lon: None,
             confluence_label: None,
@@ -1940,6 +2164,9 @@ mod tests {
         BasinFlowIndex::from_graph(BasinFlowGraph {
             schema_version: "basin-flow-graph.v3".to_owned(),
             generated_utc: "2026-12-31T00:00:00Z".to_owned(),
+            graph_revision: None,
+            terrain_revision: None,
+            atlas_revision: None,
             dem_source: "synthetic".to_owned(),
             dem_resolution_m: 30,
             coverage_bbox: CoverageBbox {
@@ -2056,6 +2283,10 @@ mod tests {
             weather_cell_ids: vec![0, 1, 2],
             intersection_area_m2: vec![25.0, 50.0, 25.0],
             catchment_area_m2: vec![100.0],
+            ownership_method: vec!["fabdem_d8".to_owned()],
+            terrain_resolution_m: vec![120],
+            covered_area_km2: vec![0.0001],
+            outside_domain_area_km2: vec![0.0],
             reach_idx_by_id: HashMap::new(),
         };
         op.validate().expect("valid CSR");
@@ -2099,6 +2330,14 @@ mod tests {
                 } else {
                     None
                 },
+                terminal_confidence: if i == 199 {
+                    Some("verified".to_owned())
+                } else {
+                    None
+                },
+                ownership_status: Some(TerrainCoverage::Complete),
+                ownership_method: Some("fabdem_d8".to_owned()),
+                terrain_resolution_m: Some(120),
                 confluence_lat: None,
                 confluence_lon: None,
                 confluence_label: None,

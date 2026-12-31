@@ -5835,6 +5835,7 @@ fn sample_radar_frame_bilinear(
 #[allow(clippy::too_many_arguments)]
 fn sample_upstream_catchment_rain(
     state: &ApiState,
+    graph: &arus_hydraulics::BasinFlowGraph,
     samples: &[[f64; 3]],
     upstream_reach_ids: &[&str],
     measured_area_km2: Option<f64>,
@@ -5845,17 +5846,31 @@ fn sample_upstream_catchment_rain(
     if samples.is_empty() && upstream_reach_ids.is_empty() {
         return None;
     }
+    let mut degraded_reason: Option<String> = None;
     let csr_loaded = state
         .context_dir
         .as_deref()
-        .and_then(|d| state.catchment_rain_csr_cache.load(d));
+        .and_then(|d| state.catchment_rain_csr_cache.load(d))
+        .and_then(|csr| match csr.data.validate_against_graph(graph) {
+            Ok(()) => Some(csr),
+            Err(err) => {
+                degraded_reason = Some(err);
+                None
+            }
+        });
 
     let mut past_3h_mean: Option<f64> = None;
     let mut past_3h_max: Option<f64> = None;
     let mut next_3h_mean: Option<f64> = None;
     let mut next_3h_max: Option<f64> = None;
     let mut source_name: Option<&'static str> = None;
-    let mut rainfall_method: &'static str = "reach_point_fallback";
+    let mut aggregation_method: &'static str = "reach_point_fallback";
+    let mut ownership_method: String = "unknown".to_owned();
+    let mut terrain_resolution_m: Option<u32> = None;
+    let mut terrain_area_fraction: f64 = 0.0;
+    let mut legacy_area_fraction: f64 = 0.0;
+    let mut outside_weather_domain_area_fraction: f64 = 0.0;
+    let mut missing_weather_area_fraction: f64 = 0.0;
     let mut weather_grid: Option<String> = None;
     let mut mapped_reach_fraction: f64 = 0.0;
     let mut mapped_area_fraction: Option<f64> = None;
@@ -5918,8 +5933,7 @@ fn sample_upstream_catchment_rain(
                 .filter(|&sm| (60..=180).contains(&sm) && sm % 60 == 0)
                 .collect();
 
-            let eval_window =
-                |win_steps: &[i64]| -> Option<(f64, f64, bool, Option<String>, f64, Option<f64>, Option<f64>)> {
+            let eval_window = |win_steps: &[i64]| -> Option<(f64, f64, Option<arus_hydraulics::CsrRainEvaluation>, Option<String>)> {
                     if win_steps.is_empty() {
                         return None;
                     }
@@ -5937,7 +5951,7 @@ fn sample_upstream_catchment_rain(
                     }
                     let hr_scale = 3.0 / frames.len() as f64;
                     let fr0 = &frames[0];
-                    // Prefer exact terrain-owned sparse CSR operator when grid matches.
+                    // Prefer exact area-weighted sparse CSR operator when grid matches.
                     if let Some(ref csr_f) = csr_loaded
                         && !upstream_reach_ids.is_empty()
                         && let Some(op) = csr_f.data.grids.values().find(|op| {
@@ -5975,18 +5989,8 @@ fn sample_upstream_catchment_rain(
                         if let (Some(m), Some(mx)) = (eval.mean_mm, eval.max_mm)
                             && eval.mapped_reaches > 0
                         {
-                            let ma_frac = measured_area_km2
-                                .filter(|a| a.is_finite() && *a > 0.0)
-                                .map(|a| (eval.mapped_area_m2 / 1.0e6 / a).clamp(0.0, 1.0));
-                            return Some((
-                                round1(m),
-                                round1(mx),
-                                true,
-                                Some(op.grid_id.clone()),
-                                eval.mapped_reach_fraction,
-                                ma_frac,
-                                eval.weather_valid_area_fraction,
-                            ));
+                            let gid = Some(op.grid_id.clone());
+                            return Some((round1(m), round1(mx), Some(eval), gid));
                         }
                     }
                     // Fallback: reach-point bilinear sampling.
@@ -6012,35 +6016,53 @@ fn sample_upstream_catchment_rain(
                         }
                     }
                     if weight_total > 0.0 {
-                        Some((round1(weighted_sum / weight_total), round1(max_pt), false, None, 0.0, None, None))
+                        Some((round1(weighted_sum / weight_total), round1(max_pt), None, None))
                     } else {
                         None
                     }
                 };
 
-            if let Some((m, mx, used_csr, gid, mr_f, ma_f, wv_f)) = eval_window(&past_steps) {
+            if let Some((m, mx, eval_opt, gid)) = eval_window(&past_steps) {
                 past_3h_mean = Some(m);
                 past_3h_max = Some(mx);
                 source_name = Some("radar-2km");
-                if used_csr {
-                    rainfall_method = "terrain_csr_v1";
+                if let Some(eval) = eval_opt {
+                    aggregation_method = "csr_area_weighted_v1";
+                    ownership_method = eval.ownership_method;
+                    terrain_resolution_m = eval.terrain_resolution_m;
+                    terrain_area_fraction = eval.terrain_area_fraction;
+                    legacy_area_fraction = eval.legacy_area_fraction;
+                    outside_weather_domain_area_fraction =
+                        eval.outside_weather_domain_area_fraction;
+                    missing_weather_area_fraction = eval.missing_weather_area_fraction;
                     weather_grid = gid;
-                    mapped_reach_fraction = mr_f;
-                    mapped_area_fraction = ma_f;
-                    weather_valid_area_fraction = wv_f;
+                    mapped_reach_fraction = eval.mapped_reach_fraction;
+                    mapped_area_fraction = measured_area_km2
+                        .filter(|a| a.is_finite() && *a > 0.0)
+                        .map(|a| (eval.mapped_area_m2 / 1.0e6 / a).clamp(0.0, 1.0));
+                    weather_valid_area_fraction = eval.weather_valid_area_fraction;
                     fallback_used = false;
                 }
             }
-            if let Some((m, mx, used_csr, gid, mr_f, ma_f, wv_f)) = eval_window(&next_steps) {
+            if let Some((m, mx, eval_opt, gid)) = eval_window(&next_steps) {
                 next_3h_mean = Some(m);
                 next_3h_max = Some(mx);
                 source_name = Some("radar-2km");
-                if used_csr {
-                    rainfall_method = "terrain_csr_v1";
+                if let Some(eval) = eval_opt {
+                    aggregation_method = "csr_area_weighted_v1";
+                    ownership_method = eval.ownership_method;
+                    terrain_resolution_m = eval.terrain_resolution_m;
+                    terrain_area_fraction = eval.terrain_area_fraction;
+                    legacy_area_fraction = eval.legacy_area_fraction;
+                    outside_weather_domain_area_fraction =
+                        eval.outside_weather_domain_area_fraction;
+                    missing_weather_area_fraction = eval.missing_weather_area_fraction;
                     weather_grid = gid;
-                    mapped_reach_fraction = mr_f;
-                    mapped_area_fraction = ma_f;
-                    weather_valid_area_fraction = wv_f;
+                    mapped_reach_fraction = eval.mapped_reach_fraction;
+                    mapped_area_fraction = measured_area_km2
+                        .filter(|a| a.is_finite() && *a > 0.0)
+                        .map(|a| (eval.mapped_area_m2 / 1.0e6 / a).clamp(0.0, 1.0));
+                    weather_valid_area_fraction = eval.weather_valid_area_fraction;
                     fallback_used = false;
                 }
             }
@@ -6103,7 +6125,14 @@ fn sample_upstream_catchment_rain(
                     next_3h_max = Some(round1(mx));
                     source_name = Some("weather-global");
                     if fallback_used {
-                        rainfall_method = "terrain_csr_v1";
+                        aggregation_method = "csr_area_weighted_v1";
+                        ownership_method = eval.ownership_method;
+                        terrain_resolution_m = eval.terrain_resolution_m;
+                        terrain_area_fraction = eval.terrain_area_fraction;
+                        legacy_area_fraction = eval.legacy_area_fraction;
+                        outside_weather_domain_area_fraction =
+                            eval.outside_weather_domain_area_fraction;
+                        missing_weather_area_fraction = eval.missing_weather_area_fraction;
                         weather_grid = Some(op.grid_id.clone());
                         mapped_reach_fraction = eval.mapped_reach_fraction;
                         mapped_area_fraction = measured_area_km2
@@ -6140,9 +6169,19 @@ fn sample_upstream_catchment_rain(
     let src = source_name?;
     Some(json!({
         "source": src,
-        "rainfall_method": rainfall_method,
+        "aggregation_method": aggregation_method,
+        "rainfall_method": aggregation_method,
+        "ownership_method": ownership_method,
+        "terrain_resolution_m": terrain_resolution_m,
+        "terrain_area_fraction": round3(terrain_area_fraction),
+        "legacy_area_fraction": round3(legacy_area_fraction),
+        "outside_weather_domain_area_fraction": round3(outside_weather_domain_area_fraction),
+        "missing_weather_area_fraction": round3(missing_weather_area_fraction),
         "weather_grid": weather_grid,
         "fallback_used": fallback_used,
+        "degraded_reason": degraded_reason,
+        "graph_revision": graph.graph_revision,
+        "terrain_revision": graph.terrain_revision,
         "mapped_reach_fraction": round3(mapped_reach_fraction),
         "mapped_area_fraction": mapped_area_fraction.map(round3),
         "weather_valid_area_fraction": weather_valid_area_fraction.map(round3),
@@ -6607,6 +6646,7 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
     let upstream_rain = if include_upstream_rain {
         sample_upstream_catchment_rain(
             state,
+            graph,
             &trace.upstream_rain_samples,
             &upstream_reach_ids,
             measured_area_opt,
@@ -6639,12 +6679,40 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
         })),
         _ => None,
     };
-    let terminal_kind = trace
-        .downstream_chain
-        .last()
-        .and_then(|n| n.terminal_kind)
+    // Max-nodes-invariant terminal_kind and terminal_confidence from precomputed reverse-topo index.
+    let terminal_kind = start_idx_opt
+        .and_then(|i| bfg_loaded.data.terminal_kind_for_reach(i))
+        .or_else(|| trace.downstream_chain.last().and_then(|n| n.terminal_kind))
         .or(trace.snap.terminal_kind);
+    let terminal_confidence = start_idx_opt
+        .and_then(|i| bfg_loaded.data.terminal_confidence_for_reach(i))
+        .map(str::to_owned);
     let start_reach_opt = start_idx_opt.map(|i| &graph.reaches[i]);
+    let ownership_status = start_reach_opt.and_then(|r| r.ownership_status);
+    let ownership_method = start_reach_opt.and_then(|r| r.ownership_method.as_deref());
+    let mut missing_dem_upstream = 0usize;
+    let mut owned_upstream = 0usize;
+    for &rid in &upstream_reach_ids {
+        if let Some(ri) = bfg_loaded.data.reach_index_by_id(rid) {
+            let rr = &graph.reaches[ri];
+            if rr.ownership_status == Some(arus_hydraulics::TerrainCoverage::MissingDem) {
+                missing_dem_upstream += 1;
+            }
+            if rr.ownership_status == Some(arus_hydraulics::TerrainCoverage::Complete)
+                || rr.ownership_method.as_deref() == Some("fabdem_d8")
+            {
+                owned_upstream += 1;
+            }
+        }
+    }
+    let up_total = upstream_reach_ids.len().max(1) as f64;
+    let dem_coverage_fraction = (upstream_reach_ids.len() - missing_dem_upstream) as f64 / up_total;
+    let ownership_coverage_fraction = owned_upstream as f64 / up_total;
+    let graph_coverage_fraction = if !upstream_reach_ids.is_empty() { 1.0 } else { 0.0 };
+    let csr_coverage_fraction = upstream_rain
+        .as_ref()
+        .and_then(|u| u.get("mapped_reach_fraction"))
+        .and_then(|v| v.as_f64());
     let chainage_within_reach_m = match (atlas_chainage_m, start_reach_opt) {
         (Some(s), Some(r)) => r.chainage_start_m.map(|cs| (s - cs).max(0.0)),
         _ => None,
@@ -6671,6 +6739,27 @@ fn tool_trace_downstream(state: &ApiState, args: Value) -> Result<Value, String>
     snap_obj.insert("reach_id".to_owned(), json!(trace.snap.reach_id));
     snap_obj.insert("reach_name".to_owned(), json!(trace.snap.reach_name));
     snap_obj.insert("terminal_kind".to_owned(), json!(terminal_kind));
+    snap_obj.insert("terminal_confidence".to_owned(), json!(terminal_confidence));
+    snap_obj.insert("ownership_status".to_owned(), json!(ownership_status));
+    snap_obj.insert("ownership_method".to_owned(), json!(ownership_method));
+    snap_obj.insert("graph_revision".to_owned(), json!(graph.graph_revision));
+    snap_obj.insert("terrain_revision".to_owned(), json!(graph.terrain_revision));
+    snap_obj.insert(
+        "dem_coverage_fraction".to_owned(),
+        json!(round3(dem_coverage_fraction)),
+    );
+    snap_obj.insert(
+        "ownership_coverage_fraction".to_owned(),
+        json!(round3(ownership_coverage_fraction)),
+    );
+    snap_obj.insert(
+        "graph_coverage_fraction".to_owned(),
+        json!(round3(graph_coverage_fraction)),
+    );
+    snap_obj.insert(
+        "csr_coverage_fraction".to_owned(),
+        json!(csr_coverage_fraction.map(round3)),
+    );
     snap_obj.insert(
         "catchment_area_source".to_owned(),
         json!(trace.snap.catchment_area_source),
@@ -8984,6 +9073,9 @@ mod tests {
         let graph = arus_hydraulics::BasinFlowGraph {
             schema_version: arus_hydraulics::BASIN_FLOW_GRAPH_SCHEMA_VERSION.into(),
             generated_utc: "2026-12-31T00:00:00Z".into(),
+            graph_revision: None,
+            terrain_revision: None,
+            atlas_revision: None,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9020,6 +9112,10 @@ mod tests {
                     strahler_order: 1,
                     downstream_reach_id: None,
                     terminal_kind: None,
+                    terminal_confidence: None,
+                    ownership_status: None,
+                    ownership_method: None,
+                    terrain_resolution_m: None,
                     confluence_lat: None,
                     confluence_lon: None,
                     confluence_label: None,
@@ -9047,6 +9143,10 @@ mod tests {
                     strahler_order: 5,
                     downstream_reach_id: None,
                     terminal_kind: None,
+                    terminal_confidence: None,
+                    ownership_status: None,
+                    ownership_method: None,
+                    terrain_resolution_m: None,
                     confluence_lat: None,
                     confluence_lon: None,
                     confluence_label: None,
@@ -9148,6 +9248,9 @@ mod tests {
         let graph = arus_hydraulics::BasinFlowGraph {
             schema_version: "basin-flow-graph.v2".into(),
             generated_utc: "2026-12-31T00:00:00Z".into(),
+            graph_revision: None,
+            terrain_revision: None,
+            atlas_revision: None,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9173,6 +9276,10 @@ mod tests {
                 strahler_order: 5,
                 downstream_reach_id: Some("atlas:3010".into()),
                 terminal_kind: None,
+                terminal_confidence: None,
+                ownership_status: None,
+                ownership_method: None,
+                terrain_resolution_m: None,
                 confluence_lat: None,
                 confluence_lon: None,
                 confluence_label: None,
@@ -9199,6 +9306,10 @@ mod tests {
                 strahler_order: 5,
                 downstream_reach_id: None,
                 terminal_kind: Some(arus_hydraulics::TerminalKind::OceanOutlet),
+                terminal_confidence: None,
+                ownership_status: None,
+                ownership_method: None,
+                terrain_resolution_m: None,
                 confluence_lat: None,
                 confluence_lon: None,
                 confluence_label: None,
@@ -9272,6 +9383,9 @@ mod tests {
         let graph = arus_hydraulics::BasinFlowGraph {
             schema_version: "basin-flow-graph.v3".into(),
             generated_utc: "2026-12-31T00:00:00Z".into(),
+            graph_revision: None,
+            terrain_revision: None,
+            atlas_revision: None,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9297,6 +9411,10 @@ mod tests {
                 strahler_order: 2,
                 downstream_reach_id: None,
                 terminal_kind: Some(arus_hydraulics::TerminalKind::Unresolved),
+                terminal_confidence: None,
+                ownership_status: None,
+                ownership_method: None,
+                terrain_resolution_m: None,
                 confluence_lat: None,
                 confluence_lon: None,
                 confluence_label: None,
@@ -9382,6 +9500,10 @@ mod tests {
                 strahler_order: 5,
                 downstream_reach_id: ds.map(str::to_owned),
                 terminal_kind: tk,
+                terminal_confidence: None,
+                ownership_status: None,
+                ownership_method: None,
+                terrain_resolution_m: None,
                 confluence_lat: None,
                 confluence_lon: None,
                 confluence_label: None,
@@ -9406,6 +9528,9 @@ mod tests {
         let graph = arus_hydraulics::BasinFlowGraph {
             schema_version: "basin-flow-graph.v3".into(),
             generated_utc: "2026-12-31T00:00:00Z".into(),
+            graph_revision: None,
+            terrain_revision: None,
+            atlas_revision: None,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9527,6 +9652,10 @@ mod tests {
                 strahler_order: 5,
                 downstream_reach_id: ds,
                 terminal_kind: tk,
+                terminal_confidence: None,
+                ownership_status: None,
+                ownership_method: None,
+                terrain_resolution_m: None,
                 confluence_lat: None,
                 confluence_lon: None,
                 confluence_label: None,
@@ -9550,6 +9679,9 @@ mod tests {
         let graph = arus_hydraulics::BasinFlowGraph {
             schema_version: "basin-flow-graph.v3".into(),
             generated_utc: "2026-12-31T00:00:00Z".into(),
+            graph_revision: None,
+            terrain_revision: None,
+            atlas_revision: None,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9656,6 +9788,14 @@ mod tests {
                 } else {
                     None
                 },
+                terminal_confidence: if seg + 1 == 200 {
+                    Some("verified".into())
+                } else {
+                    None
+                },
+                ownership_status: None,
+                ownership_method: None,
+                terrain_resolution_m: None,
                 confluence_lat: None,
                 confluence_lon: None,
                 confluence_label: None,
@@ -9692,6 +9832,9 @@ mod tests {
         let graph = arus_hydraulics::BasinFlowGraph {
             schema_version: "basin-flow-graph.v3".into(),
             generated_utc: "2026-12-31T00:00:00Z".into(),
+            graph_revision: None,
+            terrain_revision: None,
+            atlas_revision: None,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9827,6 +9970,9 @@ mod tests {
         let graph = arus_hydraulics::BasinFlowGraph {
             schema_version: "basin-flow-graph.v3".into(),
             generated_utc: "2026-12-31T00:00:00Z".into(),
+            graph_revision: None,
+            terrain_revision: None,
+            atlas_revision: None,
             dem_source: "synthetic".into(),
             dem_resolution_m: 30,
             coverage_bbox: arus_hydraulics::CoverageBbox {
@@ -9852,6 +9998,10 @@ mod tests {
                 strahler_order: 2,
                 downstream_reach_id: None,
                 terminal_kind: Some(arus_hydraulics::TerminalKind::OceanOutlet),
+                terminal_confidence: None,
+                ownership_status: None,
+                ownership_method: None,
+                terrain_resolution_m: None,
                 confluence_lat: None,
                 confluence_lon: None,
                 confluence_label: None,
@@ -9885,7 +10035,8 @@ mod tests {
             json!({ "lat": 1.25, "lon": 112.75, "include_upstream_rain": true }),
         )?;
         assert_eq!(r["status"], "ok");
-        assert_eq!(r["upstream_rain"]["rainfall_method"], "terrain_csr_v1");
+        assert_eq!(r["upstream_rain"]["aggregation_method"], "csr_area_weighted_v1");
+        assert_eq!(r["upstream_rain"]["rainfall_method"], "csr_area_weighted_v1");
         assert_eq!(r["upstream_rain"]["fallback_used"], false);
         assert_eq!(r["upstream_rain"]["weather_grid"], "radar_2x2");
         assert_eq!(r["upstream_rain"]["past_3h_mean_mm"], 20.0);

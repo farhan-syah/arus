@@ -281,6 +281,39 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+/// Converts a CSR catchment-weighted rainfall series (`mm` per step) into a [`BranchReleaseSpec`]
+/// lateral runoff inflow series (`m³/s`) for injection into a 1D river network branch cell.
+pub fn csr_rain_to_branch_release(
+    op: &crate::basin_flow_graph::CatchmentRainOperator,
+    reach_ids: &[&str],
+    weather_steps_mm: &[Vec<Option<f64>>],
+    runoff_coeff: f64,
+    step_dt_s: f64,
+    branch_index: usize,
+    cell_index: usize,
+) -> BranchReleaseSpec {
+    let c = runoff_coeff.clamp(0.0, 1.0);
+    let dt = step_dt_s.max(1e-9);
+    let release_m3_per_s = weather_steps_mm
+        .iter()
+        .map(|vals| {
+            let eval = op.evaluate_upstream_rain(reach_ids, vals);
+            match eval.mean_mm {
+                Some(mm) if eval.mapped_area_m2 > 0.0 && mm > 0.0 => {
+                    c * (mm * 1.0e-3) * eval.mapped_area_m2 / dt
+                }
+                _ => 0.0,
+            }
+        })
+        .collect();
+    BranchReleaseSpec {
+        branch_index,
+        cell_index,
+        release_m3_per_s,
+        provenance: "csr_area_weighted_v1".to_owned(),
+    }
+}
+
 /// Runs basin-wide subsurface spin-up followed by conservative hourly-lockstep multi-branch routing.
 pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> {
     let never = AtomicBool::new(false);
@@ -2867,6 +2900,159 @@ mod tests {
             swb.full_system_residual_m3.abs() < 1e-3,
             "full_system_residual_m3={}",
             swb.full_system_residual_m3
+        );
+    }
+
+    #[test]
+    fn csr_hillside_rain_drives_branch_discharge_and_closes_balance() {
+        use arus_domain::{GridSpec, SpatialReference};
+        use crate::reach_extract::{ExtractedBranch, ExtractedReachCell, ExtractedRiverNetwork};
+        use crate::river_reach::ReachCellSpec;
+
+        let csr_json = br#"{
+            "schema_version": "arus.catchment_rain_csr.v1",
+            "atlas_revision": "test",
+            "grids": {
+                "g2x2": {
+                    "grid_id": "g2x2",
+                    "cols": 2,
+                    "rows": 2,
+                    "bounds_wgs84": [112.0, 1.0, 113.0, 2.0],
+                    "row_order": "north_to_south",
+                    "reach_ids": ["r0"],
+                    "row_offsets": [0, 2],
+                    "weather_cell_ids": [0, 3],
+                    "intersection_area_m2": [250000.0, 750000.0],
+                    "catchment_area_m2": [1000000.0],
+                    "ownership_method": ["fabdem_d8"],
+                    "terrain_resolution_m": [120]
+                }
+            }
+        }"#;
+        let csr = crate::basin_flow_graph::CatchmentRainCsrFile::from_json_slice(csr_json)
+            .expect("valid csr");
+        let op = &csr.grids["g2x2"];
+
+        let run_case = |hillside_mm: f64| -> RiverNetworkReport {
+            let n_2d = 3;
+            let terrain = TerrainGrid::new(
+                GridSpec {
+                    columns: 3,
+                    rows: 1,
+                    dx_m: 100.0,
+                    dy_m: 100.0,
+                },
+                SpatialReference {
+                    projected_crs: "EPSG:3857".into(),
+                    vertical_datum: "MSL".into(),
+                    origin_m: [0.0, 0.0],
+                },
+                "csr-test",
+                vec![Some(5.0), Some(5.0), None],
+            )
+            .unwrap();
+            let network = ExtractedRiverNetwork {
+                branches: vec![ExtractedBranch {
+                    id: "b0".into(),
+                    strahler_order: 2,
+                    downstream_branch: None,
+                    confluence_cell: None,
+                    cells: vec![ExtractedReachCell {
+                        spec: ReachCellSpec {
+                            id: "b0:0".into(),
+                            length_m: 100.0,
+                            width_m: 20.0,
+                            side_slope_h_per_v: 0.0,
+                            bed_elevation_m: 0.0,
+                            maximum_depth_m: 12.0,
+                            manning_n: 0.035,
+                            initial_depth_m: 2.0,
+                            aquifer_cell: 0,
+                            conductance_m2_per_s: 0.0,
+                        },
+                        grid_cell: 0,
+                        column: 0,
+                        row: 0,
+                        floodplain_elevation_m: 5.0,
+                        bankfull_depth_m: 4.0,
+                        contributing_area_m2: 1e6,
+                        incremental_area_m2: 1e6,
+                        distance_from_headwater_m: 0.0,
+                    }],
+                }],
+                junctions: Vec::new(),
+                outlet_cell: 0,
+                cell_to_branch: vec![Some((0, 0)), None, None],
+                contributing_area_m2: vec![1e6; n_2d],
+                filled_elevation_m: vec![Some(5.0), Some(5.0), None],
+            };
+            // Hillside cell 0 gets hillside_mm; river channel cell 3 gets 0.0 mm.
+            let rel = csr_rain_to_branch_release(
+                op,
+                &["r0"],
+                &[vec![Some(hillside_mm), Some(0.0), Some(0.0), Some(0.0)]],
+                1.0,
+                3_600.0,
+                0,
+                0,
+            );
+            let spec = RiverNetworkSpec {
+                terrain,
+                groundwater: GroundwaterSpec {
+                    aquifer_bottom_m: vec![-10.0; n_2d],
+                    specific_yield: vec![0.15; n_2d],
+                    hydraulic_conductivity_m_per_s: vec![1e-5; n_2d],
+                    surface_leakance_per_s: vec![1e-3; n_2d],
+                    recharge_fraction: 1.0,
+                    initial_head_m: Some(vec![0.0, 5.0, 0.0]),
+                    constant_head_m: None,
+                    allow_losing_seepage: false,
+                    step_interval_s: 0.0,
+                    root_zone: None,
+                },
+                network,
+                downstream_stage_m: 2.0,
+                spin_up_infiltration_m: Vec::new(),
+                spin_up_pet_m: Vec::new(),
+                spin_up_dt_s: 3_600.0,
+                run_infiltration_m: vec![vec![0.0; n_2d]],
+                run_pet_m: vec![vec![0.0; n_2d]],
+                run_runoff_q_m3_s: vec![vec![vec![0.0]]],
+                run_dt_s: 3_600.0,
+                junction_sync_dt_s: Some(300.0),
+                downstream_stage_series_m: None,
+                enable_trunk_floodplain_spill: false,
+                probe_cells: vec![(0, 0)],
+                controlled_releases: vec![rel],
+                initial_checkpoint: None,
+                surface_frame_stride_steps: None,
+                run_surface_rain_m_per_s: None,
+                initial_stage_anchors: Vec::new(),
+                coastal_hat_m: None,
+                bank_interfaces: Vec::new(),
+            };
+            run_river_network(&spec).unwrap()
+        };
+
+        let base = run_case(0.0);
+        let storm = run_case(80.0);
+        assert!(
+            (storm.system_water_balance.external_release_inflow_m3 - 20_000.0).abs() < 1e-6,
+            "got {}",
+            storm.system_water_balance.external_release_inflow_m3
+        );
+        assert!(
+            storm.system_water_balance.external_release_inflow_m3
+                > base.system_water_balance.external_release_inflow_m3
+        );
+        assert!(
+            storm.system_water_balance.full_system_residual_m3.abs() < 1e-3,
+            "full_system_residual_m3={}",
+            storm.system_water_balance.full_system_residual_m3
+        );
+        assert!(
+            storm.hydrographs[0].stages_m[0] >= base.hydrographs[0].stages_m[0],
+            "hillside storm must not lower stage"
         );
     }
 }

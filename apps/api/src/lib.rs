@@ -329,6 +329,7 @@ impl BasinFlowCache {
         let raw = std::fs::read(&path).ok()?;
         let graph: BasinFlowGraph = serde_json::from_slice(&raw).ok()?;
         let index = BasinFlowIndex::from_graph(graph);
+        index.validate_topology().ok()?;
         let loaded = Arc::new(LoadedFile {
             data: index,
             mtime_utc,
@@ -2640,13 +2641,82 @@ async fn get_atlas_query(
         return StatusCode::NOT_FOUND.into_response();
     };
     let (lat, lon) = (q.lat, q.lon);
+    let bfg_loaded = state.basin_flow_cache.load(&dir);
     let result = tokio::task::spawn_blocking(move || query_atlas_hydro_at(&dir, lat, lon))
         .await
         .ok()
         .flatten();
 
     match result {
-        Some(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Some(mut payload) => {
+            if let (Some(bfg), Some(obj)) = (bfg_loaded.as_ref(), payload.as_object_mut())
+                && obj.get("found").and_then(|v| v.as_bool()).unwrap_or(false)
+            {
+                let graph = bfg.data.graph();
+                let rid_str = obj.get("reach_id").and_then(|v| match v {
+                    serde_json::Value::String(s) if !s.trim().is_empty() => {
+                        Some(s.trim().to_owned())
+                    }
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                });
+                let ch_m = obj.get("chainage_m").and_then(|v| v.as_f64());
+                let seg_idx = rid_str.as_deref().and_then(|rid| {
+                    let key = format!("atlas:{rid}");
+                    if let Some(ch) = ch_m
+                        && let Some(i) = bfg.data.reach_index_by_atlas_chainage(&key, ch)
+                    {
+                        return Some(i);
+                    }
+                    let segs = bfg.data.reach_indices_by_atlas_parent(&key);
+                    if !segs.is_empty() {
+                        Some(segs[0])
+                    } else {
+                        bfg.data.reach_index_by_id(&key)
+                    }
+                });
+                if let Some(ridx) = seg_idx {
+                    let r = &graph.reaches[ridx];
+                    let upstream_ids: Vec<&str> = bfg.data.upstream_reach_ids(ridx);
+                    let area_unk = r.catchment_area_source.as_deref() == Some("unknown");
+                    obj.insert("atlas_reach_id".to_owned(), obj.get("reach_id").cloned().unwrap_or(serde_json::Value::Null));
+                    obj.insert("segment_id".to_owned(), serde_json::json!(r.reach_id));
+                    obj.insert(
+                        "local_area_km2".to_owned(),
+                        serde_json::json!(if area_unk { None } else { Some((r.local_area_km2 * 10.0).round() / 10.0) }),
+                    );
+                    obj.insert(
+                        "upstream_area_km2".to_owned(),
+                        serde_json::json!(if area_unk { None } else { Some((r.upstream_area_km2 * 10.0).round() / 10.0) }),
+                    );
+                    obj.insert(
+                        "area_source".to_owned(),
+                        serde_json::json!(r.catchment_area_source),
+                    );
+                    obj.insert(
+                        "ownership_status".to_owned(),
+                        serde_json::json!(r.ownership_status),
+                    );
+                    obj.insert(
+                        "ownership_method".to_owned(),
+                        serde_json::json!(r.ownership_method),
+                    );
+                    obj.insert(
+                        "graph_revision".to_owned(),
+                        serde_json::json!(graph.graph_revision),
+                    );
+                    obj.insert(
+                        "terrain_revision".to_owned(),
+                        serde_json::json!(graph.terrain_revision),
+                    );
+                    obj.insert(
+                        "upstream_segment_ids".to_owned(),
+                        serde_json::json!(upstream_ids),
+                    );
+                }
+            }
+            (StatusCode::OK, Json(payload)).into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
