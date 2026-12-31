@@ -166,8 +166,14 @@ pub struct SystemWaterBalance {
     pub final_root_zone_storage_m3: f64,
     pub external_rain_m3: f64,
     pub external_inflow_m3: f64,
+    #[serde(default)]
+    pub external_release_inflow_m3: f64,
     pub external_outlet_m3: f64,
     pub external_et_m3: f64,
+    #[serde(default)]
+    pub aquifer_boundary_net_m3: f64,
+    #[serde(default)]
+    pub unrouted_exfiltration_m3: f64,
     #[serde(default)]
     pub channel_boundary_in_m3: f64,
     #[serde(default)]
@@ -448,7 +454,14 @@ pub fn run_river_network_cancellable(
         .root_zone
         .as_ref()
         .and_then(|rz| rz.initial_moisture_m.as_ref())
-        .map(|v| v.iter().sum::<f64>() * cell_area_m2)
+        .map(|v| {
+            v.iter()
+                .enumerate()
+                .filter(|(idx, _)| active.get(*idx).copied().unwrap_or(false))
+                .map(|(_, val)| *val)
+                .sum::<f64>()
+                * cell_area_m2
+        })
         .unwrap_or(0.0);
     let mut initial_channel_storage_m3 = 0.0_f64;
     let mut atlas_channel_to_floodplain_m3 = 0.0_f64;
@@ -903,9 +916,11 @@ pub fn run_river_network_cancellable(
     let sub_dt = dt / n_sub as f64;
     let mut branch_junction_net_out_m3 = vec![0.0; nb];
     let mut total_tributary_exfiltration_m3 = 0.0;
+    let mut total_unrouted_exfiltration_m3 = 0.0;
     let mut total_junction_transfer_m3 = 0.0;
     let mut total_infiltration_m3 = 0.0;
     let mut total_root_zone_et_m3 = 0.0;
+    let mut total_aquifer_boundary_net_m3 = 0.0;
     let mut hydrographs: Vec<BranchCellHydrograph> = spec
         .probe_cells
         .iter()
@@ -1030,7 +1045,11 @@ pub fn run_river_network_cancellable(
         // 1. Advance the shared 2D unconfined aquifer and route hillslope exfiltration.
         total_infiltration_m3 += spec.run_infiltration_m[step_idx]
             .iter()
-            .filter(|v| v.is_finite() && **v > 0.0)
+            .enumerate()
+            .filter(|(idx, v)| {
+                active.get(*idx).copied().unwrap_or(false) && v.is_finite() && **v > 0.0
+            })
+            .map(|(_, v)| *v)
             .sum::<f64>()
             * cell_area_m2;
         let gw_step = coupler.step_aquifer(
@@ -1040,6 +1059,7 @@ pub fn run_river_network_cancellable(
             dt,
         );
         total_root_zone_et_m3 += gw_step.root_zone_et_volume_m3;
+        total_aquifer_boundary_net_m3 += gw_step.boundary_net_volume_m3;
         let mut trib_exfil_q: Vec<Vec<f64>> = spec
             .network
             .branches
@@ -1047,13 +1067,17 @@ pub fn run_river_network_cancellable(
             .map(|b| vec![0.0; b.cells.len()])
             .collect();
         for (j, &exfil_m) in gw_step.exfiltrated_m.iter().enumerate() {
-            if exfil_m > 0.0 {
+            if exfil_m > 0.0 && active.get(j).copied().unwrap_or(false) {
+                let vol_m3 = exfil_m * cell_area_m2;
                 if let Some(Some((b_idx, c_idx))) = spec.network.cell_to_branch.get(j) {
                     if *b_idx < nb && *c_idx < trib_exfil_q[*b_idx].len() {
-                        let vol_m3 = exfil_m * cell_area_m2;
                         total_tributary_exfiltration_m3 += vol_m3;
                         trib_exfil_q[*b_idx][*c_idx] += vol_m3 / dt;
+                    } else {
+                        total_unrouted_exfiltration_m3 += vol_m3;
                     }
+                } else {
+                    total_unrouted_exfiltration_m3 += vol_m3;
                 }
             }
         }
@@ -1738,8 +1762,16 @@ pub fn run_river_network_cancellable(
         .snapshot_data()
         .root_zone_storage_m
         .as_ref()
-        .map(|v| v.iter().sum::<f64>() * cell_area_m2)
+        .map(|v| {
+            v.iter()
+                .enumerate()
+                .filter(|(idx, _)| active.get(*idx).copied().unwrap_or(false))
+                .map(|(_, val)| *val)
+                .sum::<f64>()
+                * cell_area_m2
+        })
         .unwrap_or(0.0);
+    let mut external_release_inflow_m3 = 0.0_f64;
     for step_idx in 0..n_steps {
         for b_idx in 0..nb {
             for &q in &spec.run_runoff_q_m3_s[step_idx][b_idx] {
@@ -1749,11 +1781,15 @@ pub fn run_river_network_cancellable(
             }
         }
         for rel in &spec.controlled_releases {
-            if let Some(&q) = rel.release_m3_per_s.get(step_idx)
+            if rel.branch_index < nb
+                && rel.cell_index < spec.network.branches[rel.branch_index].cells.len()
+                && let Some(&q) = rel.release_m3_per_s.get(step_idx)
                 && q.is_finite()
                 && q > 0.0
             {
-                external_inflow_m3 += q * spec.run_dt_s;
+                let v = q * spec.run_dt_s;
+                external_release_inflow_m3 += v;
+                external_inflow_m3 += v;
             }
         }
         if let Some(surf_rain) = &spec.run_surface_rain_m_per_s
@@ -1778,11 +1814,13 @@ pub fn run_river_network_cancellable(
     let external_in = total_infiltration_m3
         + effective_rain_m3
         + external_inflow_m3
+        + total_aquifer_boundary_net_m3
         + total_channel_boundary_in_m3
         + surface_boundary_in_m3
         + surface_water_adjustment_m3;
     let external_out = total_outlet_outflow_m3
         + total_root_zone_et_m3
+        + total_unrouted_exfiltration_m3
         + surface_boundary_out_m3
         + surface_infiltration_m3
         + surface_evaporation_m3
@@ -1805,8 +1843,11 @@ pub fn run_river_network_cancellable(
         final_root_zone_storage_m3,
         external_rain_m3: effective_rain_m3,
         external_inflow_m3,
+        external_release_inflow_m3,
         external_outlet_m3: total_outlet_outflow_m3,
         external_et_m3: total_root_zone_et_m3,
+        aquifer_boundary_net_m3: total_aquifer_boundary_net_m3,
+        unrouted_exfiltration_m3: total_unrouted_exfiltration_m3,
         channel_boundary_in_m3: total_channel_boundary_in_m3,
         surface_boundary_in_m3,
         surface_boundary_out_m3,
@@ -2707,6 +2748,125 @@ mod tests {
             (res_full - res_h2).abs() < 1e-6,
             "restart bank reservoir diff={}",
             (res_full - res_h2).abs()
+        );
+    }
+
+    #[test]
+    fn river_network_release_and_aquifer_boundary_water_balance() {
+        use arus_domain::{GridSpec, SpatialReference};
+        use crate::reach_extract::{ExtractedBranch, ExtractedReachCell, ExtractedRiverNetwork};
+        use crate::river_reach::ReachCellSpec;
+
+        let grid = GridSpec {
+            columns: 3,
+            rows: 1,
+            dx_m: 100.0,
+            dy_m: 100.0,
+        };
+        let n_2d = 3;
+        // Cell 2 is inactive (None) to confirm infiltration on inactive cells is excluded.
+        let terrain = TerrainGrid::new(
+            grid,
+            SpatialReference {
+                projected_crs: "EPSG:3857".into(),
+                vertical_datum: "MSL".into(),
+                origin_m: [0.0, 0.0],
+            },
+            "unit-test",
+            vec![Some(5.0), Some(5.0), None],
+        )
+        .unwrap();
+        let network = ExtractedRiverNetwork {
+            branches: vec![ExtractedBranch {
+                id: "b0".into(),
+                strahler_order: 2,
+                downstream_branch: None,
+                confluence_cell: None,
+                cells: vec![ExtractedReachCell {
+                    spec: ReachCellSpec {
+                        id: "b0:0".into(),
+                        length_m: 100.0,
+                        width_m: 20.0,
+                        side_slope_h_per_v: 0.0,
+                        bed_elevation_m: 0.0,
+                        maximum_depth_m: 12.0,
+                        manning_n: 0.035,
+                        initial_depth_m: 2.0,
+                        aquifer_cell: 0,
+                        conductance_m2_per_s: 0.0,
+                    },
+                    grid_cell: 0,
+                    column: 0,
+                    row: 0,
+                    floodplain_elevation_m: 5.0,
+                    bankfull_depth_m: 4.0,
+                    contributing_area_m2: 1e6,
+                    incremental_area_m2: 1e6,
+                    distance_from_headwater_m: 0.0,
+                }],
+            }],
+            junctions: Vec::new(),
+            outlet_cell: 0,
+            cell_to_branch: vec![Some((0, 0)), None, None],
+            contributing_area_m2: vec![1e6; n_2d],
+            filled_elevation_m: vec![Some(5.0), Some(5.0), None],
+        };
+        let spec = RiverNetworkSpec {
+            terrain,
+            groundwater: GroundwaterSpec {
+                aquifer_bottom_m: vec![-10.0; n_2d],
+                specific_yield: vec![0.15; n_2d],
+                hydraulic_conductivity_m_per_s: vec![1e-5; n_2d],
+                surface_leakance_per_s: vec![1e-3; n_2d],
+                recharge_fraction: 1.0,
+                initial_head_m: Some(vec![0.0, 5.0, 0.0]),
+                constant_head_m: None,
+                allow_losing_seepage: false,
+                step_interval_s: 0.0,
+                root_zone: None,
+            },
+            network,
+            downstream_stage_m: 2.0,
+            spin_up_infiltration_m: Vec::new(),
+            spin_up_pet_m: Vec::new(),
+            spin_up_dt_s: 3_600.0,
+            // Active unmapped cell 1 receives 2.0 m (exfiltrates above bed=5.0); inactive cell 2 is excluded.
+            run_infiltration_m: vec![vec![0.0, 2.0, 0.5]],
+            run_pet_m: vec![vec![0.0; n_2d]],
+            run_runoff_q_m3_s: vec![vec![vec![0.0]]],
+            run_dt_s: 3_600.0,
+            junction_sync_dt_s: Some(300.0),
+            downstream_stage_series_m: None,
+            enable_trunk_floodplain_spill: false,
+            probe_cells: Vec::new(),
+            controlled_releases: vec![BranchReleaseSpec {
+                branch_index: 0,
+                cell_index: 0,
+                release_m3_per_s: vec![5.0],
+                provenance: "upstream-partition".into(),
+            }],
+            initial_checkpoint: None,
+            surface_frame_stride_steps: None,
+            run_surface_rain_m_per_s: None,
+            initial_stage_anchors: Vec::new(),
+            coastal_hat_m: None,
+            bank_interfaces: Vec::new(),
+        };
+        let rep = run_river_network(&spec).unwrap();
+        let swb = &rep.system_water_balance;
+        assert!(
+            (swb.external_release_inflow_m3 - 18_000.0).abs() < 1e-6,
+            "got {}",
+            swb.external_release_inflow_m3
+        );
+        assert!(
+            swb.unrouted_exfiltration_m3 > 0.0,
+            "active unmapped cell 1 must record unrouted exfiltration"
+        );
+        assert!(
+            swb.full_system_residual_m3.abs() < 1e-3,
+            "full_system_residual_m3={}",
+            swb.full_system_residual_m3
         );
     }
 }
