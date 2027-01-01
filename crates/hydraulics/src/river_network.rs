@@ -173,7 +173,11 @@ pub struct SystemWaterBalance {
     #[serde(default)]
     pub external_release_inflow_m3: f64,
     #[serde(default)]
+    pub requested_signed_interface_volume_m3: f64,
+    #[serde(default)]
     pub accepted_signed_interface_volume_m3: f64,
+    #[serde(default)]
+    pub rejected_signed_interface_volume_m3: f64,
     pub external_outlet_m3: f64,
     pub external_et_m3: f64,
     #[serde(default)]
@@ -204,9 +208,52 @@ pub struct BranchCellHydrograph {
     pub branch_index: usize,
     pub cell_index: usize,
     pub cell_id: String,
+    /// Exact pre-step `t = 0.0` stage recorded before step 0 runs.
+    #[serde(default)]
+    pub initial_stage_m: f64,
+    /// Exact pre-step `t = 0.0` discharge recorded before step 0 runs.
+    #[serde(default)]
+    pub initial_discharge_m3_per_s: f64,
     pub times_s: Vec<f64>,
     pub stages_m: Vec<f64>,
     pub discharges_m3_per_s: Vec<f64>,
+}
+
+impl BranchCellHydrograph {
+    /// Computes `(time_s, stage_m - initial_stage_m)` strictly relative to explicit `t = 0`.
+    pub fn stage_deltas_from_t0(&self) -> Vec<(f64, f64)> {
+        self.times_s
+            .iter()
+            .copied()
+            .zip(self.stages_m.iter().map(|&s| s - self.initial_stage_m))
+            .collect()
+    }
+}
+
+/// Caps a signed interface flux against available cell storage when withdrawing (`q < 0`).
+///
+/// Returns `(requested_m3, accepted_m3, rejected_m3)` with exact sign preservation so
+/// `accepted_m3 + rejected_m3 == requested_m3`.
+#[inline]
+pub fn cap_signed_withdrawal_against_storage(
+    available_volume_m3: f64,
+    signed_q_m3_per_s: f64,
+    dt_s: f64,
+) -> (f64, f64, f64) {
+    let dt = dt_s.max(0.0);
+    let q = if signed_q_m3_per_s.is_finite() {
+        signed_q_m3_per_s
+    } else {
+        0.0
+    };
+    let requested_m3 = q * dt;
+    if requested_m3 >= 0.0 {
+        return (requested_m3, requested_m3, 0.0);
+    }
+    let req_mag = -requested_m3;
+    let acc_mag = req_mag.min(available_volume_m3.max(0.0));
+    let rej_mag = (req_mag - acc_mag).max(0.0);
+    (requested_m3, -acc_mag, -rej_mag)
 }
 
 /// Hydraulic summary for one branch in a completed multi-branch network run.
@@ -267,7 +314,11 @@ pub struct RiverNetworkReport {
     #[serde(default)]
     pub total_outlet_outflow_m3: f64,
     #[serde(default)]
+    pub requested_signed_interface_volume_m3: f64,
+    #[serde(default)]
     pub accepted_signed_interface_volume_m3: f64,
+    #[serde(default)]
+    pub rejected_signed_interface_volume_m3: f64,
     #[serde(default)]
     pub total_channel_to_floodplain_m3: f64,
     #[serde(default)]
@@ -1340,7 +1391,9 @@ pub fn run_river_network_cancellable(
     let mut branch_junction_net_out_m3 = vec![0.0; nb];
     let mut branch_interval_signed_outflow_m3: Vec<Vec<f64>> = vec![vec![0.0; n_steps]; nb];
     let mut prev_branch_boundary_out_m3 = vec![0.0; nb];
+    let mut requested_signed_interface_volume_m3 = 0.0_f64;
     let mut accepted_signed_interface_volume_m3 = 0.0_f64;
+    let mut rejected_signed_interface_volume_m3 = 0.0_f64;
     let mut total_tributary_exfiltration_m3 = 0.0;
     let mut total_unrouted_exfiltration_m3 = 0.0;
     let mut total_junction_transfer_m3 = 0.0;
@@ -1356,6 +1409,8 @@ pub fn run_river_network_cancellable(
                 branch_index: b_idx,
                 cell_index: c_idx,
                 cell_id: cell.spec.id.clone(),
+                initial_stage_m: cell.spec.bed_elevation_m + cell.spec.initial_depth_m,
+                initial_discharge_m3_per_s: 0.0,
                 times_s: Vec::with_capacity(n_steps),
                 stages_m: Vec::with_capacity(n_steps),
                 discharges_m3_per_s: Vec::with_capacity(n_steps),
@@ -1464,6 +1519,26 @@ pub fn run_river_network_cancellable(
     };
     if frame_stride.is_some() {
         surface_frames.push(capture_surface_frame(0.0, &slots, &coupled_batch)?);
+    }
+
+    // Capture exact pre-step t = 0.0 state on all probed hydrographs before step 0 runs.
+    for h in &mut hydrographs {
+        let state = match &slots[h.branch_index] {
+            BranchSlot::Standalone(r) => r.state(),
+            BranchSlot::Coupled { reach_id } => coupled_batch
+                .as_ref()
+                .and_then(|b| b.reach(reach_id))
+                .ok_or_else(|| ModelError::Engine("missing coupled reach".to_owned()))?
+                .state(),
+        }
+        .map_err(|e| ModelError::Engine(e.to_string()))?;
+        if let Some(st) = state.get(h.cell_index) {
+            let bed = spec.network.branches[h.branch_index].cells[h.cell_index]
+                .spec
+                .bed_elevation_m;
+            h.initial_stage_m = st.stage_m.unwrap_or(bed);
+            h.initial_discharge_m3_per_s = st.discharge_m3_per_s;
+        }
     }
 
     for step_idx in 0..n_steps {
@@ -1794,6 +1869,11 @@ pub fn run_river_network_cancellable(
                 };
                 let m = branch.cells.len();
                 let off = branch_link_offsets[b_idx];
+                let reach_state = if spec.signed_interface_q_m3_s.is_empty() {
+                    None
+                } else {
+                    Some(reach.state().map_err(|e| ModelError::Engine(e.to_string()))?)
+                };
                 let mut lateral_inputs = Vec::with_capacity(2 * m);
                 for (i, ec) in branch.cells.iter().enumerate() {
                     let c = &ec.spec;
@@ -1805,7 +1885,7 @@ pub fn run_river_network_cancellable(
                         .filter_map(|rel| rel.release_m3_per_s.get(step_idx).copied())
                         .filter(|v| v.is_finite() && *v > 0.0)
                         .sum();
-                    let signed_if_q = spec
+                    let signed_if_raw = spec
                         .signed_interface_q_m3_s
                         .get(step_idx)
                         .and_then(|b| b.get(b_idx))
@@ -1813,7 +1893,21 @@ pub fn run_river_network_cancellable(
                         .copied()
                         .filter(|v| v.is_finite())
                         .unwrap_or(0.0);
-                    accepted_signed_interface_volume_m3 += signed_if_q * sub_dt;
+                    let signed_if_q = if signed_if_raw != 0.0 {
+                        let v_avail = reach_state
+                            .as_ref()
+                            .and_then(|s| s.get(i))
+                            .map(|st| st.volume_m3)
+                            .unwrap_or(0.0);
+                        let (req_m3, acc_m3, rej_m3) =
+                            cap_signed_withdrawal_against_storage(v_avail, signed_if_raw, sub_dt);
+                        requested_signed_interface_volume_m3 += req_m3;
+                        accepted_signed_interface_volume_m3 += acc_m3;
+                        rejected_signed_interface_volume_m3 += rej_m3;
+                        acc_m3 / sub_dt
+                    } else {
+                        0.0
+                    };
                     let q_in_raw = spec.run_runoff_q_m3_s[step_idx][b_idx][i].max(0.0)
                         + rel_q
                         + trib_exfil_q[b_idx][i]
@@ -1887,6 +1981,13 @@ pub fn run_river_network_cancellable(
                     };
                     let m = branch.cells.len();
                     let off = branch_link_offsets[b_idx];
+                    let reach_state = if spec.signed_interface_q_m3_s.is_empty() {
+                        None
+                    } else {
+                        batch
+                            .reach(reach_id)
+                            .and_then(|r| r.state().ok())
+                    };
                     let mut lateral_inputs = Vec::with_capacity(2 * m);
                     for (i, ec) in branch.cells.iter().enumerate() {
                         let c = &ec.spec;
@@ -1898,7 +1999,7 @@ pub fn run_river_network_cancellable(
                             .filter_map(|rel| rel.release_m3_per_s.get(step_idx).copied())
                             .filter(|v| v.is_finite() && *v > 0.0)
                             .sum();
-                        let signed_if_q = spec
+                        let signed_if_raw = spec
                             .signed_interface_q_m3_s
                             .get(step_idx)
                             .and_then(|b| b.get(b_idx))
@@ -1906,7 +2007,24 @@ pub fn run_river_network_cancellable(
                             .copied()
                             .filter(|v| v.is_finite())
                             .unwrap_or(0.0);
-                        accepted_signed_interface_volume_m3 += signed_if_q * sub_dt;
+                        let signed_if_q = if signed_if_raw != 0.0 {
+                            let v_avail = reach_state
+                                .as_ref()
+                                .and_then(|s| s.get(i))
+                                .map(|st| st.volume_m3)
+                                .unwrap_or(0.0);
+                            let (req_m3, acc_m3, rej_m3) = cap_signed_withdrawal_against_storage(
+                                v_avail,
+                                signed_if_raw,
+                                sub_dt,
+                            );
+                            requested_signed_interface_volume_m3 += req_m3;
+                            accepted_signed_interface_volume_m3 += acc_m3;
+                            rejected_signed_interface_volume_m3 += rej_m3;
+                            acc_m3 / sub_dt
+                        } else {
+                            0.0
+                        };
                         let q_in_raw = spec.run_runoff_q_m3_s[step_idx][b_idx][i].max(0.0)
                             + rel_q
                             + trib_exfil_q[b_idx][i]
@@ -2315,7 +2433,9 @@ pub fn run_river_network_cancellable(
         external_rain_m3: effective_rain_m3,
         external_inflow_m3,
         external_release_inflow_m3,
+        requested_signed_interface_volume_m3,
         accepted_signed_interface_volume_m3,
+        rejected_signed_interface_volume_m3,
         external_outlet_m3: total_outlet_outflow_m3,
         external_et_m3: total_root_zone_et_m3,
         aquifer_boundary_net_m3: total_aquifer_boundary_net_m3,
@@ -2356,7 +2476,9 @@ pub fn run_river_network_cancellable(
         total_tributary_exfiltration_m3,
         total_junction_transfer_m3,
         total_outlet_outflow_m3,
+        requested_signed_interface_volume_m3,
         accepted_signed_interface_volume_m3,
+        rejected_signed_interface_volume_m3,
         total_channel_to_floodplain_m3,
         total_floodplain_to_channel_m3,
         floodplain_wet_cells,
@@ -3846,5 +3968,48 @@ mod tests {
             "system balance residual too large: {}",
             report.system_water_balance.full_system_residual_m3
         );
+    }
+
+    #[test]
+    fn hydrograph_deltas_use_explicit_t0_not_first_step() {
+        let hg = BranchCellHydrograph {
+            branch_index: 0,
+            cell_index: 0,
+            cell_id: "probe_0".to_owned(),
+            initial_stage_m: 2.00,
+            initial_discharge_m3_per_s: 0.0,
+            times_s: vec![3_600.0, 7_200.0, 10_800.0],
+            stages_m: vec![2.50, 3.00, 2.25],
+            discharges_m3_per_s: vec![1.0, 2.0, 0.5],
+        };
+        let deltas = hg.stage_deltas_from_t0();
+        assert_eq!(deltas.len(), 3);
+        assert!((deltas[0].1 - 0.50).abs() < 1e-12);
+        assert!((deltas[1].1 - 1.00).abs() < 1e-12);
+        assert!((deltas[2].1 - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn signed_withdrawal_capping_matches_all_dry_donor_counterexamples() {
+        // Case 1: 100 m³ available, 1,000 m³ requested withdrawal.
+        let (req1, acc1, rej1) = cap_signed_withdrawal_against_storage(100.0, -1.0, 1_000.0);
+        assert!((req1 - (-1_000.0)).abs() < 1e-12);
+        assert!((acc1 - (-100.0)).abs() < 1e-12);
+        assert!((rej1 - (-900.0)).abs() < 1e-12);
+        assert!((acc1 + rej1 - req1).abs() < 1e-12);
+
+        // Case 2: 0 m³ available, 500 m³ requested withdrawal.
+        let (req2, acc2, rej2) = cap_signed_withdrawal_against_storage(0.0, -0.5, 1_000.0);
+        assert!((req2 - (-500.0)).abs() < 1e-12);
+        assert_eq!(acc2, 0.0);
+        assert!((rej2 - (-500.0)).abs() < 1e-12);
+        assert!((acc2 + rej2 - req2).abs() < 1e-12);
+
+        // Case 3: 500 m³ available, 200 m³ requested withdrawal.
+        let (req3, acc3, rej3) = cap_signed_withdrawal_against_storage(500.0, -0.2, 1_000.0);
+        assert!((req3 - (-200.0)).abs() < 1e-12);
+        assert!((acc3 - (-200.0)).abs() < 1e-12);
+        assert_eq!(rej3, 0.0);
+        assert!((acc3 + rej3 - req3).abs() < 1e-12);
     }
 }

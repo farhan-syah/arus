@@ -126,6 +126,178 @@ pub struct HydrologyRefOutput {
     pub final_state: CatchmentState,
 }
 
+/// Single reach entry in a conservative reduced-order coastal routing DAG.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoastalReachRoutingSpec {
+    pub reach_id: String,
+    #[serde(default)]
+    pub downstream_reach_id: Option<String>,
+    pub k_reservoir_s: f64,
+    pub area_m2: f64,
+    #[serde(default)]
+    pub initial_storage_m3: f64,
+    pub inflow_m3_per_s: Vec<f64>,
+}
+
+/// Specification for executing a conservative linear-reservoir coastal river DAG.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoastalRoutingSpec {
+    pub dt_s: f64,
+    pub reaches: Vec<CoastalReachRoutingSpec>,
+}
+
+/// Mass-closed aggregate report emitted by [`run_coastal_routing`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoastalRoutingReport {
+    pub executed_reach_count: usize,
+    pub executed_area_m2: f64,
+    pub total_generated_runoff_m3: f64,
+    pub total_accepted_inflow_m3: f64,
+    pub total_terminal_discharge_m3: f64,
+    pub total_storage_change_m3: f64,
+    pub total_unresolved_m3: f64,
+    pub mass_balance_residual_m3: f64,
+    pub mass_balance_rel_err: f64,
+    pub per_reach_terminal_outflow_m3: std::collections::BTreeMap<String, f64>,
+}
+
+/// Executes exact discrete linear-reservoir routing in topological DAG order.
+pub fn run_coastal_routing(spec: &CoastalRoutingSpec) -> Result<CoastalRoutingReport> {
+    use std::collections::{BTreeMap, HashMap, VecDeque};
+
+    if !spec.dt_s.is_finite() || spec.dt_s <= 0.0 {
+        return Err(ModelError::InvalidInput(
+            "coastal routing dt_s must be finite and positive".to_owned(),
+        ));
+    }
+    let n = spec.reaches.len();
+    if n == 0 {
+        return Ok(CoastalRoutingReport {
+            executed_reach_count: 0,
+            executed_area_m2: 0.0,
+            total_generated_runoff_m3: 0.0,
+            total_accepted_inflow_m3: 0.0,
+            total_terminal_discharge_m3: 0.0,
+            total_storage_change_m3: 0.0,
+            total_unresolved_m3: 0.0,
+            mass_balance_residual_m3: 0.0,
+            mass_balance_rel_err: 0.0,
+            per_reach_terminal_outflow_m3: BTreeMap::new(),
+        });
+    }
+
+    let n_steps = spec.reaches[0].inflow_m3_per_s.len();
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+    for (idx, r) in spec.reaches.iter().enumerate() {
+        if id_to_idx.insert(r.reach_id.as_str(), idx).is_some() {
+            return Err(ModelError::InvalidInput(format!(
+                "duplicate coastal reach_id '{}'",
+                r.reach_id
+            )));
+        }
+        if r.inflow_m3_per_s.len() != n_steps {
+            return Err(ModelError::InvalidInput(format!(
+                "coastal reach '{}' inflow length {} != {}",
+                r.reach_id,
+                r.inflow_m3_per_s.len(),
+                n_steps
+            )));
+        }
+    }
+
+    let mut downstream_idx: Vec<Option<usize>> = vec![None; n];
+    let mut missing_downstream: Vec<bool> = vec![false; n];
+    let mut indegree: Vec<usize> = vec![0; n];
+    for (idx, r) in spec.reaches.iter().enumerate() {
+        if let Some(dn_id) = r.downstream_reach_id.as_deref() {
+            if let Some(&dn) = id_to_idx.get(dn_id) {
+                downstream_idx[idx] = Some(dn);
+                indegree[dn] += 1;
+            } else {
+                missing_downstream[idx] = true;
+            }
+        }
+    }
+
+    let mut q: VecDeque<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+    let mut topo_order: Vec<usize> = Vec::with_capacity(n);
+    while let Some(u) = q.pop_front() {
+        topo_order.push(u);
+        if let Some(dn) = downstream_idx[u] {
+            indegree[dn] -= 1;
+            if indegree[dn] == 0 {
+                q.push_back(dn);
+            }
+        }
+    }
+    if topo_order.len() != n {
+        return Err(ModelError::InvalidInput(
+            "coastal routing DAG contains a cycle".to_owned(),
+        ));
+    }
+
+    let mut storages: Vec<f64> = spec
+        .reaches
+        .iter()
+        .map(|r| r.initial_storage_m3.max(0.0))
+        .collect();
+    let initial_storage_total: f64 = storages.iter().sum();
+    let executed_area_m2: f64 = spec.reaches.iter().map(|r| r.area_m2.max(0.0)).sum();
+    let mut total_generated_runoff_m3 = 0.0_f64;
+    let mut total_accepted_inflow_m3 = 0.0_f64;
+    let mut total_terminal_discharge_m3 = 0.0_f64;
+    let mut total_unresolved_m3 = 0.0_f64;
+    let mut per_reach_terminal_outflow_m3: BTreeMap<String, f64> = BTreeMap::new();
+
+    for step_idx in 0..n_steps {
+        let mut upstream_q = vec![0.0_f64; n];
+        for &r_idx in &topo_order {
+            let r = &spec.reaches[r_idx];
+            let local_q = r.inflow_m3_per_s[step_idx];
+            let local_q = if local_q.is_finite() { local_q.max(0.0) } else { 0.0 };
+            let local_vol = local_q * spec.dt_s;
+            total_generated_runoff_m3 += local_vol;
+            total_accepted_inflow_m3 += local_vol;
+
+            let q_in = local_q + upstream_q[r_idx];
+            let (s_next, v_out) =
+                step_linear_reservoir(storages[r_idx], q_in, r.k_reservoir_s, spec.dt_s);
+            storages[r_idx] = s_next;
+
+            if let Some(dn) = downstream_idx[r_idx] {
+                upstream_q[dn] += v_out / spec.dt_s;
+            } else if missing_downstream[r_idx] {
+                total_unresolved_m3 += v_out;
+            } else {
+                total_terminal_discharge_m3 += v_out;
+                *per_reach_terminal_outflow_m3
+                    .entry(r.reach_id.clone())
+                    .or_insert(0.0) += v_out;
+            }
+        }
+    }
+
+    let final_storage_total: f64 = storages.iter().sum();
+    let total_storage_change_m3 = final_storage_total - initial_storage_total;
+    let mass_balance_residual_m3 = total_storage_change_m3
+        - (total_generated_runoff_m3 - total_terminal_discharge_m3 - total_unresolved_m3);
+    let mass_balance_rel_err =
+        mass_balance_residual_m3.abs() / total_generated_runoff_m3.max(1.0);
+
+    Ok(CoastalRoutingReport {
+        executed_reach_count: n,
+        executed_area_m2,
+        total_generated_runoff_m3,
+        total_accepted_inflow_m3,
+        total_terminal_discharge_m3,
+        total_storage_change_m3,
+        total_unresolved_m3,
+        mass_balance_residual_m3,
+        mass_balance_rel_err,
+        per_reach_terminal_outflow_m3,
+    })
+}
+
 /// Runs a single continuous catchment time series for exact cross-language differential checks.
 pub fn run_hydrology_ref(input: &HydrologyRefInput) -> Result<HydrologyRefOutput> {
     if input.rain_m_per_s.len() != input.pet_m_per_s.len() {
@@ -661,5 +833,48 @@ mod tests {
         for s in &out.steps {
             assert!(s.balance_residual_m3.abs() < 1e-8);
         }
+    }
+
+    #[test]
+    fn coastal_routing_dag_closes_mass_balance_to_machine_precision() {
+        let spec = CoastalRoutingSpec {
+            dt_s: 3_600.0,
+            reaches: vec![
+                CoastalReachRoutingSpec {
+                    reach_id: "head_a".to_owned(),
+                    downstream_reach_id: Some("estuary".to_owned()),
+                    k_reservoir_s: 7_200.0,
+                    area_m2: 12_000_000.0,
+                    initial_storage_m3: 1_000.0,
+                    inflow_m3_per_s: vec![4.0, 10.0, 2.0, 0.0],
+                },
+                CoastalReachRoutingSpec {
+                    reach_id: "head_b".to_owned(),
+                    downstream_reach_id: Some("estuary".to_owned()),
+                    k_reservoir_s: 5_400.0,
+                    area_m2: 8_000_000.0,
+                    initial_storage_m3: 500.0,
+                    inflow_m3_per_s: vec![3.0, 6.0, 1.0, 0.0],
+                },
+                CoastalReachRoutingSpec {
+                    reach_id: "estuary".to_owned(),
+                    downstream_reach_id: None,
+                    k_reservoir_s: 3_600.0,
+                    area_m2: 15_000_000.0,
+                    initial_storage_m3: 2_000.0,
+                    inflow_m3_per_s: vec![1.0, 5.0, 2.0, 0.5],
+                },
+            ],
+        };
+        let report = run_coastal_routing(&spec).expect("coastal routing dag");
+        assert_eq!(report.executed_reach_count, 3);
+        assert!((report.executed_area_m2 - 35_000_000.0).abs() < 1e-6);
+        assert!(report.total_terminal_discharge_m3 > 0.0);
+        assert_eq!(report.total_unresolved_m3, 0.0);
+        assert!(
+            report.mass_balance_rel_err < 1e-12,
+            "rel err too large: {}",
+            report.mass_balance_rel_err
+        );
     }
 }
