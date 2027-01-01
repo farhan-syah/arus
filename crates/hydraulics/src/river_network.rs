@@ -495,10 +495,12 @@ impl SplitBasinWaterBalance {
         hilir_outlet_out_m3: f64,
     ) -> Self {
         let interface_residual_m3 = hulu_interface_out_m3 - hilir_interface_in_m3;
-        let total_in = hulu_inflow_m3 + hilir_local_inflow_m3;
-        let total_out = hilir_outlet_out_m3;
+        // Exact Rust SystemWaterBalance sign convention:
+        // residual = delta_storage - net_external_inflow
+        let net_external_inflow_m3 =
+            hulu_inflow_m3 + hilir_local_inflow_m3 - hilir_outlet_out_m3 - interface_residual_m3;
         let total_ds = hulu_delta_storage_m3 + hilir_delta_storage_m3;
-        let combined_residual_m3 = total_in - total_out - total_ds + interface_residual_m3;
+        let combined_residual_m3 = total_ds - net_external_inflow_m3;
         Self {
             hulu_inflow_m3,
             hilir_local_inflow_m3,
@@ -3622,6 +3624,20 @@ mod tests {
             1_000.0, 500.0, 800.0, 800.0, 200.0, 100.0, 1_200.0,
         );
         assert!(bal.is_closed(1e-9));
+        assert_eq!(bal.combined_residual_m3, 0.0);
+
+        // Reverse gradient / tidal backwater (Q < 0): both sides agree on signed transfer.
+        let rev = SplitBasinWaterBalance::from_fluxes(
+            0.0, 100.0, -250.0, -250.0, 50.0, 50.0, 0.0,
+        );
+        assert!(rev.is_closed(1e-9));
+        assert_eq!(rev.interface_residual_m3, 0.0);
+
+        // Zero-flow equilibrium.
+        let eq = SplitBasinWaterBalance::from_fluxes(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        assert!(eq.is_closed(1e-9));
+
+        // Mismatched interface transfer fails closure.
         let bad = SplitBasinWaterBalance::from_fluxes(
             1_000.0, 500.0, 800.0, 750.0, 200.0, 100.0, 1_200.0,
         );

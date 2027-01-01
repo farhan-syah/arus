@@ -6,6 +6,7 @@
 
 pub mod basin_flow_graph;
 pub mod capabilities;
+pub mod catchment_hydrology;
 pub mod codec;
 pub mod coupled;
 pub mod coupled_spec;

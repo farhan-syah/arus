@@ -340,11 +340,27 @@ fn sha256_hex_file(path: &std::path::Path) -> std::io::Result<(String, u64)> {
     Ok((hex, total))
 }
 
-/// Validates artifact SHA256 digests and sizes declared inside an immutable release manifest.
+/// Mandatory artifact keys required in every valid immutable release manifest.
+pub(crate) const MANDATORY_RELEASE_ARTIFACTS: &[&str] = &[
+    "bfg_v3",
+    "csr",
+    "reach_solver_crosswalk",
+    "atlas_query_index",
+    "hydro_pmtiles",
+    "catchments_pmtiles",
+];
+
+/// Validates mandatory inventory presence, artifact SHA256 digests, and sizes declared
+/// inside an immutable release manifest. Rejects incomplete (e.g. 1-artifact) manifests.
 pub(crate) fn validate_release_integrity(
     release_root: &std::path::Path,
     manifest: &AtlasTerrainManifest,
 ) -> Result<(), String> {
+    for &req in MANDATORY_RELEASE_ARTIFACTS {
+        if !manifest.artifacts.contains_key(req) {
+            return Err(format!("missing mandatory release artifact key '{req}'"));
+        }
+    }
     for (name, entry) in &manifest.artifacts {
         let Some(rel) = entry.path.as_deref() else {
             continue;
@@ -365,7 +381,10 @@ pub(crate) fn validate_release_integrity(
     Ok(())
 }
 
-/// Resolves an artifact path checking the active immutable release first, then flat `dir`.
+/// Resolves an artifact path from the active immutable release snapshot when present.
+///
+/// Never falls back to flat files when `river-atlas/current/manifest.json` exists, unless
+/// `ARUS_LEGACY_FLAT_MODE=1` is explicitly configured.
 fn resolve_release_or_flat(
     dir: &std::path::Path,
     release_rel: &str,
@@ -375,6 +394,12 @@ fn resolve_release_or_flat(
         let cand = root.join(release_rel);
         if cand.is_file() {
             return Some(cand);
+        }
+        let allow_legacy = std::env::var("ARUS_LEGACY_FLAT_MODE")
+            .ok()
+            .is_some_and(|v| v.trim() == "1");
+        if !allow_legacy {
+            return None;
         }
     }
     resolve_data_file(dir, flat_rel)
@@ -836,6 +861,7 @@ pub fn router(state: ApiState) -> Router {
             get(serve_atlas_named_pmtiles).head(serve_atlas_named_pmtiles),
         )
         .route("/api/v1/atlas/query", get(get_atlas_query))
+        .route("/api/v1/atlas/drainage", get(get_atlas_drainage))
         .route("/api/v1/live/basins", get(list_live_basins))
         .route("/api/v1/live/shelters", get(get_live_shelters))
         .route("/api/v1/live/rain-obs", get(get_live_rain_obs))
@@ -2773,6 +2799,22 @@ async fn serve_atlas_named_pmtiles(
             "tiles/degenerate-geometry.pmtiles",
             "river-atlas/compiled/degenerate-geometry.pmtiles",
         ),
+        "runoff-destination.pmtiles" => (
+            "tiles/runoff-destination.pmtiles",
+            "river-atlas/compiled/runoff-destination.pmtiles",
+        ),
+        "interface-flux.pmtiles" => (
+            "tiles/interface-flux.pmtiles",
+            "river-atlas/compiled/interface-flux.pmtiles",
+        ),
+        "hydrology-state.pmtiles" => (
+            "tiles/hydrology-state.pmtiles",
+            "river-atlas/compiled/hydrology-state.pmtiles",
+        ),
+        "forecast-error.pmtiles" => (
+            "tiles/forecast-error.pmtiles",
+            "river-atlas/compiled/forecast-error.pmtiles",
+        ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let Some(dir) = state.context_dir.as_deref() else {
@@ -2922,6 +2964,150 @@ async fn serve_atlas_pmtiles_path(
             .body(Body::from(buf))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn get_atlas_drainage(
+    State(state): State<ApiState>,
+    Query(q): Query<AtlasQueryParams>,
+) -> Response {
+    if !q.lat.is_finite() || !q.lon.is_finite() || q.lat.abs() > 90.0 || q.lon.abs() > 180.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid lat/lon query parameters" })),
+        )
+            .into_response();
+    }
+    let Some(dir) = state.context_dir.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(index_path) = resolve_release_or_flat(
+        &dir,
+        "terrain/terrain-ownership-index.json",
+        "river-atlas/compiled/terrain-ownership-index.json",
+    ) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (lat, lon) = (q.lat, q.lon);
+    let in_corridor = tokio::task::spawn_blocking({
+        let d = dir.clone();
+        move || {
+            query_atlas_hydro_at(&d, lat, lon)
+                .and_then(|v| v.get("in_corridor").and_then(|b| b.as_bool()))
+                .unwrap_or(false)
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    let lookup_res = tokio::task::spawn_blocking(move || -> Option<serde_json::Value> {
+        let raw = std::fs::read(&index_path).ok()?;
+        let root: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        let release_id = root.get("release_id").cloned().unwrap_or(serde_json::Value::Null);
+        let base_dir = index_path.parent()?;
+        let domains = root.get("domains")?.as_array()?;
+        for dom in domains {
+            let bounds = dom.get("bounds_wgs84")?.as_array()?;
+            if bounds.len() != 4 {
+                continue;
+            }
+            let (bw, bs, be, bn) = (
+                bounds[0].as_f64()?,
+                bounds[1].as_f64()?,
+                bounds[2].as_f64()?,
+                bounds[3].as_f64()?,
+            );
+            if lon < bw || lon > be || lat < bs || lat > bn {
+                continue;
+            }
+            let cols = dom.get("cols")?.as_u64()? as usize;
+            let rows = dom.get("rows")?.as_u64()? as usize;
+            if cols == 0 || rows == 0 {
+                continue;
+            }
+            let col = (((lon - bw) / (be - bw)) * cols as f64)
+                .floor()
+                .clamp(0.0, (cols - 1) as f64) as usize;
+            let row_order = dom
+                .get("row_order")
+                .and_then(|v| v.as_str())
+                .unwrap_or("north_to_south");
+            let row = if row_order == "north_to_south" {
+                (((bn - lat) / (bn - bs)) * rows as f64)
+                    .floor()
+                    .clamp(0.0, (rows - 1) as f64) as usize
+            } else {
+                (((lat - bs) / (bn - bs)) * rows as f64)
+                    .floor()
+                    .clamp(0.0, (rows - 1) as f64) as usize
+            };
+            let idx = row * cols + col;
+            let nodata = dom
+                .get("nodata_value")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1);
+            let code: i64 = if let Some(inline) = dom.get("codes").and_then(|v| v.as_array()) {
+                inline.get(idx).and_then(|v| v.as_i64()).unwrap_or(nodata)
+            } else if let Some(gpath_rel) = dom.get("grid_path").and_then(|v| v.as_str()) {
+                let gpath = base_dir.join(gpath_rel);
+                let enc = dom
+                    .get("grid_encoding")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("u16_le");
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = std::fs::File::open(gpath).ok()?;
+                if enc == "i32_le" {
+                    f.seek(SeekFrom::Start((idx * 4) as u64)).ok()?;
+                    let mut buf = [0u8; 4];
+                    f.read_exact(&mut buf).ok()?;
+                    i64::from(i32::from_le_bytes(buf))
+                } else {
+                    f.seek(SeekFrom::Start((idx * 2) as u64)).ok()?;
+                    let mut buf = [0u8; 2];
+                    f.read_exact(&mut buf).ok()?;
+                    i64::from(u16::from_le_bytes(buf))
+                }
+            } else {
+                nodata
+            };
+            if code == nodata {
+                continue;
+            }
+            if let Some(lookup) = dom.get("reach_lookup").and_then(|v| v.as_array())
+                && let Some(rec) = lookup
+                    .iter()
+                    .find(|item| item.get("code").and_then(|v| v.as_i64()) == Some(code))
+            {
+                return Some(serde_json::json!({
+                    "found": true,
+                    "in_river_corridor": in_corridor,
+                    "drainage_basin": rec.get("drainage_basin"),
+                    "receiving_reach": rec.get("receiving_reach"),
+                    "ownership_method": dom.get("ownership_method"),
+                    "terrain_resolution_m": dom.get("terrain_resolution_m"),
+                    "provenance": rec.get("provenance"),
+                    "confidence_uncalibrated": rec.get("confidence_uncalibrated"),
+                    "downstream_destination": rec.get("downstream_destination"),
+                    "runoff_destination_kind": rec.get("runoff_destination_kind"),
+                    "release_id": release_id,
+                }));
+            }
+        }
+        Some(serde_json::json!({
+            "found": false,
+            "in_river_corridor": in_corridor,
+            "drainage_basin": null,
+            "receiving_reach": null,
+            "release_id": release_id,
+        }))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    match lookup_res {
+        Some(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -6108,8 +6294,20 @@ mod job_queue_tests {
         assert!(!loaded_bad.data.integrity_ok);
         assert!(loaded_bad.data.degraded_reason.is_some());
 
-        // Fix digest -> integrity_ok == true.
-        let good_manifest = serde_json::json!({
+        // Missing file inside active release must NOT fall back to flat file.
+        std::fs::write(dir.path().join("basin-flow-graph.v3.json"), data)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            resolve_release_or_flat(
+                dir.path(),
+                "graph/basin-flow-graph.v3.json",
+                "basin-flow-graph.v3.json"
+            )
+            .is_none()
+        );
+
+        // Fix digest on 1-artifact manifest -> still rejected because mandatory inventory keys are missing.
+        let one_art_manifest = serde_json::json!({
             "schema_version": "arus.atlas_release_manifest.v1",
             "release_id": "rel-001",
             "manifest_sha256": good_hex,
@@ -6117,8 +6315,46 @@ mod job_queue_tests {
             "terrain_revision": "t1",
             "atlas_revision": "a1",
             "artifacts": {
-                "bfg": { "sha256": good_hex, "bytes": good_len, "path": "graph/bfg.json" }
+                "bfg_v3": { "sha256": good_hex, "bytes": good_len, "path": "graph/bfg.json" }
             }
+        });
+        std::fs::write(
+            rel_dir.join("manifest.json"),
+            serde_json::to_string(&one_art_manifest).unwrap(),
+        )
+        .map_err(|e| e.to_string())?;
+        let manifest_cache_one = AtlasTerrainManifestCache::default();
+        let loaded_one = manifest_cache_one.load(dir.path()).expect("manifest one");
+        assert!(!loaded_one.data.integrity_ok);
+        assert!(
+            loaded_one
+                .data
+                .degraded_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("missing mandatory")
+        );
+
+        // All 6 mandatory keys with valid digests -> integrity_ok == true.
+        let mut arts = serde_json::Map::new();
+        for &key in MANDATORY_RELEASE_ARTIFACTS {
+            arts.insert(
+                key.to_owned(),
+                serde_json::json!({
+                    "sha256": good_hex,
+                    "bytes": good_len,
+                    "path": "graph/bfg.json"
+                }),
+            );
+        }
+        let good_manifest = serde_json::json!({
+            "schema_version": "arus.atlas_release_manifest.v1",
+            "release_id": "rel-001",
+            "manifest_sha256": good_hex,
+            "graph_revision": "g1",
+            "terrain_revision": "t1",
+            "atlas_revision": "a1",
+            "artifacts": arts
         });
         std::fs::write(
             rel_dir.join("manifest.json"),
@@ -6129,6 +6365,83 @@ mod job_queue_tests {
         let loaded_ok = manifest_cache_ok.load(dir.path()).expect("manifest ok");
         assert!(loaded_ok.data.integrity_ok);
         assert!(loaded_ok.data.degraded_reason.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn atlas_drainage_resolves_hillside_coordinate_outside_corridor() -> Result<(), String> {
+        use axum::{body::to_bytes, http::Request};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let tdir = dir.path().join("river-atlas/compiled");
+        std::fs::create_dir_all(&tdir).map_err(|e| e.to_string())?;
+        let own_idx = serde_json::json!({
+            "schema_version": "arus.terrain_ownership_index.v1",
+            "release_id": "rel-test",
+            "terrain_revision": "t1",
+            "domains": [{
+                "domain_id": "dom-a",
+                "bounds_wgs84": [10.0, 1.0, 11.0, 2.0],
+                "cols": 2,
+                "rows": 2,
+                "row_order": "north_to_south",
+                "terrain_resolution_m": 120,
+                "ownership_method": "fabdem_d8",
+                "nodata_value": -1,
+                "codes": [1, 1, 2, -1],
+                "reach_lookup": [
+                    {
+                        "code": 1,
+                        "drainage_basin": "basin-north",
+                        "receiving_reach": "atlas:10#0",
+                        "downstream_destination": "ocean",
+                        "runoff_destination_kind": "hydraulic_cell",
+                        "provenance": "fabdem_d8",
+                        "confidence_uncalibrated": 0.95
+                    },
+                    {
+                        "code": 2,
+                        "drainage_basin": "basin-south",
+                        "receiving_reach": "atlas:20#0",
+                        "downstream_destination": "ocean",
+                        "runoff_destination_kind": "reduced_tributary",
+                        "provenance": "fabdem_d8",
+                        "confidence_uncalibrated": 0.9
+                    }
+                ]
+            }]
+        });
+        std::fs::write(
+            tdir.join("terrain-ownership-index.json"),
+            serde_json::to_string(&own_idx).unwrap(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let state = ApiState::open(dir.path())
+            .map_err(|e| e.to_string())?
+            .with_context_dir(dir.path().to_path_buf());
+        let app = router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/drainage?lat=1.75&lon=10.25")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .map_err(|e| e.to_string())?;
+        let val: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        assert_eq!(val["found"], true);
+        assert_eq!(val["in_river_corridor"], false);
+        assert_eq!(val["drainage_basin"], "basin-north");
+        assert_eq!(val["receiving_reach"], "atlas:10#0");
+        assert_eq!(val["release_id"], "rel-test");
         Ok(())
     }
 

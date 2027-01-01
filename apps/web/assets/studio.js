@@ -1288,6 +1288,19 @@ function setSelectedCatchmentSegments(segmentIds) {
         const host = popup.getElement()?.querySelector('.atlas-popup-canonical');
         if (host) host.textContent = 'Canonical catchment lookup unavailable.';
       });
+    fetch(apiUrl(`api/v1/atlas/drainage?lat=${qLat.toFixed(6)}&lon=${qLon.toFixed(6)}`))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!d || !d.found || atlasHydroState.clickSeq !== clickSeq || atlasHydroState.activePopup !== popup) return;
+        const host = popup.getElement()?.querySelector('.atlas-popup-canonical');
+        if (!host) return;
+        const wrap = document.createElement('div');
+        wrap.className = 'atlas-popup-drainage';
+        wrap.style.cssText = 'margin-top:5px;padding-top:5px;border-top:1px solid rgba(148,163,184,0.3);';
+        wrap.innerHTML = _formatDrainageHtml(d);
+        host.appendChild(wrap);
+      })
+      .catch(() => {});
   };
 
   for (const layerId of ['arus-atlas-corridor-fill', 'arus-atlas-centerline']) {
@@ -1523,6 +1536,50 @@ const DIAGNOSTIC_PMTILES_SPECS = [
     sourceLayer: 'degenerate_geometry',
     color: '#7c3aed',
   },
+  {
+    key: 'runoff_destination',
+    checkboxId: 'ov-diag-runoff-destination',
+    label: 'Runoff Destination',
+    file: 'runoff-destination.pmtiles',
+    sourceId: 'arus-diag-runoff-destination',
+    lineLayerId: 'arus-diag-runoff-destination-line',
+    pointLayerId: 'arus-diag-runoff-destination-pt',
+    sourceLayer: 'runoff_destination',
+    color: '#0d9488',
+  },
+  {
+    key: 'interface_flux',
+    checkboxId: 'ov-diag-interface-flux',
+    label: 'Interface Flux',
+    file: 'interface-flux.pmtiles',
+    sourceId: 'arus-diag-interface-flux',
+    lineLayerId: 'arus-diag-interface-flux-line',
+    pointLayerId: 'arus-diag-interface-flux-pt',
+    sourceLayer: 'interface_flux',
+    color: '#0284c7',
+  },
+  {
+    key: 'hydrology_state',
+    checkboxId: 'ov-diag-hydrology-state',
+    label: 'Hydrology State',
+    file: 'hydrology-state.pmtiles',
+    sourceId: 'arus-diag-hydrology-state',
+    lineLayerId: null,
+    pointLayerId: 'arus-diag-hydrology-state-pt',
+    sourceLayer: 'hydrology_state',
+    color: '#4f46e5',
+  },
+  {
+    key: 'forecast_error',
+    checkboxId: 'ov-diag-forecast-error',
+    label: 'Forecast Error',
+    file: 'forecast-error.pmtiles',
+    sourceId: 'arus-diag-forecast-error',
+    lineLayerId: null,
+    pointLayerId: 'arus-diag-forecast-error-pt',
+    sourceLayer: 'forecast_error',
+    color: '#ea580c',
+  },
 ];
 
 const diagnosticLayerState = {
@@ -1535,10 +1592,83 @@ const diagnosticLayerState = {
     crosswalk_diagnostics: false,
     topology_repairs: false,
     degenerate_geometry: false,
+    runoff_destination: false,
+    interface_flux: false,
+    hydrology_state: false,
+    forecast_error: false,
   },
   loadedUrls: new Map(),
   unavailable: new Set(),
 };
+
+function _formatDrainageHtml(d) {
+  const esc = (v) => _escAtlas(v === null || v === undefined || v === '' ? '—' : String(v));
+  const resM = Number(d.terrain_resolution_m);
+  const resStr = Number.isFinite(resM) ? `${resM} m` : '—';
+  const confStr = d.confidence_uncalibrated === null || d.confidence_uncalibrated === undefined
+    ? 'uncalibrated'
+    : `${String(d.confidence_uncalibrated)} (uncalibrated)`;
+  return `
+    <div class="shelter-popup-grid" style="gap:4px 10px;">
+      <div><div class="shelter-popup-k">Drainage basin</div><div class="shelter-popup-v" style="overflow-wrap:anywhere;">${esc(d.drainage_basin)}</div></div>
+      <div><div class="shelter-popup-k">Receiving reach</div><div class="shelter-popup-v" style="overflow-wrap:anywhere;">${esc(d.receiving_reach)}</div></div>
+      <div><div class="shelter-popup-k">Runoff destination</div><div class="shelter-popup-v" style="overflow-wrap:anywhere;">${esc(d.runoff_destination_kind || d.downstream_destination)}</div></div>
+      <div><div class="shelter-popup-k">Terrain resolution</div><div class="shelter-popup-v">${esc(resStr)}</div></div>
+      <div><div class="shelter-popup-k">Ownership method</div><div class="shelter-popup-v" style="overflow-wrap:anywhere;">${esc(d.ownership_method)}</div></div>
+      <div><div class="shelter-popup-k">Confidence</div><div class="shelter-popup-v" style="overflow-wrap:anywhere;">${esc(confStr)}</div></div>
+    </div>
+    <div class="shelter-popup-k" style="margin-top:4px;overflow-wrap:anywhere;">Release ID: ${esc(d.release_id)}</div>`;
+}
+
+function openLandDrainageInspector(lon, lat, evt) {
+  if (!map || typeof maplibregl === 'undefined') return;
+  const hitLayers = ['arus-atlas-corridor-fill', 'arus-atlas-centerline', 'arus-synoptic-dots-circle'].filter((id) => map.getLayer(id));
+  if (hitLayers.length && evt?.point) {
+    const hits = map.queryRenderedFeatures(evt.point, { layers: hitLayers });
+    if (hits && hits.length) return;
+  }
+  const clickSeq = (atlasHydroState.clickSeq = (atlasHydroState.clickSeq || 0) + 1);
+  if (atlasHydroState.activePopup) {
+    try { atlasHydroState.activePopup.remove(); } catch (_) {}
+    atlasHydroState.activePopup = null;
+  }
+  const container = map.getContainer();
+  const w = container?.clientWidth || 1200;
+  const h = container?.clientHeight || 800;
+  const px = evt?.point?.x ?? w / 2;
+  const py = evt?.point?.y ?? h / 2;
+  let popupAnchor = 'bottom';
+  if (py < 260) popupAnchor = 'top';
+  else if (py < h - 260) popupAnchor = px < w / 2 ? 'left' : 'right';
+  const popup = new maplibregl.Popup({ anchor: popupAnchor, offset: 12, closeButton: true, closeOnClick: true, maxWidth: '340px' })
+    .setLngLat([lon, lat])
+    .setHTML(`<div class="shelter-popup" style="box-sizing:border-box;width:100%;max-width:320px;padding-right:4px;overflow-wrap:anywhere;"><div class="shelter-popup-title" style="padding-right:18px;">Catchment Drainage</div><div class="shelter-popup-sub">${lat.toFixed(5)}°, ${lon.toFixed(5)}°</div><div class="atlas-drainage-body" style="margin-top:5px;font-size:11px;color:#64748b;">Resolving terrain ownership…</div></div>`)
+    .addTo(map);
+  const popEl = popup.getElement();
+  if (popEl) popEl.style.zIndex = '40';
+  atlasHydroState.activePopup = popup;
+  popup.on('close', () => {
+    if (atlasHydroState.activePopup === popup) atlasHydroState.activePopup = null;
+  });
+  fetch(apiUrl(`api/v1/atlas/drainage?lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}`))
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => {
+      if (atlasHydroState.clickSeq !== clickSeq || atlasHydroState.activePopup !== popup) return;
+      const body = popup.getElement()?.querySelector('.atlas-drainage-body');
+      if (!body) return;
+      if (!d || !d.found) {
+        body.textContent = 'No terrain drainage ownership record at this coordinate.';
+        return;
+      }
+      body.style.color = '';
+      body.innerHTML = _formatDrainageHtml(d);
+    })
+    .catch(() => {
+      if (atlasHydroState.clickSeq !== clickSeq || atlasHydroState.activePopup !== popup) return;
+      const body = popup.getElement()?.querySelector('.atlas-drainage-body');
+      if (body) body.textContent = 'Terrain drainage lookup unavailable.';
+    });
+}
 
 async function ensureDiagnosticPmtilesLoaded(spec) {
   if (diagnosticLayerState.loadedUrls.has(spec.key)) return diagnosticLayerState.loadedUrls.get(spec.key);
@@ -1597,7 +1727,9 @@ function applyActiveDiagnosticLayers() {
                 ? ['match', ['get', 'mapping_status'], 'confirmed', '#0891b2', 'ambiguous', '#f59e0b', '#e11d48']
                 : spec.key === 'topology_repairs'
                   ? ['case', ['==', ['get', 'd8_verified'], true], '#16a34a', '#2563eb']
-                  : spec.color,
+                  : spec.key === 'interface_flux'
+                    ? ['case', ['<', ['coalesce', ['get', 'signed_flux_m3_s'], 0], 0], '#e11d48', '#0284c7']
+                    : spec.color,
               'line-width': ['interpolate', ['linear'], ['zoom'], 6, 1.8, 12, 2.8, 15, 3.6],
               'line-opacity': 0.95,
               'line-dasharray': spec.key === 'drainage_divides' ? [4, 2] : [2, 0],
@@ -1629,7 +1761,11 @@ function applyActiveDiagnosticLayers() {
                   ? ['match', ['get', 'mapping_status'], 'confirmed', '#0891b2', 'ambiguous', '#f59e0b', '#e11d48']
                   : spec.key === 'topology_repairs'
                     ? ['case', ['==', ['get', 'd8_verified'], true], '#16a34a', '#dc2626']
-                    : spec.color,
+                    : spec.key === 'interface_flux'
+                      ? ['case', ['<', ['coalesce', ['get', 'signed_flux_m3_s'], 0], 0], '#e11d48', '#0284c7']
+                      : spec.key === 'forecast_error'
+                        ? ['case', ['>', ['coalesce', ['get', 'skill_vs_b0'], 0], 0], '#16a34a', '#dc2626']
+                        : spec.color,
               'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 4.5, 12, 6.5, 15, 8.5],
               'circle-stroke-color': '#ffffff',
               'circle-stroke-width': 1.5,
@@ -3706,6 +3842,14 @@ function handleMapClick(lon, lat, evt = null, mobileCtl = null) {
           dropLivePinAt(lon, lat);
         }
       });
+      return;
+    }
+    const target = evt?.originalEvent?.target;
+    if (target && target.closest && target.closest('.maplibregl-marker, .maplibregl-popup, .maplibregl-ctrl, .hud')) {
+      return;
+    }
+    if (atlasHydroState.available) {
+      openLandDrainageInspector(lon, lat, evt);
     }
     return;
   }
