@@ -58,6 +58,44 @@ pub struct ForecastCheckpoint {
     pub catchment_units: Vec<CatchmentUnitCheckpoint>,
     #[serde(default)]
     pub network_checkpoint: Option<RiverNetworkCheckpoint>,
+    #[serde(default)]
+    pub state_timestamp_utc: Option<i64>,
+    #[serde(default)]
+    pub input_cutoff_utc: Option<i64>,
+    #[serde(default)]
+    pub geometry_revision: Option<String>,
+    #[serde(default)]
+    pub parameter_revision: Option<String>,
+    #[serde(default)]
+    pub content_sha256: Option<String>,
+}
+
+/// Parses an integer unix-seconds string or `YYYY-MM-DDTHH:MM:SSZ` UTC timestamp into epoch seconds.
+fn parse_utc_epoch_s(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Ok(v) = s.parse::<i64>() {
+        return Some(v);
+    }
+    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix("+00:00"))?;
+    let (date, time) = s.split_once('T')?;
+    let mut dp = date.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let m: u32 = dp.next()?.parse().ok()?;
+    let d: u32 = dp.next()?.parse().ok()?;
+    let mut tp = time.split(':');
+    let hh: i64 = tp.next()?.parse().ok()?;
+    let mm: i64 = tp.next()?.parse().ok()?;
+    let ss_raw = tp.next()?;
+    let ss: i64 = ss_raw.split('.').next()?.parse().ok()?;
+    // Howard Hinnant civil-from-days inverse.
+    let y_adj = y - if m <= 2 { 1 } else { 0 };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
 }
 
 /// Canonical specification for a single executable forecast or replay run.
@@ -126,6 +164,15 @@ pub struct HydrologyRefOutput {
     pub final_state: CatchmentState,
 }
 
+/// Optional continuous catchment hydrology input driving a coastal routing reach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoastalHydrologyInput {
+    pub params: CatchmentParams,
+    pub initial_state: CatchmentState,
+    pub rain_m_per_s: Vec<f64>,
+    pub pet_m_per_s: Vec<f64>,
+}
+
 /// Single reach entry in a conservative reduced-order coastal routing DAG.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoastalReachRoutingSpec {
@@ -136,7 +183,10 @@ pub struct CoastalReachRoutingSpec {
     pub area_m2: f64,
     #[serde(default)]
     pub initial_storage_m3: f64,
+    #[serde(default)]
     pub inflow_m3_per_s: Vec<f64>,
+    #[serde(default)]
+    pub hydrology: Option<CoastalHydrologyInput>,
 }
 
 /// Specification for executing a conservative linear-reservoir coastal river DAG.
@@ -151,6 +201,20 @@ pub struct CoastalRoutingSpec {
 pub struct CoastalRoutingReport {
     pub executed_reach_count: usize,
     pub executed_area_m2: f64,
+    #[serde(default)]
+    pub hydrology_executed_reach_count: usize,
+    #[serde(default)]
+    pub hydrology_executed_area_m2: f64,
+    #[serde(default)]
+    pub total_gross_rain_m3: f64,
+    #[serde(default)]
+    pub total_et_m3: f64,
+    #[serde(default)]
+    pub total_infiltration_m3: f64,
+    #[serde(default)]
+    pub total_soil_and_gw_storage_change_m3: f64,
+    #[serde(default)]
+    pub total_effective_runoff_m3: f64,
     pub total_generated_runoff_m3: f64,
     pub total_accepted_inflow_m3: f64,
     pub total_terminal_discharge_m3: f64,
@@ -161,7 +225,8 @@ pub struct CoastalRoutingReport {
     pub per_reach_terminal_outflow_m3: std::collections::BTreeMap<String, f64>,
 }
 
-/// Executes exact discrete linear-reservoir routing in topological DAG order.
+/// Executes exact discrete linear-reservoir routing in topological DAG order,
+/// optionally running full continuous catchment hydrology per reach.
 pub fn run_coastal_routing(spec: &CoastalRoutingSpec) -> Result<CoastalRoutingReport> {
     use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -175,6 +240,13 @@ pub fn run_coastal_routing(spec: &CoastalRoutingSpec) -> Result<CoastalRoutingRe
         return Ok(CoastalRoutingReport {
             executed_reach_count: 0,
             executed_area_m2: 0.0,
+            hydrology_executed_reach_count: 0,
+            hydrology_executed_area_m2: 0.0,
+            total_gross_rain_m3: 0.0,
+            total_et_m3: 0.0,
+            total_infiltration_m3: 0.0,
+            total_soil_and_gw_storage_change_m3: 0.0,
+            total_effective_runoff_m3: 0.0,
             total_generated_runoff_m3: 0.0,
             total_accepted_inflow_m3: 0.0,
             total_terminal_discharge_m3: 0.0,
@@ -186,7 +258,11 @@ pub fn run_coastal_routing(spec: &CoastalRoutingSpec) -> Result<CoastalRoutingRe
         });
     }
 
-    let n_steps = spec.reaches[0].inflow_m3_per_s.len();
+    let n_steps = spec.reaches[0]
+        .hydrology
+        .as_ref()
+        .map(|h| h.rain_m_per_s.len())
+        .unwrap_or(spec.reaches[0].inflow_m3_per_s.len());
     let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
     for (idx, r) in spec.reaches.iter().enumerate() {
         if id_to_idx.insert(r.reach_id.as_str(), idx).is_some() {
@@ -195,7 +271,14 @@ pub fn run_coastal_routing(spec: &CoastalRoutingSpec) -> Result<CoastalRoutingRe
                 r.reach_id
             )));
         }
-        if r.inflow_m3_per_s.len() != n_steps {
+        if let Some(h) = &r.hydrology {
+            if h.rain_m_per_s.len() != n_steps || h.pet_m_per_s.len() != n_steps {
+                return Err(ModelError::InvalidInput(format!(
+                    "coastal reach '{}' hydrology forcing length must equal {n_steps}",
+                    r.reach_id
+                )));
+            }
+        } else if r.inflow_m3_per_s.len() != n_steps {
             return Err(ModelError::InvalidInput(format!(
                 "coastal reach '{}' inflow length {} != {}",
                 r.reach_id,
@@ -236,6 +319,25 @@ pub fn run_coastal_routing(spec: &CoastalRoutingSpec) -> Result<CoastalRoutingRe
         ));
     }
 
+    let mut models: Vec<Option<CatchmentHydrologyModel>> = Vec::with_capacity(n);
+    let mut hydrology_executed_reach_count = 0usize;
+    let mut hydrology_executed_area_m2 = 0.0_f64;
+    let mut initial_catchment_storage_total = 0.0_f64;
+    for r in &spec.reaches {
+        if let Some(h) = &r.hydrology {
+            hydrology_executed_reach_count += 1;
+            hydrology_executed_area_m2 += r.area_m2.max(0.0);
+            initial_catchment_storage_total += h.initial_state.total_storage_m3(h.params.area_m2.max(0.0));
+            models.push(Some(CatchmentHydrologyModel::new(
+                h.params.clone(),
+                h.initial_state.clone(),
+                RunoffDestination::DirectCoastalDrainage,
+            )));
+        } else {
+            models.push(None);
+        }
+    }
+
     let mut storages: Vec<f64> = spec
         .reaches
         .iter()
@@ -243,6 +345,11 @@ pub fn run_coastal_routing(spec: &CoastalRoutingSpec) -> Result<CoastalRoutingRe
         .collect();
     let initial_storage_total: f64 = storages.iter().sum();
     let executed_area_m2: f64 = spec.reaches.iter().map(|r| r.area_m2.max(0.0)).sum();
+    let mut total_gross_rain_m3 = 0.0_f64;
+    let mut total_et_m3 = 0.0_f64;
+    let mut total_infiltration_m3 = 0.0_f64;
+    let mut total_effective_runoff_m3 = 0.0_f64;
+    let mut total_direct_inflow_m3 = 0.0_f64;
     let mut total_generated_runoff_m3 = 0.0_f64;
     let mut total_accepted_inflow_m3 = 0.0_f64;
     let mut total_terminal_discharge_m3 = 0.0_f64;
@@ -253,8 +360,19 @@ pub fn run_coastal_routing(spec: &CoastalRoutingSpec) -> Result<CoastalRoutingRe
         let mut upstream_q = vec![0.0_f64; n];
         for &r_idx in &topo_order {
             let r = &spec.reaches[r_idx];
-            let local_q = r.inflow_m3_per_s[step_idx];
-            let local_q = if local_q.is_finite() { local_q.max(0.0) } else { 0.0 };
+            let local_q = if let (Some(model), Some(h)) = (&mut models[r_idx], &r.hydrology) {
+                let out = model.step(h.rain_m_per_s[step_idx], h.pet_m_per_s[step_idx], spec.dt_s);
+                total_gross_rain_m3 += out.rain_volume_m3;
+                total_et_m3 += out.et_volume_m3;
+                total_infiltration_m3 += out.infiltration_volume_m3;
+                total_effective_runoff_m3 += out.outflow_volume_m3;
+                out.outflow_discharge_m3_per_s
+            } else {
+                let raw = r.inflow_m3_per_s[step_idx];
+                let q_pos = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+                total_direct_inflow_m3 += q_pos * spec.dt_s;
+                q_pos
+            };
             let local_vol = local_q * spec.dt_s;
             total_generated_runoff_m3 += local_vol;
             total_accepted_inflow_m3 += local_vol;
@@ -277,16 +395,40 @@ pub fn run_coastal_routing(spec: &CoastalRoutingSpec) -> Result<CoastalRoutingRe
         }
     }
 
+    let final_catchment_storage_total: f64 = models
+        .iter()
+        .flatten()
+        .map(|m| m.state.total_storage_m3(m.params.area_m2.max(0.0)))
+        .sum();
+    let total_soil_and_gw_storage_change_m3 =
+        final_catchment_storage_total - initial_catchment_storage_total;
+
     let final_storage_total: f64 = storages.iter().sum();
     let total_storage_change_m3 = final_storage_total - initial_storage_total;
-    let mass_balance_residual_m3 = total_storage_change_m3
-        - (total_generated_runoff_m3 - total_terminal_discharge_m3 - total_unresolved_m3);
-    let mass_balance_rel_err =
-        mass_balance_residual_m3.abs() / total_generated_runoff_m3.max(1.0);
+    let (mass_balance_residual_m3, denom) = if hydrology_executed_reach_count > 0 {
+        let total_ds = total_soil_and_gw_storage_change_m3 + total_storage_change_m3;
+        let total_in = total_gross_rain_m3 + total_direct_inflow_m3;
+        let total_out = total_et_m3 + total_terminal_discharge_m3 + total_unresolved_m3;
+        (total_ds - (total_in - total_out), total_in.max(1.0))
+    } else {
+        (
+            total_storage_change_m3
+                - (total_generated_runoff_m3 - total_terminal_discharge_m3 - total_unresolved_m3),
+            total_generated_runoff_m3.max(1.0),
+        )
+    };
+    let mass_balance_rel_err = mass_balance_residual_m3.abs() / denom;
 
     Ok(CoastalRoutingReport {
         executed_reach_count: n,
         executed_area_m2,
+        hydrology_executed_reach_count,
+        hydrology_executed_area_m2,
+        total_gross_rain_m3,
+        total_et_m3,
+        total_infiltration_m3,
+        total_soil_and_gw_storage_change_m3,
+        total_effective_runoff_m3,
         total_generated_runoff_m3,
         total_accepted_inflow_m3,
         total_terminal_discharge_m3,
@@ -333,6 +475,24 @@ pub fn run_forecast_spec(spec: &ForecastRunSpec) -> Result<ForecastRunReport> {
         return Err(ModelError::InvalidInput(
             "forecast spec dt_s must be finite and positive".to_owned(),
         ));
+    }
+    if let Some(ckpt) = &spec.initial_checkpoint
+        && let Some(issue_epoch) = parse_utc_epoch_s(&spec.issue_time_utc)
+    {
+        if let Some(st_ts) = ckpt.state_timestamp_utc
+            && st_ts > issue_epoch
+        {
+            return Err(ModelError::InvalidInput(format!(
+                "causal checkpoint violation: state_timestamp_utc ({st_ts}) > issue_time_utc ({issue_epoch})"
+            )));
+        }
+        if let Some(cut_ts) = ckpt.input_cutoff_utc
+            && cut_ts > issue_epoch
+        {
+            return Err(ModelError::InvalidInput(format!(
+                "causal checkpoint violation: input_cutoff_utc ({cut_ts}) > issue_time_utc ({issue_epoch})"
+            )));
+        }
     }
     let n_units = spec.catchment_configs.len();
     let n_steps = spec.forcing_rain_m_per_s.len();
@@ -562,6 +722,12 @@ pub fn run_forecast_spec(spec: &ForecastRunSpec) -> Result<ForecastRunReport> {
     let hydrology_checkpoint = ForecastCheckpoint {
         catchment_units: trib_ckpts,
         network_checkpoint: Some(network_report.final_checkpoint.clone()),
+        state_timestamp_utc: parse_utc_epoch_s(&spec.issue_time_utc)
+            .map(|t| t + (n_steps as f64 * spec.dt_s).round() as i64),
+        input_cutoff_utc: parse_utc_epoch_s(&spec.observation_cutoff_utc),
+        geometry_revision: Some(spec.atlas_release.clone()),
+        parameter_revision: Some(spec.parameter_revision.clone()),
+        content_sha256: None,
     };
 
     let total_external_and_coastal_m3 =
@@ -847,6 +1013,7 @@ mod tests {
                     area_m2: 12_000_000.0,
                     initial_storage_m3: 1_000.0,
                     inflow_m3_per_s: vec![4.0, 10.0, 2.0, 0.0],
+                    hydrology: None,
                 },
                 CoastalReachRoutingSpec {
                     reach_id: "head_b".to_owned(),
@@ -855,6 +1022,7 @@ mod tests {
                     area_m2: 8_000_000.0,
                     initial_storage_m3: 500.0,
                     inflow_m3_per_s: vec![3.0, 6.0, 1.0, 0.0],
+                    hydrology: None,
                 },
                 CoastalReachRoutingSpec {
                     reach_id: "estuary".to_owned(),
@@ -863,6 +1031,7 @@ mod tests {
                     area_m2: 15_000_000.0,
                     initial_storage_m3: 2_000.0,
                     inflow_m3_per_s: vec![1.0, 5.0, 2.0, 0.5],
+                    hydrology: None,
                 },
             ],
         };
@@ -876,5 +1045,91 @@ mod tests {
             "rel err too large: {}",
             report.mass_balance_rel_err
         );
+    }
+
+    #[test]
+    fn coastal_routing_with_continuous_hydrology_closes_and_attenuates_direct_rain() {
+        let dt_s = 3_600.0;
+        let rain = vec![0.0, 2.0e-5, 2.0e-5, 0.0, 0.0, 0.0];
+        let pet = vec![1.0e-7; 6];
+        let area_m2 = 10_000_000.0;
+        let params = CatchmentParams {
+            area_m2,
+            ..CatchmentParams::default()
+        };
+        let direct_spec = CoastalRoutingSpec {
+            dt_s,
+            reaches: vec![CoastalReachRoutingSpec {
+                reach_id: "coast_0".to_owned(),
+                downstream_reach_id: None,
+                k_reservoir_s: 7_200.0,
+                area_m2,
+                initial_storage_m3: 0.0,
+                inflow_m3_per_s: rain.iter().map(|&r| r * area_m2).collect(),
+                hydrology: None,
+            }],
+        };
+        let hydro_spec = CoastalRoutingSpec {
+            dt_s,
+            reaches: vec![CoastalReachRoutingSpec {
+                reach_id: "coast_0".to_owned(),
+                downstream_reach_id: None,
+                k_reservoir_s: 7_200.0,
+                area_m2,
+                initial_storage_m3: 0.0,
+                inflow_m3_per_s: Vec::new(),
+                hydrology: Some(CoastalHydrologyInput {
+                    params,
+                    initial_state: CatchmentState::default(),
+                    rain_m_per_s: rain,
+                    pet_m_per_s: pet,
+                }),
+            }],
+        };
+        let rep_direct = run_coastal_routing(&direct_spec).expect("direct run");
+        let rep_hydro = run_coastal_routing(&hydro_spec).expect("hydro run");
+        assert_eq!(rep_hydro.hydrology_executed_reach_count, 1);
+        assert!((rep_hydro.hydrology_executed_area_m2 - area_m2).abs() < 1e-6);
+        assert!(rep_hydro.total_gross_rain_m3 > 0.0);
+        assert!(rep_hydro.total_infiltration_m3 > 0.0);
+        assert!(
+            rep_hydro.total_terminal_discharge_m3 < rep_direct.total_terminal_discharge_m3,
+            "continuous hydrology must attenuate terminal discharge vs 100% direct rain"
+        );
+        assert!(
+            rep_hydro.mass_balance_rel_err < 1e-10,
+            "hydro coastal mass balance rel err too large: {}",
+            rep_hydro.mass_balance_rel_err
+        );
+    }
+
+    #[test]
+    fn forecast_runner_rejects_future_causal_checkpoint() {
+        let dt_s = 1_800.0;
+        let issue_epoch = parse_utc_epoch_s("2027-01-01T00:00:00Z").expect("parse");
+        let spec = ForecastRunSpec {
+            issue_time_utc: "2027-01-01T00:00:00Z".to_owned(),
+            observation_cutoff_utc: "2027-01-01T00:00:00Z".to_owned(),
+            horizon_s: dt_s,
+            dt_s,
+            atlas_release: "rel-test".to_owned(),
+            forcing_revision: "f1".to_owned(),
+            parameter_revision: "p1".to_owned(),
+            initial_checkpoint: Some(ForecastCheckpoint {
+                catchment_units: Vec::new(),
+                network_checkpoint: None,
+                state_timestamp_utc: Some(issue_epoch + 3_600),
+                input_cutoff_utc: Some(issue_epoch),
+                geometry_revision: Some("rel-test".to_owned()),
+                parameter_revision: Some("p1".to_owned()),
+                content_sha256: None,
+            }),
+            catchment_configs: Vec::new(),
+            forcing_rain_m_per_s: vec![Vec::new()],
+            forcing_pet_m_per_s: vec![Vec::new()],
+            reach_operator: None,
+            hydraulic_spec: tiny_network_spec(1, dt_s),
+        };
+        assert!(run_forecast_spec(&spec).is_err());
     }
 }

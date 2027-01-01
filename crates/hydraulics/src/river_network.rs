@@ -178,6 +178,8 @@ pub struct SystemWaterBalance {
     pub accepted_signed_interface_volume_m3: f64,
     #[serde(default)]
     pub rejected_signed_interface_volume_m3: f64,
+    #[serde(default)]
+    pub shared_budget_scaled_events: usize,
     pub external_outlet_m3: f64,
     pub external_et_m3: f64,
     #[serde(default)]
@@ -227,6 +229,53 @@ impl BranchCellHydrograph {
             .copied()
             .zip(self.stages_m.iter().map(|&s| s - self.initial_stage_m))
             .collect()
+    }
+}
+
+/// Result of reconciling simultaneous competing withdrawals against available cell storage.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DonorBudgetAllocation {
+    pub acc_interface_out_m3: f64,
+    pub acc_gw_out_m3: f64,
+    pub acc_fp_out_m3: f64,
+    pub rejected_interface_out_m3: f64,
+    pub scaled: bool,
+}
+
+/// Allocates a shared donor cell volume across simultaneous signed-interface withdrawal,
+/// river-to-aquifer seepage, and overbank floodplain outflow so their sum never exceeds
+/// `avail_m3`.
+#[inline]
+pub fn allocate_shared_donor_budget(
+    avail_m3: f64,
+    req_interface_out_m3: f64,
+    req_gw_out_m3: f64,
+    req_fp_out_m3: f64,
+) -> DonorBudgetAllocation {
+    let avail = avail_m3.max(0.0);
+    let r_if = req_interface_out_m3.max(0.0);
+    let r_gw = req_gw_out_m3.max(0.0);
+    let r_fp = req_fp_out_m3.max(0.0);
+    let total = r_if + r_gw + r_fp;
+    if total <= avail || total <= 0.0 {
+        return DonorBudgetAllocation {
+            acc_interface_out_m3: r_if,
+            acc_gw_out_m3: r_gw,
+            acc_fp_out_m3: r_fp,
+            rejected_interface_out_m3: 0.0,
+            scaled: false,
+        };
+    }
+    let scale = avail / total;
+    let acc_if = r_if * scale;
+    let acc_gw = r_gw * scale;
+    let acc_fp = r_fp * scale;
+    DonorBudgetAllocation {
+        acc_interface_out_m3: acc_if,
+        acc_gw_out_m3: acc_gw,
+        acc_fp_out_m3: acc_fp,
+        rejected_interface_out_m3: (r_if - acc_if).max(0.0),
+        scaled: true,
     }
 }
 
@@ -319,6 +368,8 @@ pub struct RiverNetworkReport {
     pub accepted_signed_interface_volume_m3: f64,
     #[serde(default)]
     pub rejected_signed_interface_volume_m3: f64,
+    #[serde(default)]
+    pub shared_budget_scaled_events: usize,
     #[serde(default)]
     pub total_channel_to_floodplain_m3: f64,
     #[serde(default)]
@@ -1394,6 +1445,7 @@ pub fn run_river_network_cancellable(
     let mut requested_signed_interface_volume_m3 = 0.0_f64;
     let mut accepted_signed_interface_volume_m3 = 0.0_f64;
     let mut rejected_signed_interface_volume_m3 = 0.0_f64;
+    let mut shared_budget_scaled_events = 0usize;
     let mut total_tributary_exfiltration_m3 = 0.0;
     let mut total_unrouted_exfiltration_m3 = 0.0;
     let mut total_junction_transfer_m3 = 0.0;
@@ -1899,8 +1951,23 @@ pub fn run_river_network_cancellable(
                             .and_then(|s| s.get(i))
                             .map(|st| st.volume_m3)
                             .unwrap_or(0.0);
-                        let (req_m3, acc_m3, rej_m3) =
-                            cap_signed_withdrawal_against_storage(v_avail, signed_if_raw, sub_dt);
+                        let (req_m3, acc_m3, rej_m3) = if signed_if_raw < 0.0 {
+                            let req_if_out = (-signed_if_raw) * sub_dt;
+                            let req_gw_out = (tr.river_to_groundwater_m3 / dt) * sub_dt;
+                            let alloc =
+                                allocate_shared_donor_budget(v_avail, req_if_out, req_gw_out, 0.0);
+                            if alloc.scaled {
+                                shared_budget_scaled_events += 1;
+                            }
+                            (
+                                -req_if_out,
+                                -alloc.acc_interface_out_m3,
+                                -alloc.rejected_interface_out_m3,
+                            )
+                        } else {
+                            let v = signed_if_raw * sub_dt;
+                            (v, v, 0.0)
+                        };
                         requested_signed_interface_volume_m3 += req_m3;
                         accepted_signed_interface_volume_m3 += acc_m3;
                         rejected_signed_interface_volume_m3 += rej_m3;
@@ -2013,11 +2080,27 @@ pub fn run_river_network_cancellable(
                                 .and_then(|s| s.get(i))
                                 .map(|st| st.volume_m3)
                                 .unwrap_or(0.0);
-                            let (req_m3, acc_m3, rej_m3) = cap_signed_withdrawal_against_storage(
-                                v_avail,
-                                signed_if_raw,
-                                sub_dt,
-                            );
+                            let (req_m3, acc_m3, rej_m3) = if signed_if_raw < 0.0 {
+                                let req_if_out = (-signed_if_raw) * sub_dt;
+                                let req_gw_out = (tr.river_to_groundwater_m3 / dt) * sub_dt;
+                                let alloc = allocate_shared_donor_budget(
+                                    v_avail,
+                                    req_if_out,
+                                    req_gw_out,
+                                    0.0,
+                                );
+                                if alloc.scaled {
+                                    shared_budget_scaled_events += 1;
+                                }
+                                (
+                                    -req_if_out,
+                                    -alloc.acc_interface_out_m3,
+                                    -alloc.rejected_interface_out_m3,
+                                )
+                            } else {
+                                let v = signed_if_raw * sub_dt;
+                                (v, v, 0.0)
+                            };
                             requested_signed_interface_volume_m3 += req_m3;
                             accepted_signed_interface_volume_m3 += acc_m3;
                             rejected_signed_interface_volume_m3 += rej_m3;
@@ -2436,6 +2519,7 @@ pub fn run_river_network_cancellable(
         requested_signed_interface_volume_m3,
         accepted_signed_interface_volume_m3,
         rejected_signed_interface_volume_m3,
+        shared_budget_scaled_events,
         external_outlet_m3: total_outlet_outflow_m3,
         external_et_m3: total_root_zone_et_m3,
         aquifer_boundary_net_m3: total_aquifer_boundary_net_m3,
@@ -2479,6 +2563,7 @@ pub fn run_river_network_cancellable(
         requested_signed_interface_volume_m3,
         accepted_signed_interface_volume_m3,
         rejected_signed_interface_volume_m3,
+        shared_budget_scaled_events,
         total_channel_to_floodplain_m3,
         total_floodplain_to_channel_m3,
         floodplain_wet_cells,
@@ -4011,5 +4096,20 @@ mod tests {
         assert!((acc3 - (-200.0)).abs() < 1e-12);
         assert_eq!(rej3, 0.0);
         assert!((acc3 + rej3 - req3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn shared_donor_budget_scales_simultaneous_withdrawals() {
+        // 100 m³ available; 80 m³ signed interface + 40 m³ GW + 30 m³ floodplain = 150 m³ requested.
+        let alloc = allocate_shared_donor_budget(100.0, 80.0, 40.0, 30.0);
+        assert!(alloc.scaled);
+        let total = alloc.acc_interface_out_m3 + alloc.acc_gw_out_m3 + alloc.acc_fp_out_m3;
+        assert!((total - 100.0).abs() < 1e-12);
+        assert!(total <= 100.0 + 1e-12);
+        assert!((alloc.acc_interface_out_m3 - 80.0 * (100.0 / 150.0)).abs() < 1e-12);
+        assert!((alloc.acc_gw_out_m3 - 40.0 * (100.0 / 150.0)).abs() < 1e-12);
+        assert!((alloc.acc_fp_out_m3 - 30.0 * (100.0 / 150.0)).abs() < 1e-12);
+        assert!(alloc.rejected_interface_out_m3 > 0.0);
+        assert!((alloc.acc_interface_out_m3 + alloc.rejected_interface_out_m3 - 80.0).abs() < 1e-12);
     }
 }

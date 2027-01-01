@@ -61,10 +61,10 @@ pub use drainage::{
     SwmmDrainageSpec,
 };
 pub use forecast_runner::{
-    CatchmentUnitCheckpoint, CatchmentUnitConfig, CoastalReachRoutingSpec, CoastalRoutingReport,
-    CoastalRoutingSpec, ForecastCheckpoint, ForecastRunReport, ForecastRunSpec, HydrologyRefInput,
-    HydrologyRefOutput, TributaryRoutingSpec, run_coastal_routing, run_forecast_spec,
-    run_hydrology_ref,
+    CatchmentUnitCheckpoint, CatchmentUnitConfig, CoastalHydrologyInput, CoastalReachRoutingSpec,
+    CoastalRoutingReport, CoastalRoutingSpec, ForecastCheckpoint, ForecastRunReport,
+    ForecastRunSpec, HydrologyRefInput, HydrologyRefOutput, TributaryRoutingSpec,
+    run_coastal_routing, run_forecast_spec, run_hydrology_ref,
 };
 pub use frames::{
     EnvelopeSummary, FRAME_STREAM_MAGIC, FrameCaptureConfig, FrameSeries, GridFrame, GridMetadata,
@@ -115,10 +115,11 @@ pub use river_atlas::{
     reconstruct_cross_section_hydraulics, validate_river_atlas,
 };
 pub use river_network::{
-    BranchCellHydrograph, BranchOutput, BranchReleaseSpec, BranchStageAnchor, FloodplainHotspot,
-    NetworkBankInterfaceSpec, RiverNetworkCheckpoint, RiverNetworkReport, RiverNetworkSpec,
-    SurfaceFrameSnapshot, SystemWaterBalance, cap_signed_withdrawal_against_storage,
-    run_river_network, run_river_network_cancellable,
+    BranchCellHydrograph, BranchOutput, BranchReleaseSpec, BranchStageAnchor,
+    DonorBudgetAllocation, FloodplainHotspot, NetworkBankInterfaceSpec, RiverNetworkCheckpoint,
+    RiverNetworkReport, RiverNetworkSpec, SurfaceFrameSnapshot, SystemWaterBalance,
+    allocate_shared_donor_budget, cap_signed_withdrawal_against_storage, run_river_network,
+    run_river_network_cancellable,
 };
 pub use river_reach::{
     ReachCellOutput, ReachCellSpec, RiverReachAquiferReport, RiverReachAquiferSpec,
