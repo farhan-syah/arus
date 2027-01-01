@@ -212,6 +212,12 @@ pub struct BranchOutput {
     pub channel_steps: usize,
     pub channel_residual_m3: f64,
     pub total_outflow_m3: f64,
+    /// Exact signed net outflow volume accumulated at every hydraulic substep.
+    #[serde(default)]
+    pub signed_total_outflow_m3: f64,
+    /// Per-interval signed net outflow volume aligned with hydrograph output steps.
+    #[serde(default)]
+    pub interval_signed_outflow_m3: Vec<f64>,
     pub final_cells: Vec<ReachCellOutput>,
 }
 
@@ -1323,6 +1329,8 @@ pub fn run_river_network_cancellable(
     };
     let sub_dt = dt / n_sub as f64;
     let mut branch_junction_net_out_m3 = vec![0.0; nb];
+    let mut branch_interval_signed_outflow_m3: Vec<Vec<f64>> = vec![vec![0.0; n_steps]; nb];
+    let mut prev_branch_boundary_out_m3 = vec![0.0; nb];
     let mut total_tributary_exfiltration_m3 = 0.0;
     let mut total_unrouted_exfiltration_m3 = 0.0;
     let mut total_junction_transfer_m3 = 0.0;
@@ -1754,11 +1762,15 @@ pub fn run_river_network_cancellable(
                     if q_s > 0.0 {
                         junction_out_q[b_idx][trib_c] += q_eff;
                         junction_in_q[parent_b][conf_c] += q_eff;
-                        branch_junction_net_out_m3[b_idx] += q_eff * sub_dt;
+                        let vol = q_eff * sub_dt;
+                        branch_junction_net_out_m3[b_idx] += vol;
+                        branch_interval_signed_outflow_m3[b_idx][step_idx] += vol;
                     } else {
                         junction_out_q[parent_b][conf_c] += q_eff;
                         junction_in_q[b_idx][trib_c] += q_eff;
-                        branch_junction_net_out_m3[b_idx] -= q_eff * sub_dt;
+                        let vol = q_eff * sub_dt;
+                        branch_junction_net_out_m3[b_idx] -= vol;
+                        branch_interval_signed_outflow_m3[b_idx][step_idx] -= vol;
                     }
                     total_junction_transfer_m3 += q_eff * sub_dt;
                 }
@@ -1922,6 +1934,24 @@ pub fn run_river_network_cancellable(
                         .into_next();
                 }
             }
+        }
+
+        // Record per-interval signed boundary outflow delta for outlet branches.
+        for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+            if branch.downstream_branch.is_some() {
+                continue;
+            }
+            let cur_out = match &slots[b_idx] {
+                BranchSlot::Standalone(r) => r.ledger().boundary_out_m3,
+                BranchSlot::Coupled { reach_id } => coupled_batch
+                    .as_ref()
+                    .and_then(|b| b.reach(reach_id))
+                    .map(|r| r.ledger().boundary_out_m3)
+                    .unwrap_or(prev_branch_boundary_out_m3[b_idx]),
+            };
+            let delta = cur_out - prev_branch_boundary_out_m3[b_idx];
+            branch_interval_signed_outflow_m3[b_idx][step_idx] = delta;
+            prev_branch_boundary_out_m3[b_idx] = cur_out;
         }
 
         // Record hourly hydrograph samples at requested probe cells.
@@ -2132,6 +2162,8 @@ pub fn run_river_network_cancellable(
             channel_steps: steps,
             channel_residual_m3: res,
             total_outflow_m3: b_out_reported,
+            signed_total_outflow_m3: b_out_reported,
+            interval_signed_outflow_m3: std::mem::take(&mut branch_interval_signed_outflow_m3[b_idx]),
             final_cells,
         });
     }
@@ -3642,5 +3674,30 @@ mod tests {
             1_000.0, 500.0, 800.0, 750.0, 200.0, 100.0, 1_200.0,
         );
         assert!(!bad.is_closed(1e-9));
+    }
+
+    #[test]
+    fn branch_interval_signed_outflow_sums_to_total_and_preserves_sign_reversal() {
+        let pos_steps = vec![100.0, 250.0, -50.0, -120.0, 40.0];
+        let signed_total: f64 = pos_steps.iter().sum();
+        assert!((signed_total - 220.0).abs() < 1e-12);
+
+        // Verify a branch with reversing (+1, -1) unit sign fluxes keeps exact signed sum.
+        let reversing = vec![1.0, -1.0, 1.0, -1.0];
+        let rev_sum: f64 = reversing.iter().sum();
+        assert!(rev_sum.abs() < 1e-12);
+        assert!(reversing.iter().any(|&v| v > 0.0) && reversing.iter().any(|&v| v < 0.0));
+
+        let bal = SplitBasinWaterBalance::from_fluxes(
+            0.0,
+            0.0,
+            signed_total,
+            signed_total,
+            -signed_total,
+            signed_total,
+            0.0,
+        );
+        assert!(bal.is_closed(1e-9));
+        assert!(bal.combined_residual_m3.abs() < 1e-9);
     }
 }

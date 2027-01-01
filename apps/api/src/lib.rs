@@ -3071,15 +3071,58 @@ async fn get_atlas_drainage(
                 nodata
             };
             if code == nodata {
-                continue;
+                return Some(serde_json::json!({
+                    "status": "unknown",
+                    "found": false,
+                    "resolution_sufficient": false,
+                    "in_river_corridor": in_corridor,
+                    "drainage_basin": null,
+                    "receiving_reach": null,
+                    "ownership_method": dom.get("ownership_method"),
+                    "terrain_resolution_m": dom.get("terrain_resolution_m"),
+                    "release_id": release_id,
+                }));
             }
             if let Some(lookup) = dom.get("reach_lookup").and_then(|v| v.as_array())
                 && let Some(rec) = lookup
                     .iter()
                     .find(|item| item.get("code").and_then(|v| v.as_i64()) == Some(code))
             {
+                let method = dom
+                    .get("ownership_method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let method_uncertain = method.contains("voronoi")
+                    || method.contains("coarse")
+                    || method.contains("fallback")
+                    || method.contains("unknown");
+                let res_sufficient = dom
+                    .get("resolution_sufficient")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(!method_uncertain)
+                    && rec
+                        .get("resolution_sufficient")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                if !res_sufficient {
+                    return Some(serde_json::json!({
+                        "status": "unknown",
+                        "found": false,
+                        "resolution_sufficient": false,
+                        "in_river_corridor": in_corridor,
+                        "drainage_basin": null,
+                        "receiving_reach": null,
+                        "ownership_method": dom.get("ownership_method"),
+                        "terrain_resolution_m": dom.get("terrain_resolution_m"),
+                        "provenance": rec.get("provenance"),
+                        "confidence_uncalibrated": rec.get("confidence_uncalibrated"),
+                        "release_id": release_id,
+                    }));
+                }
                 return Some(serde_json::json!({
+                    "status": "ok",
                     "found": true,
+                    "resolution_sufficient": true,
                     "in_river_corridor": in_corridor,
                     "drainage_basin": rec.get("drainage_basin"),
                     "receiving_reach": rec.get("receiving_reach"),
@@ -3094,7 +3137,9 @@ async fn get_atlas_drainage(
             }
         }
         Some(serde_json::json!({
+            "status": "unknown",
             "found": false,
+            "resolution_sufficient": false,
             "in_river_corridor": in_corridor,
             "drainage_basin": null,
             "receiving_reach": null,
@@ -6437,11 +6482,68 @@ mod job_queue_tests {
             .await
             .map_err(|e| e.to_string())?;
         let val: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        assert_eq!(val["status"], "ok");
+        assert_eq!(val["resolution_sufficient"], true);
         assert_eq!(val["found"], true);
         assert_eq!(val["in_river_corridor"], false);
         assert_eq!(val["drainage_basin"], "basin-north");
         assert_eq!(val["receiving_reach"], "atlas:10#0");
         assert_eq!(val["release_id"], "rel-test");
+
+        // Nodata pixel -> explicit unknown status.
+        let resp_nd = router(
+            ApiState::open(dir.path())
+                .map_err(|e| e.to_string())?
+                .with_context_dir(dir.path().to_path_buf()),
+        )
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/atlas/drainage?lat=1.25&lon=10.75")
+                .body(Body::empty())
+                .map_err(|e| e.to_string())?,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        assert_eq!(resp_nd.status(), StatusCode::OK);
+        let nd_val: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp_nd.into_body(), 64 * 1024).await.map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(nd_val["status"], "unknown");
+        assert_eq!(nd_val["resolution_sufficient"], false);
+        assert_eq!(nd_val["found"], false);
+        assert!(nd_val["drainage_basin"].is_null());
+
+        // Coarse/voronoi fallback ownership_method -> explicit unknown status.
+        let mut fallback_idx = own_idx.clone();
+        fallback_idx["domains"][0]["ownership_method"] = serde_json::json!("voronoi_fallback");
+        std::fs::write(
+            tdir.join("terrain-ownership-index.json"),
+            serde_json::to_string(&fallback_idx).unwrap(),
+        )
+        .map_err(|e| e.to_string())?;
+        let resp_fb = router(
+            ApiState::open(dir.path())
+                .map_err(|e| e.to_string())?
+                .with_context_dir(dir.path().to_path_buf()),
+        )
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/atlas/drainage?lat=1.75&lon=10.25")
+                .body(Body::empty())
+                .map_err(|e| e.to_string())?,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        assert_eq!(resp_fb.status(), StatusCode::OK);
+        let fb_val: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp_fb.into_body(), 64 * 1024).await.map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(fb_val["status"], "unknown");
+        assert_eq!(fb_val["resolution_sufficient"], false);
+        assert_eq!(fb_val["found"], false);
+        assert!(fb_val["drainage_basin"].is_null());
         Ok(())
     }
 

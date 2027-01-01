@@ -1,0 +1,534 @@
+//! Canonical forecast execution pipeline combining continuous catchment hydrology,
+//! reduced-order tributary routing, destination-scoped lateral coupling, and multi-branch
+//! 1D/2D river-network simulation.
+
+use serde::{Deserialize, Serialize};
+
+use crate::catchment_hydrology::{
+    CatchmentHydrologyModel, CatchmentParams, CatchmentState, CatchmentStepOutput,
+    RunoffDestination, step_linear_reservoir, step_muskingum_cunge, step_nash_cascade,
+};
+use crate::river_network::{
+    ReachSolverOperator, RiverNetworkCheckpoint, RiverNetworkReport, RiverNetworkSpec,
+    run_river_network,
+};
+use arus_model_api::{ModelError, Result};
+
+/// Optional reduced-order routing law applied after a catchment unit discharges into a tributary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TributaryRoutingSpec {
+    LinearReservoir { k_s: f64 },
+    NashCascade { n_reservoirs: usize, k_s: f64 },
+    MuskingumCunge { k_s: f64, x: f64 },
+}
+
+/// Configuration for one incremental catchment unit participating in a canonical forecast run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatchmentUnitConfig {
+    pub id: String,
+    pub params: CatchmentParams,
+    pub destination: RunoffDestination,
+    #[serde(default)]
+    pub tributary_routing: Option<TributaryRoutingSpec>,
+    /// Optional target hydraulic cell `(branch, cell)` receiving routed outflow from a
+    /// `ReducedTributary` unit.
+    #[serde(default)]
+    pub receiving_hydraulic_cell: Option<(usize, usize)>,
+}
+
+/// Persistent state checkpoint for one catchment unit and its optional tributary router.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatchmentUnitCheckpoint {
+    pub id: String,
+    pub state: CatchmentState,
+    #[serde(default)]
+    pub nash_storages_m3: Vec<f64>,
+    #[serde(default)]
+    pub mc_prev_inflow_m3_per_s: f64,
+    #[serde(default)]
+    pub mc_prev_outflow_m3_per_s: f64,
+    #[serde(default)]
+    pub mc_storage_m3: f64,
+}
+
+/// Combined hydrology and river-network checkpoint enabling exact restart equivalence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForecastCheckpoint {
+    pub catchment_units: Vec<CatchmentUnitCheckpoint>,
+    #[serde(default)]
+    pub network_checkpoint: Option<RiverNetworkCheckpoint>,
+}
+
+/// Canonical specification for a single executable forecast or replay run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForecastRunSpec {
+    pub issue_time_utc: String,
+    pub observation_cutoff_utc: String,
+    pub horizon_s: f64,
+    pub dt_s: f64,
+    pub atlas_release: String,
+    pub forcing_revision: String,
+    pub parameter_revision: String,
+    #[serde(default)]
+    pub initial_checkpoint: Option<ForecastCheckpoint>,
+    pub catchment_configs: Vec<CatchmentUnitConfig>,
+    /// Rain rate forcing matrix shaped `[n_steps][n_units]` in `m/s`.
+    pub forcing_rain_m_per_s: Vec<Vec<f64>>,
+    /// Potential evapotranspiration forcing matrix shaped `[n_steps][n_units]` in `m/s`.
+    pub forcing_pet_m_per_s: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub reach_operator: Option<ReachSolverOperator>,
+    pub hydraulic_spec: RiverNetworkSpec,
+}
+
+/// Output report emitted by [`run_forecast_spec`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForecastRunReport {
+    pub issue_time_utc: String,
+    pub observation_cutoff_utc: String,
+    pub horizon_s: f64,
+    pub atlas_release: String,
+    pub forcing_revision: String,
+    pub parameter_revision: String,
+    pub total_rain_m3: f64,
+    pub total_et_m3: f64,
+    pub total_infiltration_m3: f64,
+    pub total_direct_hydraulic_inflow_m3: f64,
+    pub total_reduced_tributary_outflow_m3: f64,
+    pub total_urban_drainage_m3: f64,
+    pub total_coastal_drainage_m3: f64,
+    pub total_external_domain_m3: f64,
+    pub total_unresolved_m3: f64,
+    pub catchment_balance_residual_m3: f64,
+    pub hydrology_checkpoint: ForecastCheckpoint,
+    pub network_report: RiverNetworkReport,
+}
+
+/// Single-catchment differential reference input used by `--run-hydrology-ref`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HydrologyRefInput {
+    pub params: CatchmentParams,
+    pub initial_state: CatchmentState,
+    pub dt_s: f64,
+    pub rain_m_per_s: Vec<f64>,
+    pub pet_m_per_s: Vec<f64>,
+}
+
+/// Single-catchment differential reference output emitted by `--run-hydrology-ref`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HydrologyRefOutput {
+    pub steps: Vec<CatchmentStepOutput>,
+    pub final_state: CatchmentState,
+}
+
+/// Runs a single continuous catchment time series for exact cross-language differential checks.
+pub fn run_hydrology_ref(input: &HydrologyRefInput) -> Result<HydrologyRefOutput> {
+    if input.rain_m_per_s.len() != input.pet_m_per_s.len() {
+        return Err(ModelError::InvalidInput(
+            "rain_m_per_s and pet_m_per_s lengths must match".to_owned(),
+        ));
+    }
+    if !input.dt_s.is_finite() || input.dt_s <= 0.0 {
+        return Err(ModelError::InvalidInput(
+            "dt_s must be finite and positive".to_owned(),
+        ));
+    }
+    let mut model = CatchmentHydrologyModel::new(
+        input.params.clone(),
+        input.initial_state.clone(),
+        RunoffDestination::DirectCoastalDrainage,
+    );
+    let mut steps = Vec::with_capacity(input.rain_m_per_s.len());
+    for (&r, &pet) in input.rain_m_per_s.iter().zip(input.pet_m_per_s.iter()) {
+        steps.push(model.step(r, pet, input.dt_s));
+    }
+    Ok(HydrologyRefOutput {
+        steps,
+        final_state: model.state,
+    })
+}
+
+/// Executes the canonical forecast pipeline:
+/// continuous catchment hydrology -> reduced-order tributary routing -> destination-scoped
+/// lateral inflows -> multi-branch 1D/2D river network -> reports and restart checkpoint.
+pub fn run_forecast_spec(spec: &ForecastRunSpec) -> Result<ForecastRunReport> {
+    if !spec.dt_s.is_finite() || spec.dt_s <= 0.0 {
+        return Err(ModelError::InvalidInput(
+            "forecast spec dt_s must be finite and positive".to_owned(),
+        ));
+    }
+    let n_units = spec.catchment_configs.len();
+    let n_steps = spec.forcing_rain_m_per_s.len();
+    if spec.forcing_pet_m_per_s.len() != n_steps {
+        return Err(ModelError::InvalidInput(
+            "forcing_rain_m_per_s and forcing_pet_m_per_s step counts must match".to_owned(),
+        ));
+    }
+    for (s, (r_row, p_row)) in spec
+        .forcing_rain_m_per_s
+        .iter()
+        .zip(spec.forcing_pet_m_per_s.iter())
+        .enumerate()
+    {
+        if r_row.len() != n_units || p_row.len() != n_units {
+            return Err(ModelError::InvalidInput(format!(
+                "forcing row {s} length must match catchment_configs length ({n_units})"
+            )));
+        }
+    }
+
+    let branch_cell_counts: Vec<usize> = spec
+        .hydraulic_spec
+        .network
+        .branches
+        .iter()
+        .map(|b| b.cells.len())
+        .collect();
+    if let Some(op) = &spec.reach_operator {
+        op.validate(&branch_cell_counts)
+            .map_err(ModelError::InvalidInput)?;
+    }
+
+    let mut net_spec = spec.hydraulic_spec.clone();
+    if let Some(ckpt) = spec
+        .initial_checkpoint
+        .as_ref()
+        .and_then(|c| c.network_checkpoint.as_ref())
+    {
+        net_spec.initial_checkpoint = Some(ckpt.clone());
+    }
+    let nb = net_spec.network.branches.len();
+    if net_spec.run_runoff_q_m3_s.len() < n_steps {
+        net_spec.run_runoff_q_m3_s.resize_with(n_steps, || {
+            branch_cell_counts.iter().map(|&c| vec![0.0; c]).collect()
+        });
+    }
+
+    let mut models: Vec<CatchmentHydrologyModel> = Vec::with_capacity(n_units);
+    let mut trib_ckpts: Vec<CatchmentUnitCheckpoint> = Vec::with_capacity(n_units);
+    for cfg in &spec.catchment_configs {
+        let prev = spec
+            .initial_checkpoint
+            .as_ref()
+            .and_then(|c| c.catchment_units.iter().find(|u| u.id == cfg.id));
+        let state = prev.map(|p| p.state.clone()).unwrap_or_default();
+        let nash_storages_m3 = match (&cfg.tributary_routing, prev) {
+            (_, Some(p)) if !p.nash_storages_m3.is_empty() => p.nash_storages_m3.clone(),
+            (Some(TributaryRoutingSpec::NashCascade { n_reservoirs, .. }), _) => {
+                vec![0.0; (*n_reservoirs).max(1)]
+            }
+            (Some(TributaryRoutingSpec::LinearReservoir { .. }), _) => vec![0.0; 1],
+            _ => Vec::new(),
+        };
+        models.push(CatchmentHydrologyModel::new(
+            cfg.params.clone(),
+            state.clone(),
+            cfg.destination.clone(),
+        ));
+        trib_ckpts.push(CatchmentUnitCheckpoint {
+            id: cfg.id.clone(),
+            state,
+            nash_storages_m3,
+            mc_prev_inflow_m3_per_s: prev.map(|p| p.mc_prev_inflow_m3_per_s).unwrap_or(0.0),
+            mc_prev_outflow_m3_per_s: prev.map(|p| p.mc_prev_outflow_m3_per_s).unwrap_or(0.0),
+            mc_storage_m3: prev.map(|p| p.mc_storage_m3).unwrap_or(0.0),
+        });
+    }
+
+    let mut total_rain_m3 = 0.0_f64;
+    let mut total_et_m3 = 0.0_f64;
+    let mut total_infiltration_m3 = 0.0_f64;
+    let mut total_direct_hydraulic_inflow_m3 = 0.0_f64;
+    let mut total_reduced_tributary_outflow_m3 = 0.0_f64;
+    let mut total_urban_drainage_m3 = 0.0_f64;
+    let mut total_coastal_drainage_m3 = 0.0_f64;
+    let mut total_external_domain_m3 = 0.0_f64;
+    let mut total_unresolved_m3 = 0.0_f64;
+    let mut max_abs_residual_m3 = 0.0_f64;
+
+    for step_idx in 0..n_steps {
+        for u_idx in 0..n_units {
+            let cfg = &spec.catchment_configs[u_idx];
+            let out = models[u_idx].step(
+                spec.forcing_rain_m_per_s[step_idx][u_idx],
+                spec.forcing_pet_m_per_s[step_idx][u_idx],
+                spec.dt_s,
+            );
+            total_rain_m3 += out.rain_volume_m3;
+            total_et_m3 += out.et_volume_m3;
+            total_infiltration_m3 += out.infiltration_volume_m3;
+            if out.balance_residual_m3.abs() > max_abs_residual_m3 {
+                max_abs_residual_m3 = out.balance_residual_m3.abs();
+            }
+
+            let routed_vol = match &cfg.tributary_routing {
+                Some(TributaryRoutingSpec::LinearReservoir { k_s }) => {
+                    let s0 = trib_ckpts[u_idx]
+                        .nash_storages_m3
+                        .first()
+                        .copied()
+                        .unwrap_or(0.0);
+                    let (s1, v_out) =
+                        step_linear_reservoir(s0, out.outflow_discharge_m3_per_s, *k_s, spec.dt_s);
+                    if trib_ckpts[u_idx].nash_storages_m3.is_empty() {
+                        trib_ckpts[u_idx].nash_storages_m3.push(s1);
+                    } else {
+                        trib_ckpts[u_idx].nash_storages_m3[0] = s1;
+                    }
+                    v_out
+                }
+                Some(TributaryRoutingSpec::NashCascade { k_s, .. }) => step_nash_cascade(
+                    &mut trib_ckpts[u_idx].nash_storages_m3,
+                    out.outflow_discharge_m3_per_s,
+                    *k_s,
+                    spec.dt_s,
+                ),
+                Some(TributaryRoutingSpec::MuskingumCunge { k_s, x }) => {
+                    let (q_out, s_next, v_out) = step_muskingum_cunge(
+                        trib_ckpts[u_idx].mc_prev_inflow_m3_per_s,
+                        out.outflow_discharge_m3_per_s,
+                        trib_ckpts[u_idx].mc_prev_outflow_m3_per_s,
+                        trib_ckpts[u_idx].mc_storage_m3,
+                        *k_s,
+                        *x,
+                        spec.dt_s,
+                    );
+                    trib_ckpts[u_idx].mc_prev_inflow_m3_per_s = out.outflow_discharge_m3_per_s;
+                    trib_ckpts[u_idx].mc_prev_outflow_m3_per_s = q_out;
+                    trib_ckpts[u_idx].mc_storage_m3 = s_next;
+                    v_out
+                }
+                None => out.outflow_volume_m3,
+            };
+            let routed_q = routed_vol / spec.dt_s;
+
+            match &cfg.destination {
+                RunoffDestination::HydraulicCell { branch, cell } => {
+                    if *branch < nb && *cell < branch_cell_counts[*branch] {
+                        net_spec.run_runoff_q_m3_s[step_idx][*branch][*cell] += routed_q;
+                        total_direct_hydraulic_inflow_m3 += routed_vol;
+                    } else {
+                        total_unresolved_m3 += routed_vol;
+                    }
+                }
+                RunoffDestination::ReducedTributary { .. } => {
+                    total_reduced_tributary_outflow_m3 += routed_vol;
+                    if let Some((branch, cell)) = cfg.receiving_hydraulic_cell {
+                        if branch < nb && cell < branch_cell_counts[branch] {
+                            net_spec.run_runoff_q_m3_s[step_idx][branch][cell] += routed_q;
+                        } else {
+                            total_unresolved_m3 += routed_vol;
+                        }
+                    }
+                }
+                RunoffDestination::UrbanDrainage { .. } => {
+                    total_urban_drainage_m3 += routed_vol;
+                }
+                RunoffDestination::DirectCoastalDrainage => {
+                    total_coastal_drainage_m3 += routed_vol;
+                }
+                RunoffDestination::ExternalDomain => {
+                    total_external_domain_m3 += routed_vol;
+                }
+                RunoffDestination::Unresolved => {
+                    total_unresolved_m3 += routed_vol;
+                }
+            }
+        }
+    }
+
+    for (u_idx, model) in models.iter().enumerate() {
+        trib_ckpts[u_idx].state = model.state.clone();
+    }
+
+    let network_report = run_river_network(&net_spec)?;
+    let hydrology_checkpoint = ForecastCheckpoint {
+        catchment_units: trib_ckpts,
+        network_checkpoint: Some(network_report.final_checkpoint.clone()),
+    };
+
+    Ok(ForecastRunReport {
+        issue_time_utc: spec.issue_time_utc.clone(),
+        observation_cutoff_utc: spec.observation_cutoff_utc.clone(),
+        horizon_s: spec.horizon_s,
+        atlas_release: spec.atlas_release.clone(),
+        forcing_revision: spec.forcing_revision.clone(),
+        parameter_revision: spec.parameter_revision.clone(),
+        total_rain_m3,
+        total_et_m3,
+        total_infiltration_m3,
+        total_direct_hydraulic_inflow_m3,
+        total_reduced_tributary_outflow_m3,
+        total_urban_drainage_m3,
+        total_coastal_drainage_m3,
+        total_external_domain_m3,
+        total_unresolved_m3,
+        catchment_balance_residual_m3: max_abs_residual_m3,
+        hydrology_checkpoint,
+        network_report,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catchment_hydrology::CatchmentParams;
+    use crate::reach_extract::{HydraulicGeometryConfig, extract_river_network};
+    use crate::spec::GroundwaterSpec;
+    use arus_domain::{GridSpec, SpatialReference};
+    use arus_geo::TerrainGrid;
+
+    fn tiny_network_spec(n_steps: usize, dt_s: f64) -> RiverNetworkSpec {
+        let cols = 10;
+        let rows = 5;
+        let mut cells = vec![None; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let z = 30.0 - 2.0 * c as f64 + 3.0 * (r as f64 - 2.0).abs();
+                cells[r * cols + c] = Some(z.max(1.0));
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: cols,
+                rows,
+                dx_m: 1_000.0,
+                dy_m: 1_000.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "forecast-runner-test",
+            cells,
+        )
+        .unwrap();
+        let cfg = HydraulicGeometryConfig {
+            min_drainage_area_km2: 5.0,
+            ..HydraulicGeometryConfig::default()
+        };
+        let network = extract_river_network(&terrain, &cfg).expect("network extraction");
+        let n_2d = cols * rows;
+        let z_vals: Vec<f64> = terrain.cells().iter().map(|z| z.unwrap_or(0.0)).collect();
+        let runoff: Vec<Vec<Vec<f64>>> = (0..n_steps)
+            .map(|_| {
+                network
+                    .branches
+                    .iter()
+                    .map(|b| vec![0.0; b.cells.len()])
+                    .collect()
+            })
+            .collect();
+        RiverNetworkSpec {
+            terrain,
+            groundwater: GroundwaterSpec {
+                aquifer_bottom_m: z_vals.iter().map(|&z| z - 12.0).collect(),
+                specific_yield: vec![0.15; n_2d],
+                hydraulic_conductivity_m_per_s: vec![2e-4; n_2d],
+                surface_leakance_per_s: vec![1e-6; n_2d],
+                recharge_fraction: 1.0,
+                initial_head_m: Some(z_vals.iter().map(|&z| z - 1.5).collect()),
+                constant_head_m: None,
+                allow_losing_seepage: false,
+                step_interval_s: 0.0,
+                root_zone: None,
+            },
+            network,
+            downstream_stage_m: 10.0,
+            spin_up_infiltration_m: vec![vec![0.0; n_2d]; 1],
+            spin_up_pet_m: vec![vec![0.0; n_2d]; 1],
+            spin_up_dt_s: 3_600.0,
+            run_infiltration_m: vec![vec![0.0; n_2d]; n_steps],
+            run_pet_m: vec![vec![0.0; n_2d]; n_steps],
+            run_runoff_q_m3_s: runoff,
+            run_dt_s: dt_s,
+            junction_sync_dt_s: None,
+            downstream_stage_series_m: None,
+            enable_trunk_floodplain_spill: false,
+            probe_cells: vec![(0, 0)],
+            controlled_releases: Vec::new(),
+            initial_checkpoint: None,
+            surface_frame_stride_steps: None,
+            run_surface_rain_m_per_s: None,
+            initial_stage_anchors: Vec::new(),
+            coastal_hat_m: None,
+            bank_interfaces: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn forecast_runner_routes_destinations_separately_and_preserves_signed_intervals() {
+        let dt_s = 1_800.0;
+        let n_steps = 4;
+        let spec = ForecastRunSpec {
+            issue_time_utc: "2027-01-01T00:00:00Z".to_owned(),
+            observation_cutoff_utc: "2027-01-01T00:00:00Z".to_owned(),
+            horizon_s: dt_s * n_steps as f64,
+            dt_s,
+            atlas_release: "rel-test".to_owned(),
+            forcing_revision: "f1".to_owned(),
+            parameter_revision: "p1".to_owned(),
+            initial_checkpoint: None,
+            catchment_configs: vec![
+                CatchmentUnitConfig {
+                    id: "direct_u".to_owned(),
+                    params: CatchmentParams::default(),
+                    destination: RunoffDestination::HydraulicCell { branch: 0, cell: 0 },
+                    tributary_routing: None,
+                    receiving_hydraulic_cell: None,
+                },
+                CatchmentUnitConfig {
+                    id: "trib_u".to_owned(),
+                    params: CatchmentParams::default(),
+                    destination: RunoffDestination::ReducedTributary {
+                        tributary: "trib_1".to_owned(),
+                    },
+                    tributary_routing: Some(TributaryRoutingSpec::NashCascade {
+                        n_reservoirs: 2,
+                        k_s: 900.0,
+                    }),
+                    receiving_hydraulic_cell: Some((0, 0)),
+                },
+                CatchmentUnitConfig {
+                    id: "coastal_u".to_owned(),
+                    params: CatchmentParams::default(),
+                    destination: RunoffDestination::DirectCoastalDrainage,
+                    tributary_routing: None,
+                    receiving_hydraulic_cell: None,
+                },
+            ],
+            forcing_rain_m_per_s: vec![vec![2e-5, 2e-5, 2e-5]; n_steps],
+            forcing_pet_m_per_s: vec![vec![0.0, 0.0, 0.0]; n_steps],
+            reach_operator: None,
+            hydraulic_spec: tiny_network_spec(n_steps, dt_s),
+        };
+        let report = run_forecast_spec(&spec).expect("run forecast spec");
+        assert!(report.total_direct_hydraulic_inflow_m3 > 0.0);
+        assert!(report.total_reduced_tributary_outflow_m3 > 0.0);
+        assert!(report.total_coastal_drainage_m3 > 0.0);
+        assert!(report.catchment_balance_residual_m3 < 1e-8);
+        assert!(!report.network_report.branches.is_empty());
+        let br = &report.network_report.branches[0];
+        assert_eq!(br.interval_signed_outflow_m3.len(), n_steps);
+        let sum_iv: f64 = br.interval_signed_outflow_m3.iter().sum();
+        assert!((sum_iv - br.signed_total_outflow_m3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hydrology_ref_executes_deterministic_sequence() {
+        let input = HydrologyRefInput {
+            params: CatchmentParams::default(),
+            initial_state: CatchmentState::default(),
+            dt_s: 900.0,
+            rain_m_per_s: vec![0.0, 2e-5, 2e-5, 0.0],
+            pet_m_per_s: vec![0.0; 4],
+        };
+        let out = run_hydrology_ref(&input).expect("run hydrology ref");
+        assert_eq!(out.steps.len(), 4);
+        for s in &out.steps {
+            assert!(s.balance_residual_m3.abs() < 1e-8);
+        }
+    }
+}

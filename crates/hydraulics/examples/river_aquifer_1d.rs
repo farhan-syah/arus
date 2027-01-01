@@ -2,13 +2,33 @@
 
 use arus_geo::TerrainGrid;
 use arus_hydraulics::{
-    BatchNetworkJob, HydraulicGeometryConfig, RiverNetworkSpec, RiverReachAquiferSpec,
-    compute_hand_grid, extract_mainstem_reach, extract_river_network, run_network_batch_parallel,
+    BatchNetworkJob, ForecastRunSpec, HydraulicGeometryConfig, HydrologyRefInput,
+    RiverNetworkSpec, RiverReachAquiferSpec, compute_hand_grid, extract_mainstem_reach,
+    extract_river_network, run_forecast_spec, run_hydrology_ref, run_network_batch_parallel,
     run_river_aquifer_reach, run_river_network,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--run-forecast-spec") {
+        let spec_path = args
+            .get(1)
+            .ok_or("usage: river_aquifer_1d --run-forecast-spec <spec.json>")?;
+        let spec: ForecastRunSpec = serde_json::from_str(&std::fs::read_to_string(spec_path)?)?;
+        let report = run_forecast_spec(&spec)?;
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--run-hydrology-ref") {
+        let input_path = args
+            .get(1)
+            .ok_or("usage: river_aquifer_1d --run-hydrology-ref <input.json>")?;
+        let input: HydrologyRefInput =
+            serde_json::from_str(&std::fs::read_to_string(input_path)?)?;
+        let report = run_hydrology_ref(&input)?;
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("--run-batch") {
         let manifest_path = args
             .get(1)

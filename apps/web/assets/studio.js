@@ -1603,6 +1603,17 @@ const diagnosticLayerState = {
 
 function _formatDrainageHtml(d) {
   const esc = (v) => _escAtlas(v === null || v === undefined || v === '' ? '—' : String(v));
+  if (d.status === 'unknown' || d.resolution_sufficient === false) {
+    const resM = Number(d.terrain_resolution_m);
+    const resStr = Number.isFinite(resM) ? `${resM} m` : '—';
+    return `
+      <div style="font-weight:600;color:#b45309;">Drainage basin: unknown (insufficient terrain resolution)</div>
+      <div class="shelter-popup-grid" style="gap:4px 10px;margin-top:4px;">
+        <div><div class="shelter-popup-k">Terrain resolution</div><div class="shelter-popup-v">${esc(resStr)}</div></div>
+        <div><div class="shelter-popup-k">Ownership method</div><div class="shelter-popup-v" style="overflow-wrap:anywhere;">${esc(d.ownership_method)}</div></div>
+      </div>
+      <div class="shelter-popup-k" style="margin-top:4px;overflow-wrap:anywhere;">Release ID: ${esc(d.release_id)}</div>`;
+  }
   const resM = Number(d.terrain_resolution_m);
   const resStr = Number.isFinite(resM) ? `${resM} m` : '—';
   const confStr = d.confidence_uncalibrated === null || d.confidence_uncalibrated === undefined

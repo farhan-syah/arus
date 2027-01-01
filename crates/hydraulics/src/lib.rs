@@ -13,6 +13,7 @@ pub mod coupled_spec;
 pub mod coupling;
 pub mod demo;
 pub mod drainage;
+pub mod forecast_runner;
 pub mod frames;
 pub mod gauge_match;
 pub mod hand;
@@ -58,6 +59,11 @@ pub use demo::{
 pub use drainage::{
     DrainageControlSpec, DrainageSurchargeSpec, SwmmDrainageCheckReport, SwmmDrainageEngine,
     SwmmDrainageSpec,
+};
+pub use forecast_runner::{
+    CatchmentUnitCheckpoint, CatchmentUnitConfig, ForecastCheckpoint, ForecastRunReport,
+    ForecastRunSpec, HydrologyRefInput, HydrologyRefOutput, TributaryRoutingSpec,
+    run_forecast_spec, run_hydrology_ref,
 };
 pub use frames::{
     EnvelopeSummary, FRAME_STREAM_MAGIC, FrameCaptureConfig, FrameSeries, GridFrame, GridMetadata,
