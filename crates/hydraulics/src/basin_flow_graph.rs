@@ -199,12 +199,16 @@ pub enum HydraulicBoundary {
 pub struct ManifestDigestEntry {
     pub sha256: String,
     pub bytes: u64,
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 /// Content-digest manifest binding atlas, terrain, graph, CSR, and solver artifacts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AtlasTerrainManifest {
     pub schema_version: String,
+    #[serde(default)]
+    pub release_id: Option<String>,
     pub manifest_sha256: String,
     pub graph_revision: String,
     pub terrain_revision: String,

@@ -301,7 +301,86 @@ impl BasinGridCache {
     }
 }
 
-/// Mtime-checked in-memory cache for `basin-flow-graph.v1.json`.
+/// Resolves the active immutable release root (`river-atlas/current`) when `manifest.json`
+/// exists inside it, checking both `dir` and sibling `../data`. Returns `None` when absent.
+pub(crate) fn resolve_active_release_root(dir: &std::path::Path) -> Option<PathBuf> {
+    let cur = dir.join("river-atlas/current");
+    if cur.join("manifest.json").is_file() {
+        return Some(cur);
+    }
+    if let Some(parent) = dir.parent() {
+        let sib = parent.join("data/river-atlas/current");
+        if sib.join("manifest.json").is_file() {
+            return Some(sib);
+        }
+    }
+    None
+}
+
+fn sha256_hex_file(path: &std::path::Path) -> std::io::Result<(String, u64)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((hex, total))
+}
+
+/// Validates artifact SHA256 digests and sizes declared inside an immutable release manifest.
+pub(crate) fn validate_release_integrity(
+    release_root: &std::path::Path,
+    manifest: &AtlasTerrainManifest,
+) -> Result<(), String> {
+    for (name, entry) in &manifest.artifacts {
+        let Some(rel) = entry.path.as_deref() else {
+            continue;
+        };
+        let p = release_root.join(rel);
+        if !p.is_file() {
+            return Err(format!("missing release artifact '{name}' at '{rel}'"));
+        }
+        let (hex, bytes) =
+            sha256_hex_file(&p).map_err(|e| format!("failed to read '{name}': {e}"))?;
+        if bytes != entry.bytes || !hex.eq_ignore_ascii_case(&entry.sha256) {
+            return Err(format!(
+                "digest mismatch for release artifact '{name}': expected {} ({} B), got {hex} ({bytes} B)",
+                entry.sha256, entry.bytes
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves an artifact path checking the active immutable release first, then flat `dir`.
+fn resolve_release_or_flat(
+    dir: &std::path::Path,
+    release_rel: &str,
+    flat_rel: &str,
+) -> Option<PathBuf> {
+    if let Some(root) = resolve_active_release_root(dir) {
+        let cand = root.join(release_rel);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    resolve_data_file(dir, flat_rel)
+}
+
+/// Mtime-checked in-memory cache for `basin-flow-graph`.
 #[derive(Debug, Default)]
 pub(crate) struct BasinFlowCache {
     inner: Mutex<Option<(PathBuf, u64, u32, Arc<LoadedFile<BasinFlowIndex>>)>>,
@@ -309,9 +388,13 @@ pub(crate) struct BasinFlowCache {
 
 impl BasinFlowCache {
     pub(crate) fn load(&self, dir: &std::path::Path) -> Option<Arc<LoadedFile<BasinFlowIndex>>> {
-        let path = resolve_data_file(dir, "basin-flow-graph.v3.json")
-            .or_else(|| resolve_data_file(dir, "basin-flow-graph.v2.json"))
-            .or_else(|| resolve_data_file(dir, "basin-flow-graph.v1.json"))?;
+        let path = resolve_release_or_flat(
+            dir,
+            "graph/basin-flow-graph.v3.json",
+            "basin-flow-graph.v3.json",
+        )
+        .or_else(|| resolve_data_file(dir, "basin-flow-graph.v2.json"))
+        .or_else(|| resolve_data_file(dir, "basin-flow-graph.v1.json"))?;
         let (mtime_utc, mtime_epoch_s, (ms, mns)) = file_mtime_info(&path);
         {
             let guard = self
@@ -344,18 +427,30 @@ impl BasinFlowCache {
     }
 }
 
-/// Mtime-checked in-memory cache for `atlas-terrain-manifest.json`.
+/// Cached immutable release / manifest status.
+#[derive(Debug, Clone)]
+pub(crate) struct LoadedTerrainManifest {
+    pub(crate) manifest: AtlasTerrainManifest,
+    pub(crate) integrity_ok: bool,
+    pub(crate) degraded_reason: Option<String>,
+}
+
+/// Mtime-checked in-memory cache for `river-atlas/current/manifest.json` or `atlas-terrain-manifest.json`.
 #[derive(Debug, Default)]
 pub(crate) struct AtlasTerrainManifestCache {
-    inner: Mutex<Option<(PathBuf, u64, u32, Arc<LoadedFile<AtlasTerrainManifest>>)>>,
+    inner: Mutex<Option<(PathBuf, u64, u32, Arc<LoadedFile<LoadedTerrainManifest>>)>>,
 }
 
 impl AtlasTerrainManifestCache {
     pub(crate) fn load(
         &self,
         dir: &std::path::Path,
-    ) -> Option<Arc<LoadedFile<AtlasTerrainManifest>>> {
-        let path = resolve_data_file(dir, "atlas-terrain-manifest.json")?;
+    ) -> Option<Arc<LoadedFile<LoadedTerrainManifest>>> {
+        let (path, release_root) = if let Some(root) = resolve_active_release_root(dir) {
+            (root.join("manifest.json"), Some(root))
+        } else {
+            (resolve_data_file(dir, "atlas-terrain-manifest.json")?, None)
+        };
         let (mtime_utc, mtime_epoch_s, (ms, mns)) = file_mtime_info(&path);
         {
             let guard = self
@@ -372,8 +467,20 @@ impl AtlasTerrainManifestCache {
         }
         let raw = std::fs::read(&path).ok()?;
         let manifest: AtlasTerrainManifest = serde_json::from_slice(&raw).ok()?;
+        let (integrity_ok, degraded_reason) = if let Some(root) = release_root.as_deref() {
+            match validate_release_integrity(root, &manifest) {
+                Ok(()) => (true, None),
+                Err(e) => (false, Some(e)),
+            }
+        } else {
+            (true, None)
+        };
         let loaded = Arc::new(LoadedFile {
-            data: manifest,
+            data: LoadedTerrainManifest {
+                manifest,
+                integrity_ok,
+                degraded_reason,
+            },
             mtime_utc,
             mtime_epoch_s,
         });
@@ -397,7 +504,11 @@ impl CatchmentRainCsrCache {
         &self,
         dir: &std::path::Path,
     ) -> Option<Arc<LoadedFile<CatchmentRainCsrFile>>> {
-        let path = resolve_data_file(dir, "catchment-rain-weights.csr.json")?;
+        let path = resolve_release_or_flat(
+            dir,
+            "operators/catchment-rain-weights.csr.json",
+            "catchment-rain-weights.csr.json",
+        )?;
         let (mtime_utc, mtime_epoch_s, (ms, mns)) = file_mtime_info(&path);
         {
             let guard = self
@@ -2535,8 +2646,18 @@ pub(crate) fn query_atlas_hydro_at(
     lat: f64,
     lon: f64,
 ) -> Option<serde_json::Value> {
-    let path = resolve_data_file(dir, "river-atlas/compiled/atlas-query-index.geojson")
-        .or_else(|| resolve_data_file(dir, "river-atlas/compiled/hydro-corridors.geojson"))?;
+    let path = resolve_release_or_flat(
+        dir,
+        "geometry/atlas-query-index.geojson",
+        "river-atlas/compiled/atlas-query-index.geojson",
+    )
+    .or_else(|| {
+        resolve_release_or_flat(
+            dir,
+            "geometry/hydro-corridors.geojson",
+            "river-atlas/compiled/hydro-corridors.geojson",
+        )
+    })?;
     let meta = std::fs::metadata(&path).ok()?;
     let mtime = meta.modified().ok()?;
     let len = meta.len();
@@ -2622,15 +2743,45 @@ async fn serve_atlas_named_pmtiles(
     State(state): State<ApiState>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let rel = match archive.as_str() {
-        "hydro.pmtiles" => "river-atlas/compiled/hydro.pmtiles",
-        "catchments.pmtiles" => "river-atlas/compiled/catchments.pmtiles",
-        "coastal-terminal-audit.pmtiles" => "river-atlas/compiled/coastal-terminal-audit.pmtiles",
-        "drainage-divides.pmtiles" => "river-atlas/compiled/drainage-divides.pmtiles",
-        "solver-forcing-audit.pmtiles" => "river-atlas/compiled/solver-forcing-audit.pmtiles",
+    let (release_rel, flat_rel) = match archive.as_str() {
+        "hydro.pmtiles" => ("tiles/hydro.pmtiles", "river-atlas/compiled/hydro.pmtiles"),
+        "catchments.pmtiles" => (
+            "tiles/catchments.pmtiles",
+            "river-atlas/compiled/catchments.pmtiles",
+        ),
+        "coastal-terminal-audit.pmtiles" => (
+            "tiles/coastal-terminal-audit.pmtiles",
+            "river-atlas/compiled/coastal-terminal-audit.pmtiles",
+        ),
+        "drainage-divides.pmtiles" => (
+            "tiles/drainage-divides.pmtiles",
+            "river-atlas/compiled/drainage-divides.pmtiles",
+        ),
+        "solver-forcing-audit.pmtiles" => (
+            "tiles/solver-forcing-audit.pmtiles",
+            "river-atlas/compiled/solver-forcing-audit.pmtiles",
+        ),
+        "crosswalk-diagnostics.pmtiles" => (
+            "tiles/crosswalk-diagnostics.pmtiles",
+            "river-atlas/compiled/crosswalk-diagnostics.pmtiles",
+        ),
+        "topology-repairs.pmtiles" => (
+            "tiles/topology-repairs.pmtiles",
+            "river-atlas/compiled/topology-repairs.pmtiles",
+        ),
+        "degenerate-geometry.pmtiles" => (
+            "tiles/degenerate-geometry.pmtiles",
+            "river-atlas/compiled/degenerate-geometry.pmtiles",
+        ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    serve_atlas_pmtiles_file(method, state, headers, rel).await
+    let Some(dir) = state.context_dir.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(path) = resolve_release_or_flat(dir, release_rel, flat_rel) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    serve_atlas_pmtiles_path(method, headers, path, flat_rel).await
 }
 
 fn validate_pmtiles_v3_header(path: &std::path::Path) -> bool {
@@ -2657,6 +2808,15 @@ async fn serve_atlas_pmtiles_file(
     let Some(path) = resolve_data_file(dir, rel_path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    serve_atlas_pmtiles_path(method, headers, path, rel_path).await
+}
+
+async fn serve_atlas_pmtiles_path(
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
+    path: PathBuf,
+    rel_path: &str,
+) -> Response {
     let Ok(meta) = std::fs::metadata(&path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -5912,6 +6072,63 @@ mod job_queue_tests {
             serde_json::from_slice(&body).map_err(|e| e.to_string())?;
         assert_eq!(val["found"], true);
         assert_eq!(val["reach_id"], 1671);
+        Ok(())
+    }
+
+    #[test]
+    fn immutable_release_rejects_corrupt_hash_and_falls_back_cleanly() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let manifest_loaded = AtlasTerrainManifestCache::default();
+        assert!(manifest_loaded.load(dir.path()).is_none());
+
+        // Write immutable release with corrupt digest -> integrity_ok == false.
+        let rel_dir = dir.path().join("river-atlas/current");
+        let graph_dir = rel_dir.join("graph");
+        std::fs::create_dir_all(&graph_dir).map_err(|e| e.to_string())?;
+        let data = b"{\"hello\":\"world\"}";
+        std::fs::write(graph_dir.join("bfg.json"), data).map_err(|e| e.to_string())?;
+        let (good_hex, good_len) = sha256_hex_file(&graph_dir.join("bfg.json")).unwrap();
+        let bad_manifest = serde_json::json!({
+            "schema_version": "arus.atlas_release_manifest.v1",
+            "release_id": "rel-001",
+            "manifest_sha256": "deadbeef",
+            "graph_revision": "g1",
+            "terrain_revision": "t1",
+            "atlas_revision": "a1",
+            "artifacts": {
+                "bfg": { "sha256": "0000000000000000", "bytes": good_len, "path": "graph/bfg.json" }
+            }
+        });
+        std::fs::write(
+            rel_dir.join("manifest.json"),
+            serde_json::to_string(&bad_manifest).unwrap(),
+        )
+        .map_err(|e| e.to_string())?;
+        let loaded_bad = manifest_loaded.load(dir.path()).expect("manifest loaded");
+        assert!(!loaded_bad.data.integrity_ok);
+        assert!(loaded_bad.data.degraded_reason.is_some());
+
+        // Fix digest -> integrity_ok == true.
+        let good_manifest = serde_json::json!({
+            "schema_version": "arus.atlas_release_manifest.v1",
+            "release_id": "rel-001",
+            "manifest_sha256": good_hex,
+            "graph_revision": "g1",
+            "terrain_revision": "t1",
+            "atlas_revision": "a1",
+            "artifacts": {
+                "bfg": { "sha256": good_hex, "bytes": good_len, "path": "graph/bfg.json" }
+            }
+        });
+        std::fs::write(
+            rel_dir.join("manifest.json"),
+            serde_json::to_string(&good_manifest).unwrap(),
+        )
+        .map_err(|e| e.to_string())?;
+        let manifest_cache_ok = AtlasTerrainManifestCache::default();
+        let loaded_ok = manifest_cache_ok.load(dir.path()).expect("manifest ok");
+        assert!(loaded_ok.data.integrity_ok);
+        assert!(loaded_ok.data.degraded_reason.is_none());
         Ok(())
     }
 

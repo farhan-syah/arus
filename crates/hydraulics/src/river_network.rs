@@ -412,6 +412,111 @@ impl ReachSolverOperator {
     }
 }
 
+/// Explicit reach-to-solver mapping confidence status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MappingStatus {
+    Confirmed,
+    Ambiguous,
+    Unresolved,
+}
+
+/// Multi-domain global reach-to-solver crosswalk enforcing unique reach ownership across domains.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlobalReachSolverCrosswalk {
+    pub schema_version: String,
+    pub domains: std::collections::HashMap<String, ReachSolverOperator>,
+    #[serde(default)]
+    pub mapping_status: std::collections::HashMap<String, MappingStatus>,
+    #[serde(default)]
+    pub domain_interface_reaches: Vec<String>,
+}
+
+impl GlobalReachSolverCrosswalk {
+    /// Validates every domain CSR and enforces zero duplicate cross-domain reach ownership
+    /// (`sum_d sum_{c in d} M_{dcr} == 1.0` within `1e-6` for every mapped reach).
+    pub fn validate_global_ownership(
+        &self,
+        domain_branch_cell_counts: &std::collections::HashMap<String, Vec<usize>>,
+    ) -> std::result::Result<(), String> {
+        let mut owner_sum: std::collections::HashMap<&str, (f64, String)> =
+            std::collections::HashMap::new();
+        for (domain_id, op) in &self.domains {
+            if let Some(counts) = domain_branch_cell_counts.get(domain_id) {
+                op.validate(counts)?;
+            }
+            for (r, win) in op.row_offsets.windows(2).enumerate() {
+                if win[0] == win[1] {
+                    continue;
+                }
+                let rid = op.reach_ids[r].as_str();
+                let row_sum: f64 = op.weights[win[0]..win[1]].iter().sum();
+                if let Some((_, prev_domain)) = owner_sum.get(rid) {
+                    return Err(format!(
+                        "duplicate cross-domain reach '{rid}' owned by '{prev_domain}' and '{domain_id}'"
+                    ));
+                }
+                if (row_sum - 1.0).abs() > 1e-6 {
+                    return Err(format!(
+                        "reach '{rid}' in domain '{domain_id}' sums to {row_sum} (!= 1.0)"
+                    ));
+                }
+                owner_sum.insert(rid, (row_sum, domain_id.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Combined water balance for an upstream/downstream split-basin pair verifying that
+/// internal interface transfers cancel cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SplitBasinWaterBalance {
+    pub hulu_inflow_m3: f64,
+    pub hilir_local_inflow_m3: f64,
+    pub hulu_interface_out_m3: f64,
+    pub hilir_interface_in_m3: f64,
+    pub hulu_delta_storage_m3: f64,
+    pub hilir_delta_storage_m3: f64,
+    pub hilir_outlet_out_m3: f64,
+    pub interface_residual_m3: f64,
+    pub combined_residual_m3: f64,
+}
+
+impl SplitBasinWaterBalance {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_fluxes(
+        hulu_inflow_m3: f64,
+        hilir_local_inflow_m3: f64,
+        hulu_interface_out_m3: f64,
+        hilir_interface_in_m3: f64,
+        hulu_delta_storage_m3: f64,
+        hilir_delta_storage_m3: f64,
+        hilir_outlet_out_m3: f64,
+    ) -> Self {
+        let interface_residual_m3 = hulu_interface_out_m3 - hilir_interface_in_m3;
+        let total_in = hulu_inflow_m3 + hilir_local_inflow_m3;
+        let total_out = hilir_outlet_out_m3;
+        let total_ds = hulu_delta_storage_m3 + hilir_delta_storage_m3;
+        let combined_residual_m3 = total_in - total_out - total_ds + interface_residual_m3;
+        Self {
+            hulu_inflow_m3,
+            hilir_local_inflow_m3,
+            hulu_interface_out_m3,
+            hilir_interface_in_m3,
+            hulu_delta_storage_m3,
+            hilir_delta_storage_m3,
+            hilir_outlet_out_m3,
+            interface_residual_m3,
+            combined_residual_m3,
+        }
+    }
+
+    pub fn is_closed(&self, tol_m3: f64) -> bool {
+        self.interface_residual_m3.abs() <= tol_m3 && self.combined_residual_m3.abs() <= tol_m3
+    }
+}
+
 /// Policy governing missing rainfall pixels when compiling CSR lateral branch inflows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3468,5 +3573,58 @@ mod tests {
         assert_eq!(fwd.cell_discharges.get(&(1, 0)), Some(&75.0));
         assert_eq!(fwd.unmapped_discharge_m3_per_s, 12.5);
         assert_eq!(fwd.unmapped_reaches, vec!["orphan".to_owned()]);
+    }
+
+    #[test]
+    fn global_crosswalk_rejects_duplicate_cross_domain_reach_and_preserves_unmapped() {
+        let mk_op = |rids: Vec<&str>| ReachSolverOperator {
+            schema_version: "arus.reach_solver_crosswalk.v1".to_owned(),
+            graph_revision: "g1".to_owned(),
+            terrain_revision: "t1".to_owned(),
+            solver_revision: "s1".to_owned(),
+            reach_ids: rids.into_iter().map(str::to_owned).collect(),
+            row_offsets: vec![0, 1],
+            branch_indices: vec![0],
+            cell_indices: vec![0],
+            weights: vec![1.0],
+            unresolved_reach_ids: vec![],
+        };
+        let mut counts = std::collections::HashMap::new();
+        counts.insert("upper".to_owned(), vec![2]);
+        counts.insert("lower".to_owned(), vec![2]);
+
+        let mut ok_domains = std::collections::HashMap::new();
+        ok_domains.insert("upper".to_owned(), mk_op(vec!["r_upper"]));
+        ok_domains.insert("lower".to_owned(), mk_op(vec!["r_lower"]));
+        let ok_gw = GlobalReachSolverCrosswalk {
+            schema_version: "arus.reach_solver_crosswalk.v1".to_owned(),
+            domains: ok_domains,
+            mapping_status: std::collections::HashMap::new(),
+            domain_interface_reaches: vec!["r_upper".to_owned()],
+        };
+        ok_gw.validate_global_ownership(&counts).expect("valid global");
+
+        let mut dup_domains = std::collections::HashMap::new();
+        dup_domains.insert("upper".to_owned(), mk_op(vec!["r_shared"]));
+        dup_domains.insert("lower".to_owned(), mk_op(vec!["r_shared"]));
+        let dup_gw = GlobalReachSolverCrosswalk {
+            schema_version: "arus.reach_solver_crosswalk.v1".to_owned(),
+            domains: dup_domains,
+            mapping_status: std::collections::HashMap::new(),
+            domain_interface_reaches: vec!["r_shared".to_owned()],
+        };
+        assert!(dup_gw.validate_global_ownership(&counts).is_err());
+    }
+
+    #[test]
+    fn split_basin_water_balance_cancels_internal_interface_transfers() {
+        let bal = SplitBasinWaterBalance::from_fluxes(
+            1_000.0, 500.0, 800.0, 800.0, 200.0, 100.0, 1_200.0,
+        );
+        assert!(bal.is_closed(1e-9));
+        let bad = SplitBasinWaterBalance::from_fluxes(
+            1_000.0, 500.0, 800.0, 750.0, 200.0, 100.0, 1_200.0,
+        );
+        assert!(!bad.is_closed(1e-9));
     }
 }

@@ -1490,11 +1490,52 @@ const DIAGNOSTIC_PMTILES_SPECS = [
     sourceLayer: 'solver_forcing_reaches',
     color: '#d97706',
   },
+  {
+    key: 'crosswalk_diagnostics',
+    checkboxId: 'ov-diag-crosswalk-diagnostics',
+    label: 'Crosswalk Diagnostics',
+    file: 'crosswalk-diagnostics.pmtiles',
+    sourceId: 'arus-diag-crosswalk-diagnostics',
+    lineLayerId: 'arus-diag-crosswalk-diagnostics-line',
+    pointLayerId: 'arus-diag-crosswalk-diagnostics-pt',
+    sourceLayer: 'crosswalk_diagnostics',
+    color: '#0891b2',
+  },
+  {
+    key: 'topology_repairs',
+    checkboxId: 'ov-diag-topology-repairs',
+    label: 'Topology Repairs',
+    file: 'topology-repairs.pmtiles',
+    sourceId: 'arus-diag-topology-repairs',
+    lineLayerId: 'arus-diag-topology-repairs-line',
+    pointLayerId: 'arus-diag-topology-repairs-pt',
+    sourceLayer: 'topology_repairs',
+    color: '#2563eb',
+  },
+  {
+    key: 'degenerate_geometry',
+    checkboxId: 'ov-diag-degenerate-geometry',
+    label: 'Degenerate Geometry',
+    file: 'degenerate-geometry.pmtiles',
+    sourceId: 'arus-diag-degenerate-geometry',
+    lineLayerId: null,
+    pointLayerId: 'arus-diag-degenerate-geometry-pt',
+    sourceLayer: 'degenerate_geometry',
+    color: '#7c3aed',
+  },
 ];
 
 const diagnosticLayerState = {
   mounted: false,
-  enabled: { coastal_audit: false, drainage_divides: false, solver_forcing: false },
+  releaseFetched: false,
+  enabled: {
+    coastal_audit: false,
+    drainage_divides: false,
+    solver_forcing: false,
+    crosswalk_diagnostics: false,
+    topology_repairs: false,
+    degenerate_geometry: false,
+  },
   loadedUrls: new Map(),
   unavailable: new Set(),
 };
@@ -1546,18 +1587,26 @@ function applyActiveDiagnosticLayers() {
     if (spec.lineLayerId) {
       if (!map.getLayer(spec.lineLayerId)) {
         try {
-          map.addLayer({
+          const lineLayerDef = {
             id: spec.lineLayerId,
             type: 'line',
             source: spec.sourceId,
             'source-layer': spec.sourceLayer,
             paint: {
-              'line-color': spec.color,
+              'line-color': spec.key === 'crosswalk_diagnostics'
+                ? ['match', ['get', 'mapping_status'], 'confirmed', '#0891b2', 'ambiguous', '#f59e0b', '#e11d48']
+                : spec.key === 'topology_repairs'
+                  ? ['case', ['==', ['get', 'd8_verified'], true], '#16a34a', '#2563eb']
+                  : spec.color,
               'line-width': ['interpolate', ['linear'], ['zoom'], 6, 1.8, 12, 2.8, 15, 3.6],
               'line-opacity': 0.95,
               'line-dasharray': spec.key === 'drainage_divides' ? [4, 2] : [2, 0],
             },
-          });
+          };
+          if (spec.pointLayerId) {
+            lineLayerDef.filter = ['any', ['==', ['geometry-type'], 'LineString'], ['==', ['geometry-type'], 'MultiLineString']];
+          }
+          map.addLayer(lineLayerDef);
         } catch (err) {
           console.error('diag addLayer failed', spec.lineLayerId, err);
         }
@@ -1568,7 +1617,7 @@ function applyActiveDiagnosticLayers() {
     if (spec.pointLayerId) {
       if (!map.getLayer(spec.pointLayerId)) {
         try {
-          map.addLayer({
+          const ptLayerDef = {
             id: spec.pointLayerId,
             type: 'circle',
             source: spec.sourceId,
@@ -1576,13 +1625,21 @@ function applyActiveDiagnosticLayers() {
             paint: {
               'circle-color': spec.key === 'coastal_audit'
                 ? ['case', ['==', ['get', 'code'], 'OK'], '#10b981', '#e11d48']
-                : spec.color,
+                : spec.key === 'crosswalk_diagnostics'
+                  ? ['match', ['get', 'mapping_status'], 'confirmed', '#0891b2', 'ambiguous', '#f59e0b', '#e11d48']
+                  : spec.key === 'topology_repairs'
+                    ? ['case', ['==', ['get', 'd8_verified'], true], '#16a34a', '#dc2626']
+                    : spec.color,
               'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 4.5, 12, 6.5, 15, 8.5],
               'circle-stroke-color': '#ffffff',
               'circle-stroke-width': 1.5,
               'circle-opacity': 0.96,
             },
-          });
+          };
+          if (spec.lineLayerId) {
+            ptLayerDef.filter = ['any', ['==', ['geometry-type'], 'Point'], ['==', ['geometry-type'], 'MultiPoint']];
+          }
+          map.addLayer(ptLayerDef);
         } catch (err) {
           console.error('diag addLayer failed', spec.pointLayerId, err);
         }
@@ -1607,8 +1664,43 @@ function mountEngineeringDiagnosticsControls() {
   details.appendChild(summary);
   const note = document.createElement('div');
   note.textContent = 'Terrain confidence: Configuration agreement (uncalibrated)';
-  note.style.cssText = 'margin:4px 0 5px;font-size:10px;color:#64748b;line-height:1.3;';
+  note.style.cssText = 'margin:4px 0 3px;font-size:10px;color:#64748b;line-height:1.3;';
   details.appendChild(note);
+  const relEl = document.createElement('div');
+  relEl.id = 'eng-diag-release';
+  relEl.textContent = 'Release: loading...';
+  relEl.style.cssText = 'margin:0 0 5px;font-size:10px;color:#475569;font-family:ui-monospace,monospace;word-break:break-all;';
+  details.appendChild(relEl);
+  async function loadDiagnosticReleaseInfo() {
+    if (diagnosticLayerState.releaseFetched) return;
+    diagnosticLayerState.releaseFetched = true;
+    try {
+      const resp = await fetch(apiUrl('mcp'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_system_status', arguments: {} } }),
+      });
+      if (!resp.ok) {
+        relEl.textContent = 'Release: unavailable';
+        return;
+      }
+      const rpc = await resp.json();
+      const payload = JSON.parse(rpc?.result?.content?.[0]?.text || '{}');
+      const tm = (payload.subsystems || []).find((s) => s.id === 'terrain_manifest');
+      if (!tm) {
+        relEl.textContent = 'Release: legacy layout';
+        return;
+      }
+      const rid = tm.release_id || tm.graph_revision || 'flat';
+      const ok = tm.integrity_ok === false ? `degraded (${tm.degraded_reason || 'check failed'})` : 'hash ok';
+      relEl.textContent = `Release: ${rid} (${ok})`;
+    } catch (_) {
+      relEl.textContent = 'Release: unavailable';
+    }
+  }
+  details.addEventListener('toggle', () => {
+    if (details.open) loadDiagnosticReleaseInfo();
+  });
   for (const spec of DIAGNOSTIC_PMTILES_SPECS) {
     const label = document.createElement('label');
     label.className = 'ov-toggle';

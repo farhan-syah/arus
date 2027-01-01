@@ -3401,12 +3401,25 @@ fn tool_get_system_status(state: &ApiState) -> Result<Value, String> {
         .as_deref()
         .and_then(|d| state.terrain_manifest_cache.load(d));
     let manifest_sub = if let Some(ref mf) = manifest_loaded {
-        let m = &mf.data;
+        let m = &mf.data.manifest;
         let mut obj = Map::new();
         obj.insert("id".to_owned(), json!("terrain_manifest"));
         obj.insert("category".to_owned(), json!("provenance"));
         obj.insert("version".to_owned(), json!(m.schema_version));
-        obj.insert("status".to_owned(), json!("active"));
+        obj.insert(
+            "status".to_owned(),
+            json!(if mf.data.integrity_ok {
+                "active"
+            } else {
+                "degraded"
+            }),
+        );
+        obj.insert("release_id".to_owned(), json!(m.release_id));
+        obj.insert("integrity_ok".to_owned(), json!(mf.data.integrity_ok));
+        obj.insert(
+            "degraded_reason".to_owned(),
+            json!(mf.data.degraded_reason),
+        );
         obj.insert("manifest_sha256".to_owned(), json!(m.manifest_sha256));
         obj.insert("graph_revision".to_owned(), json!(m.graph_revision));
         obj.insert("terrain_revision".to_owned(), json!(m.terrain_revision));
