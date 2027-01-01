@@ -1945,42 +1945,51 @@ pub fn run_river_network_cancellable(
                         .copied()
                         .filter(|v| v.is_finite())
                         .unwrap_or(0.0);
-                    let signed_if_q = if signed_if_raw != 0.0 {
+                    let (signed_if_q, donor_alpha) = if signed_if_raw != 0.0 {
                         let v_avail = reach_state
                             .as_ref()
                             .and_then(|s| s.get(i))
                             .map(|st| st.volume_m3)
                             .unwrap_or(0.0);
-                        let (req_m3, acc_m3, rej_m3) = if signed_if_raw < 0.0 {
+                        if signed_if_raw < 0.0 {
                             let req_if_out = (-signed_if_raw) * sub_dt;
                             let req_gw_out = (tr.river_to_groundwater_m3 / dt) * sub_dt;
-                            let alloc =
-                                allocate_shared_donor_budget(v_avail, req_if_out, req_gw_out, 0.0);
+                            let req_junc_out = junction_out_q[b_idx][i] * sub_dt;
+                            let total_req = req_if_out + req_gw_out + req_junc_out;
+                            let alloc = allocate_shared_donor_budget(
+                                v_avail,
+                                req_if_out,
+                                req_gw_out,
+                                req_junc_out,
+                            );
                             if alloc.scaled {
                                 shared_budget_scaled_events += 1;
                             }
-                            (
-                                -req_if_out,
-                                -alloc.acc_interface_out_m3,
-                                -alloc.rejected_interface_out_m3,
-                            )
+                            let alpha = if total_req > v_avail && total_req > 0.0 {
+                                (v_avail.max(0.0) / total_req).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            requested_signed_interface_volume_m3 -= req_if_out;
+                            accepted_signed_interface_volume_m3 -= alloc.acc_interface_out_m3;
+                            rejected_signed_interface_volume_m3 -= alloc.rejected_interface_out_m3;
+                            (-alloc.acc_interface_out_m3 / sub_dt, alpha)
                         } else {
                             let v = signed_if_raw * sub_dt;
-                            (v, v, 0.0)
-                        };
-                        requested_signed_interface_volume_m3 += req_m3;
-                        accepted_signed_interface_volume_m3 += acc_m3;
-                        rejected_signed_interface_volume_m3 += rej_m3;
-                        acc_m3 / sub_dt
+                            requested_signed_interface_volume_m3 += v;
+                            accepted_signed_interface_volume_m3 += v;
+                            (signed_if_raw, 1.0)
+                        }
                     } else {
-                        0.0
+                        (0.0, 1.0)
                     };
                     let q_in_raw = spec.run_runoff_q_m3_s[step_idx][b_idx][i].max(0.0)
                         + rel_q
                         + trib_exfil_q[b_idx][i]
                         + junction_in_q[b_idx][i]
                         + tr.groundwater_to_river_m3 / dt;
-                    let q_out_raw = tr.river_to_groundwater_m3 / dt + junction_out_q[b_idx][i];
+                    let q_out_raw =
+                        (tr.river_to_groundwater_m3 / dt + junction_out_q[b_idx][i]) * donor_alpha;
                     let net_q = q_in_raw - q_out_raw + signed_if_q;
                     let q_flow_tol = if spec.bank_interfaces.is_empty()
                         && spec.signed_interface_q_m3_s.is_empty()
@@ -2074,47 +2083,53 @@ pub fn run_river_network_cancellable(
                             .copied()
                             .filter(|v| v.is_finite())
                             .unwrap_or(0.0);
-                        let signed_if_q = if signed_if_raw != 0.0 {
+                        let (signed_if_q, donor_alpha) = if signed_if_raw != 0.0 {
                             let v_avail = reach_state
                                 .as_ref()
                                 .and_then(|s| s.get(i))
                                 .map(|st| st.volume_m3)
                                 .unwrap_or(0.0);
-                            let (req_m3, acc_m3, rej_m3) = if signed_if_raw < 0.0 {
+                            if signed_if_raw < 0.0 {
                                 let req_if_out = (-signed_if_raw) * sub_dt;
                                 let req_gw_out = (tr.river_to_groundwater_m3 / dt) * sub_dt;
+                                let req_junc_out = junction_out_q[b_idx][i] * sub_dt;
+                                let total_req = req_if_out + req_gw_out + req_junc_out;
                                 let alloc = allocate_shared_donor_budget(
                                     v_avail,
                                     req_if_out,
                                     req_gw_out,
-                                    0.0,
+                                    req_junc_out,
                                 );
                                 if alloc.scaled {
                                     shared_budget_scaled_events += 1;
                                 }
-                                (
-                                    -req_if_out,
-                                    -alloc.acc_interface_out_m3,
-                                    -alloc.rejected_interface_out_m3,
-                                )
+                                let alpha = if total_req > v_avail && total_req > 0.0 {
+                                    (v_avail.max(0.0) / total_req).clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                };
+                                requested_signed_interface_volume_m3 -= req_if_out;
+                                accepted_signed_interface_volume_m3 -= alloc.acc_interface_out_m3;
+                                rejected_signed_interface_volume_m3 -=
+                                    alloc.rejected_interface_out_m3;
+                                (-alloc.acc_interface_out_m3 / sub_dt, alpha)
                             } else {
                                 let v = signed_if_raw * sub_dt;
-                                (v, v, 0.0)
-                            };
-                            requested_signed_interface_volume_m3 += req_m3;
-                            accepted_signed_interface_volume_m3 += acc_m3;
-                            rejected_signed_interface_volume_m3 += rej_m3;
-                            acc_m3 / sub_dt
+                                requested_signed_interface_volume_m3 += v;
+                                accepted_signed_interface_volume_m3 += v;
+                                (signed_if_raw, 1.0)
+                            }
                         } else {
-                            0.0
+                            (0.0, 1.0)
                         };
                         let q_in_raw = spec.run_runoff_q_m3_s[step_idx][b_idx][i].max(0.0)
                             + rel_q
                             + trib_exfil_q[b_idx][i]
                             + junction_in_q[b_idx][i]
                             + tr.groundwater_to_river_m3 / dt;
-                        let q_out_raw =
-                            tr.river_to_groundwater_m3 / dt + junction_out_q[b_idx][i];
+                        let q_out_raw = (tr.river_to_groundwater_m3 / dt
+                            + junction_out_q[b_idx][i])
+                            * donor_alpha;
                         let net_q = q_in_raw - q_out_raw + signed_if_q;
                         let q_in = if net_q > 1.0e-2 { net_q } else { 0.0 };
                         let q_out = if -net_q > 1.0e-2 { -net_q } else { 0.0 };
@@ -4111,5 +4126,106 @@ mod tests {
         assert!((alloc.acc_fp_out_m3 - 30.0 * (100.0 / 150.0)).abs() < 1e-12);
         assert!(alloc.rejected_interface_out_m3 > 0.0);
         assert!((alloc.acc_interface_out_m3 + alloc.rejected_interface_out_m3 - 80.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn real_river_network_shared_donor_budget_scales_simultaneous_withdrawals() {
+        let cols = 6;
+        let rows = 3;
+        let mut cells = vec![None; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let z = 20.0 - 0.1 * c as f64 + 2.0 * (r as f64 - 1.0).abs();
+                cells[r * cols + c] = Some(z);
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: cols,
+                rows,
+                dx_m: 1_000.0,
+                dy_m: 1_000.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "shared-donor-real-test",
+            cells,
+        )
+        .unwrap();
+        let mut network = extract_river_network(
+            &terrain,
+            &HydraulicGeometryConfig {
+                min_drainage_area_km2: 2.0,
+                ..HydraulicGeometryConfig::default()
+            },
+        )
+        .expect("extract");
+        // Small cell volume (~100 m³ scale) facing huge simultaneous signed withdrawal.
+        for c in &mut network.branches[0].cells {
+            c.spec.width_m = 2.0;
+            c.spec.maximum_depth_m = 5.0;
+            c.spec.initial_depth_m = 0.25;
+        }
+        let n_2d = cols * rows;
+        let z_vals: Vec<f64> = terrain.cells().iter().map(|z| z.unwrap_or(0.0)).collect();
+        let zero_runoff: Vec<Vec<Vec<f64>>> = (0..1)
+            .map(|_| network.branches.iter().map(|b| vec![0.0; b.cells.len()]).collect())
+            .collect();
+        let mut signed_q = zero_runoff.clone();
+        signed_q[0][0][0] = -10.0; // 36,000 m³ withdrawal >> available cell volume
+
+        let spec = RiverNetworkSpec {
+            terrain,
+            groundwater: GroundwaterSpec {
+                aquifer_bottom_m: z_vals.iter().map(|&z| z - 15.0).collect(),
+                specific_yield: vec![0.15; n_2d],
+                hydraulic_conductivity_m_per_s: vec![1e-4; n_2d],
+                surface_leakance_per_s: vec![1e-6; n_2d],
+                recharge_fraction: 0.0,
+                initial_head_m: Some(z_vals.iter().map(|&z| z - 5.0).collect()),
+                constant_head_m: None,
+                allow_losing_seepage: true,
+                step_interval_s: 0.0,
+                root_zone: None,
+            },
+            network,
+            downstream_stage_m: 19.75,
+            spin_up_infiltration_m: vec![vec![0.0; n_2d]; 1],
+            spin_up_pet_m: vec![vec![0.0; n_2d]; 1],
+            spin_up_dt_s: 3_600.0,
+            run_infiltration_m: vec![vec![0.0; n_2d]; 1],
+            run_pet_m: vec![vec![0.0; n_2d]; 1],
+            run_runoff_q_m3_s: zero_runoff,
+            run_dt_s: 3_600.0,
+            junction_sync_dt_s: None,
+            downstream_stage_series_m: None,
+            enable_trunk_floodplain_spill: false,
+            probe_cells: vec![(0, 0)],
+            controlled_releases: Vec::new(),
+            initial_checkpoint: None,
+            surface_frame_stride_steps: None,
+            run_surface_rain_m_per_s: None,
+            initial_stage_anchors: Vec::new(),
+            coastal_hat_m: None,
+            bank_interfaces: Vec::new(),
+            signed_interface_q_m3_s: signed_q,
+        };
+
+        let report = run_river_network(&spec).expect("shared donor run succeeds");
+        assert!(report.shared_budget_scaled_events > 0);
+        assert!(report.rejected_signed_interface_volume_m3 < 0.0);
+        assert!(
+            (report.accepted_signed_interface_volume_m3
+                + report.rejected_signed_interface_volume_m3
+                - report.requested_signed_interface_volume_m3)
+                .abs()
+                < 1e-6
+        );
+        for c in &report.branches[0].final_cells {
+            assert!(c.depth_m >= 0.0);
+        }
     }
 }

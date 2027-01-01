@@ -2815,6 +2815,18 @@ async fn serve_atlas_named_pmtiles(
             "tiles/forecast-error.pmtiles",
             "river-atlas/compiled/forecast-error.pmtiles",
         ),
+        "gauge-observability.pmtiles" => (
+            "tiles/gauge-observability.pmtiles",
+            "river-atlas/compiled/gauge-observability.pmtiles",
+        ),
+        "patch-conflicts.pmtiles" => (
+            "tiles/patch-conflicts.pmtiles",
+            "river-atlas/compiled/patch-conflicts.pmtiles",
+        ),
+        "routing-disagreement.pmtiles" => (
+            "tiles/routing-disagreement.pmtiles",
+            "river-atlas/compiled/routing-disagreement.pmtiles",
+        ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let Some(dir) = state.context_dir.as_deref() else {
@@ -3143,12 +3155,51 @@ async fn get_atlas_drainage(
             None
         };
 
-        // 1. Check high-resolution adaptive divide patches first.
+        // 1. Check ALL matching high-resolution adaptive divide patches deterministically
+        //    (100% invariant to `fine_patches` array order).
         if let Some(patches) = root.get("fine_patches").and_then(|v| v.as_array()) {
+            let mut candidates: Vec<(f64, f64, String, serde_json::Value)> = Vec::new();
             for patch in patches {
                 if let Some(hit) = lookup_domain(patch, true) {
-                    return Some(hit);
+                    let res_m = patch
+                        .get("terrain_resolution_m")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(f64::MAX);
+                    let dist_sq = patch
+                        .get("bounds_wgs84")
+                        .and_then(|v| v.as_array())
+                        .filter(|b| b.len() == 4)
+                        .and_then(|b| {
+                            let cx = 0.5 * (b[0].as_f64()? + b[2].as_f64()?);
+                            let cy = 0.5 * (b[1].as_f64()? + b[3].as_f64()?);
+                            Some((lon - cx).powi(2) + (lat - cy).powi(2))
+                        })
+                        .unwrap_or(f64::MAX);
+                    let dom_id = patch
+                        .get("domain_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    candidates.push((res_m, dist_sq, dom_id, hit));
                 }
+            }
+            if !candidates.is_empty() {
+                candidates.sort_by(|a, b| {
+                    a.0.total_cmp(&b.0)
+                        .then_with(|| a.1.total_cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                let first_basin = candidates[0].3.get("drainage_basin").cloned();
+                let first_reach = candidates[0].3.get("receiving_reach").cloned();
+                let patch_conflict = candidates.iter().skip(1).any(|c| {
+                    c.3.get("drainage_basin") != first_basin.as_ref()
+                        || c.3.get("receiving_reach") != first_reach.as_ref()
+                });
+                let mut best = candidates.swap_remove(0).3;
+                if let Some(obj) = best.as_object_mut() {
+                    obj.insert("patch_conflict".to_owned(), serde_json::json!(patch_conflict));
+                }
+                return Some(best);
             }
         }
         // 2. Fall back to regional base domains.
@@ -6626,6 +6677,73 @@ mod job_queue_tests {
         assert_eq!(p_val["ownership_method"], "fabdem_d8_30m_patch");
         assert_eq!(p_val["drainage_basin"], "basin-south");
         assert_eq!(p_val["receiving_reach"], "atlas:20#0");
+
+        // Overlapping fine patches with reversed order yield bit-identical response and flag conflict.
+        let patch_a = serde_json::json!({
+            "domain_id": "patch-a",
+            "bounds_wgs84": [10.4, 1.0, 11.0, 1.6],
+            "cols": 2,
+            "rows": 2,
+            "row_order": "north_to_south",
+            "terrain_resolution_m": 30.0,
+            "ownership_method": "fabdem_d8_30m_patch",
+            "nodata_value": -1,
+            "codes": [1, 1, 1, 1],
+            "reach_lookup": [{ "code": 1, "drainage_basin": "basin-north", "receiving_reach": "atlas:10#0" }]
+        });
+        let patch_b = serde_json::json!({
+            "domain_id": "patch-b",
+            "bounds_wgs84": [10.5, 1.0, 11.0, 1.5],
+            "cols": 2,
+            "rows": 2,
+            "row_order": "north_to_south",
+            "terrain_resolution_m": 30.0,
+            "ownership_method": "fabdem_d8_30m_patch",
+            "nodata_value": -1,
+            "codes": [2, 2, 2, 2],
+            "reach_lookup": [{ "code": 2, "drainage_basin": "basin-south", "receiving_reach": "atlas:20#0" }]
+        });
+        let query_order = |patches: Vec<serde_json::Value>| {
+            let mut idx = own_idx.clone();
+            idx["fine_patches"] = serde_json::json!(patches);
+            std::fs::write(
+                tdir.join("terrain-ownership-index.json"),
+                serde_json::to_string(&idx).unwrap(),
+            )
+            .unwrap();
+        };
+        query_order(vec![patch_a.clone(), patch_b.clone()]);
+        let r1 = router(
+            ApiState::open(dir.path()).unwrap().with_context_dir(dir.path().to_path_buf()),
+        )
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/atlas/drainage?lat=1.25&lon=10.75")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let v1: serde_json::Value =
+            serde_json::from_slice(&to_bytes(r1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        query_order(vec![patch_b, patch_a]);
+        let r2 = router(
+            ApiState::open(dir.path()).unwrap().with_context_dir(dir.path().to_path_buf()),
+        )
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/atlas/drainage?lat=1.25&lon=10.75")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let v2: serde_json::Value =
+            serde_json::from_slice(&to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(v1, v2);
+        assert_eq!(v1["patch_conflict"], true);
         Ok(())
     }
 

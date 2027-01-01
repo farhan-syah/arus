@@ -59,6 +59,8 @@ pub struct ForecastCheckpoint {
     #[serde(default)]
     pub network_checkpoint: Option<RiverNetworkCheckpoint>,
     #[serde(default)]
+    pub basin_id: Option<String>,
+    #[serde(default)]
     pub state_timestamp_utc: Option<i64>,
     #[serde(default)]
     pub input_cutoff_utc: Option<i64>,
@@ -68,6 +70,71 @@ pub struct ForecastCheckpoint {
     pub parameter_revision: Option<String>,
     #[serde(default)]
     pub content_sha256: Option<String>,
+}
+
+fn write_canonical_json(val: &serde_json::Value, out: &mut Vec<u8>) {
+    match val {
+        serde_json::Value::Null => out.extend_from_slice(b"null"),
+        serde_json::Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.extend_from_slice(i.to_string().as_bytes());
+            } else if let Some(u) = n.as_u64() {
+                out.extend_from_slice(u.to_string().as_bytes());
+            } else if let Some(f) = n.as_f64() {
+                let norm = if f == 0.0 { 0.0 } else { f };
+                out.extend_from_slice(format!("{norm:.12e}").as_bytes());
+            } else {
+                out.extend_from_slice(n.to_string().as_bytes());
+            }
+        }
+        serde_json::Value::String(s) => {
+            out.extend_from_slice(serde_json::to_string(s).unwrap_or_default().as_bytes());
+        }
+        serde_json::Value::Array(arr) => {
+            out.push(b'[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(b']');
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push(b'{');
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(serde_json::to_string(k).unwrap_or_default().as_bytes());
+                out.push(b':');
+                write_canonical_json(&map[*k], out);
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+/// Computes the canonical lowercase hex SHA-256 over a [`ForecastCheckpoint`] with
+/// `content_sha256` cleared to `None`, normalized for exact JSON round-trip stability
+/// across Rust, Python, and JavaScript serializers.
+pub fn compute_checkpoint_sha256(ckpt: &ForecastCheckpoint) -> String {
+    use sha2::{Digest, Sha256};
+    let mut canonical = ckpt.clone();
+    canonical.content_sha256 = None;
+    let val = serde_json::to_value(&canonical).unwrap_or(serde_json::Value::Null);
+    let mut bytes = Vec::new();
+    write_canonical_json(&val, &mut bytes);
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 /// Parses an integer unix-seconds string or `YYYY-MM-DDTHH:MM:SSZ` UTC timestamp into epoch seconds.
@@ -108,6 +175,12 @@ pub struct ForecastRunSpec {
     pub atlas_release: String,
     pub forcing_revision: String,
     pub parameter_revision: String,
+    #[serde(default)]
+    pub basin_id: Option<String>,
+    #[serde(default)]
+    pub geometry_revision: Option<String>,
+    #[serde(default)]
+    pub strict_causal_checkpoint: bool,
     #[serde(default)]
     pub initial_checkpoint: Option<ForecastCheckpoint>,
     pub catchment_configs: Vec<CatchmentUnitConfig>,
@@ -476,22 +549,86 @@ pub fn run_forecast_spec(spec: &ForecastRunSpec) -> Result<ForecastRunReport> {
             "forecast spec dt_s must be finite and positive".to_owned(),
         ));
     }
-    if let Some(ckpt) = &spec.initial_checkpoint
-        && let Some(issue_epoch) = parse_utc_epoch_s(&spec.issue_time_utc)
-    {
-        if let Some(st_ts) = ckpt.state_timestamp_utc
-            && st_ts > issue_epoch
-        {
-            return Err(ModelError::InvalidInput(format!(
-                "causal checkpoint violation: state_timestamp_utc ({st_ts}) > issue_time_utc ({issue_epoch})"
-            )));
+    if let Some(ckpt) = &spec.initial_checkpoint {
+        let strict = spec.strict_causal_checkpoint
+            || ckpt.content_sha256.is_some()
+            || ckpt.basin_id.is_some()
+            || ckpt.geometry_revision.is_some();
+        let issue_epoch = parse_utc_epoch_s(&spec.issue_time_utc);
+        if spec.strict_causal_checkpoint {
+            if ckpt.state_timestamp_utc.is_none() || ckpt.input_cutoff_utc.is_none() {
+                return Err(ModelError::InvalidInput(
+                    "strict causal checkpoint requires state_timestamp_utc and input_cutoff_utc"
+                        .to_owned(),
+                ));
+            }
+            if issue_epoch.is_none() {
+                return Err(ModelError::InvalidInput(format!(
+                    "malformed issue_time_utc '{}'",
+                    spec.issue_time_utc
+                )));
+            }
         }
-        if let Some(cut_ts) = ckpt.input_cutoff_utc
-            && cut_ts > issue_epoch
-        {
-            return Err(ModelError::InvalidInput(format!(
-                "causal checkpoint violation: input_cutoff_utc ({cut_ts}) > issue_time_utc ({issue_epoch})"
-            )));
+        if let Some(issue_ep) = issue_epoch {
+            if let Some(st_ts) = ckpt.state_timestamp_utc
+                && st_ts > issue_ep
+            {
+                return Err(ModelError::InvalidInput(format!(
+                    "causal checkpoint violation: state_timestamp_utc ({st_ts}) > issue_time_utc ({issue_ep})"
+                )));
+            }
+            if let Some(cut_ts) = ckpt.input_cutoff_utc
+                && cut_ts > issue_ep
+            {
+                return Err(ModelError::InvalidInput(format!(
+                    "causal checkpoint violation: input_cutoff_utc ({cut_ts}) > issue_time_utc ({issue_ep})"
+                )));
+            }
+        }
+        if strict {
+            if let Some(expected_basin) = &spec.basin_id
+                && ckpt.basin_id.as_deref() != Some(expected_basin.as_str())
+            {
+                return Err(ModelError::InvalidInput(format!(
+                    "checkpoint basin_id mismatch: got {:?}, expected '{}'",
+                    ckpt.basin_id, expected_basin
+                )));
+            }
+            let expected_geom = spec
+                .geometry_revision
+                .as_deref()
+                .unwrap_or(spec.atlas_release.as_str());
+            if let Some(got_geom) = ckpt.geometry_revision.as_deref()
+                && got_geom != expected_geom
+            {
+                return Err(ModelError::InvalidInput(format!(
+                    "checkpoint geometry_revision mismatch: got '{got_geom}', expected '{expected_geom}'"
+                )));
+            } else if spec.strict_causal_checkpoint && ckpt.geometry_revision.is_none() {
+                return Err(ModelError::InvalidInput(
+                    "strict causal checkpoint requires geometry_revision".to_owned(),
+                ));
+            }
+            if let Some(got_param) = ckpt.parameter_revision.as_deref()
+                && got_param != spec.parameter_revision.as_str()
+            {
+                return Err(ModelError::InvalidInput(format!(
+                    "checkpoint parameter_revision mismatch: got '{got_param}', expected '{}'",
+                    spec.parameter_revision
+                )));
+            }
+            if let Some(recorded_hash) = ckpt.content_sha256.as_deref() {
+                let actual_hash = compute_checkpoint_sha256(ckpt);
+                if !recorded_hash.eq_ignore_ascii_case(&actual_hash) {
+                    return Err(ModelError::InvalidInput(format!(
+                        "checkpoint content_sha256 mismatch: recorded '{recorded_hash}', computed '{actual_hash}'"
+                    )));
+                }
+            } else if spec.strict_causal_checkpoint {
+                return Err(ModelError::InvalidInput(
+                    "strict causal checkpoint requires content_sha256".to_owned(),
+                ));
+            }
         }
     }
     let n_units = spec.catchment_configs.len();
@@ -719,16 +856,22 @@ pub fn run_forecast_spec(spec: &ForecastRunSpec) -> Result<ForecastRunReport> {
     }
 
     let network_report = run_river_network(&net_spec)?;
-    let hydrology_checkpoint = ForecastCheckpoint {
+    let mut hydrology_checkpoint = ForecastCheckpoint {
         catchment_units: trib_ckpts,
         network_checkpoint: Some(network_report.final_checkpoint.clone()),
+        basin_id: spec.basin_id.clone(),
         state_timestamp_utc: parse_utc_epoch_s(&spec.issue_time_utc)
-            .map(|t| t + (n_steps as f64 * spec.dt_s).round() as i64),
+            .map(|t| t + spec.horizon_s.round() as i64),
         input_cutoff_utc: parse_utc_epoch_s(&spec.observation_cutoff_utc),
-        geometry_revision: Some(spec.atlas_release.clone()),
+        geometry_revision: Some(
+            spec.geometry_revision
+                .clone()
+                .unwrap_or_else(|| spec.atlas_release.clone()),
+        ),
         parameter_revision: Some(spec.parameter_revision.clone()),
         content_sha256: None,
     };
+    hydrology_checkpoint.content_sha256 = Some(compute_checkpoint_sha256(&hydrology_checkpoint));
 
     let total_external_and_coastal_m3 =
         total_urban_drainage_m3 + total_coastal_drainage_m3 + total_external_domain_m3;
@@ -864,6 +1007,9 @@ mod tests {
             atlas_release: "rel-test".to_owned(),
             forcing_revision: "f1".to_owned(),
             parameter_revision: "p1".to_owned(),
+            basin_id: None,
+            geometry_revision: None,
+            strict_causal_checkpoint: false,
             initial_checkpoint: None,
             catchment_configs: vec![
                 CatchmentUnitConfig {
@@ -939,6 +1085,9 @@ mod tests {
             atlas_release: "rel-test".to_owned(),
             forcing_revision: "f1".to_owned(),
             parameter_revision: "p1".to_owned(),
+            basin_id: None,
+            geometry_revision: None,
+            strict_causal_checkpoint: false,
             initial_checkpoint: None,
             catchment_configs: vec![
                 CatchmentUnitConfig {
@@ -1107,7 +1256,7 @@ mod tests {
     fn forecast_runner_rejects_future_causal_checkpoint() {
         let dt_s = 1_800.0;
         let issue_epoch = parse_utc_epoch_s("2027-01-01T00:00:00Z").expect("parse");
-        let spec = ForecastRunSpec {
+        let base_spec = |ckpt: ForecastCheckpoint| ForecastRunSpec {
             issue_time_utc: "2027-01-01T00:00:00Z".to_owned(),
             observation_cutoff_utc: "2027-01-01T00:00:00Z".to_owned(),
             horizon_s: dt_s,
@@ -1115,21 +1264,83 @@ mod tests {
             atlas_release: "rel-test".to_owned(),
             forcing_revision: "f1".to_owned(),
             parameter_revision: "p1".to_owned(),
-            initial_checkpoint: Some(ForecastCheckpoint {
-                catchment_units: Vec::new(),
-                network_checkpoint: None,
-                state_timestamp_utc: Some(issue_epoch + 3_600),
-                input_cutoff_utc: Some(issue_epoch),
-                geometry_revision: Some("rel-test".to_owned()),
-                parameter_revision: Some("p1".to_owned()),
-                content_sha256: None,
-            }),
+            basin_id: Some("basin-a".to_owned()),
+            geometry_revision: Some("geom-v1".to_owned()),
+            strict_causal_checkpoint: true,
+            initial_checkpoint: Some(ckpt),
             catchment_configs: Vec::new(),
             forcing_rain_m_per_s: vec![Vec::new()],
             forcing_pet_m_per_s: vec![Vec::new()],
             reach_operator: None,
             hydraulic_spec: tiny_network_spec(1, dt_s),
         };
-        assert!(run_forecast_spec(&spec).is_err());
+
+        let make_valid = || {
+            let mut c = ForecastCheckpoint {
+                catchment_units: Vec::new(),
+                network_checkpoint: None,
+                basin_id: Some("basin-a".to_owned()),
+                state_timestamp_utc: Some(issue_epoch),
+                input_cutoff_utc: Some(issue_epoch),
+                geometry_revision: Some("geom-v1".to_owned()),
+                parameter_revision: Some("p1".to_owned()),
+                content_sha256: None,
+            };
+            c.content_sha256 = Some(compute_checkpoint_sha256(&c));
+            c
+        };
+
+        // 0. Valid solver-stamped checkpoint succeeds across full JSON round-trip.
+        let ok_rep = run_forecast_spec(&base_spec(make_valid())).expect("valid ckpt");
+        assert!(ok_rep.hydrology_checkpoint.content_sha256.is_some());
+        let raw_json =
+            serde_json::to_string(&ok_rep.hydrology_checkpoint).expect("serialize ckpt");
+        let roundtripped: ForecastCheckpoint =
+            serde_json::from_str(&raw_json).expect("deserialize ckpt");
+        let mut follow_spec = base_spec(roundtripped);
+        follow_spec.issue_time_utc = "2027-01-01T01:00:00Z".to_owned();
+        follow_spec.observation_cutoff_utc = "2027-01-01T01:00:00Z".to_owned();
+        run_forecast_spec(&follow_spec).expect("json roundtrip ckpt must pass strict check");
+
+        // 1. Future state_timestamp_utc rejected.
+        let mut c1 = make_valid();
+        c1.state_timestamp_utc = Some(issue_epoch + 3_600);
+        c1.content_sha256 = Some(compute_checkpoint_sha256(&c1));
+        assert!(run_forecast_spec(&base_spec(c1)).is_err());
+
+        // 2. Relabeled timestamp without matching SHA256 rejected.
+        let mut c2 = make_valid();
+        c2.state_timestamp_utc = Some(issue_epoch - 3_600);
+        assert!(run_forecast_spec(&base_spec(c2)).is_err());
+
+        // 3. Basin mismatch rejected.
+        let mut c3 = make_valid();
+        c3.basin_id = Some("basin-other".to_owned());
+        c3.content_sha256 = Some(compute_checkpoint_sha256(&c3));
+        assert!(run_forecast_spec(&base_spec(c3)).is_err());
+
+        // 4. Geometry revision mismatch rejected.
+        let mut c4 = make_valid();
+        c4.geometry_revision = Some("geom-v2".to_owned());
+        c4.content_sha256 = Some(compute_checkpoint_sha256(&c4));
+        assert!(run_forecast_spec(&base_spec(c4)).is_err());
+
+        // 5. Missing state_timestamp_utc rejected under strict mode.
+        let mut c5 = make_valid();
+        c5.state_timestamp_utc = None;
+        c5.content_sha256 = Some(compute_checkpoint_sha256(&c5));
+        assert!(run_forecast_spec(&base_spec(c5)).is_err());
+
+        // 6. Corrupted content while retaining original SHA256 rejected.
+        let mut c6 = make_valid();
+        c6.catchment_units.push(CatchmentUnitCheckpoint {
+            id: "tampered".to_owned(),
+            state: CatchmentState::default(),
+            nash_storages_m3: Vec::new(),
+            mc_prev_inflow_m3_per_s: 0.0,
+            mc_prev_outflow_m3_per_s: 0.0,
+            mc_storage_m3: 0.0,
+        });
+        assert!(run_forecast_spec(&base_spec(c6)).is_err());
     }
 }

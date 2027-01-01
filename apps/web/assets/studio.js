@@ -1580,6 +1580,39 @@ const DIAGNOSTIC_PMTILES_SPECS = [
     sourceLayer: 'forecast_error',
     color: '#ea580c',
   },
+  {
+    key: 'gauge_observability',
+    checkboxId: 'ov-diag-gauge-observability',
+    label: 'Gauge Observability (G0-G5)',
+    file: 'gauge-observability.pmtiles',
+    sourceId: 'arus-diag-gauge-observability',
+    lineLayerId: null,
+    pointLayerId: 'arus-diag-gauge-observability-pt',
+    sourceLayer: 'gauge_observability',
+    color: '#2563eb',
+  },
+  {
+    key: 'patch_conflicts',
+    checkboxId: 'ov-diag-patch-conflicts',
+    label: 'Patch Conflicts',
+    file: 'patch-conflicts.pmtiles',
+    sourceId: 'arus-diag-patch-conflicts',
+    lineLayerId: 'arus-diag-patch-conflicts-line',
+    pointLayerId: 'arus-diag-patch-conflicts-pt',
+    sourceLayer: 'patch_conflicts',
+    color: '#db2777',
+  },
+  {
+    key: 'routing_disagreement',
+    checkboxId: 'ov-diag-routing-disagreement',
+    label: 'Routing Disagreement',
+    file: 'routing-disagreement.pmtiles',
+    sourceId: 'arus-diag-routing-disagreement',
+    lineLayerId: null,
+    pointLayerId: 'arus-diag-routing-disagreement-pt',
+    sourceLayer: 'routing_disagreement',
+    color: '#e11d48',
+  },
 ];
 
 const diagnosticLayerState = {
@@ -1596,6 +1629,9 @@ const diagnosticLayerState = {
     interface_flux: false,
     hydrology_state: false,
     forecast_error: false,
+    gauge_observability: false,
+    patch_conflicts: false,
+    routing_disagreement: false,
   },
   loadedUrls: new Map(),
   unavailable: new Set(),
@@ -1776,7 +1812,9 @@ function applyActiveDiagnosticLayers() {
                       ? ['case', ['<', ['coalesce', ['get', 'signed_flux_m3_s'], 0], 0], '#e11d48', '#0284c7']
                       : spec.key === 'forecast_error'
                         ? ['case', ['>', ['coalesce', ['get', 'skill_vs_b0'], 0], 0], '#16a34a', '#dc2626']
-                        : spec.color,
+                        : spec.key === 'gauge_observability'
+                          ? ['match', ['get', 'obs_class'], 'G0', '#64748b', 'G1', '#dc2626', 'G2', '#ea580c', 'G3', '#9333ea', 'G4', '#2563eb', 'G5', '#16a34a', '#64748b']
+                          : spec.color,
               'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 4.5, 12, 6.5, 15, 8.5],
               'circle-stroke-color': '#ffffff',
               'circle-stroke-width': 1.5,
@@ -1804,7 +1842,7 @@ function mountEngineeringDiagnosticsControls() {
   diagnosticLayerState.mounted = true;
   const details = document.createElement('details');
   details.id = 'eng-diag-section';
-  details.style.cssText = 'margin-top:8px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.3);font-size:11px;';
+  details.style.cssText = 'margin-top:8px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.3);font-size:11px;max-height:210px;overflow-y:auto;padding-right:2px;';
   const summary = document.createElement('summary');
   summary.textContent = 'Engineering Diagnostics';
   summary.style.cssText = 'cursor:pointer;font-weight:600;color:var(--ink-2, #475569);user-select:none;';
