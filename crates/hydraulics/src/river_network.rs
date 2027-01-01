@@ -97,6 +97,10 @@ pub struct RiverNetworkSpec {
     /// `compute_bank_exchange_batch` inside the solver stepping loop.
     #[serde(default)]
     pub bank_interfaces: Vec<NetworkBankInterfaceSpec>,
+    /// Optional unclamped signed hydraulic interface discharge `[step][branch][cell]` (`m³/s`).
+    /// Positive values inject inflow; negative values extract outflow without `.max(0.0)` clamping.
+    #[serde(default)]
+    pub signed_interface_q_m3_s: Vec<Vec<Vec<f64>>>,
 }
 
 /// Persistent bidirectional bank exchange interface attached to a network branch cell.
@@ -168,6 +172,8 @@ pub struct SystemWaterBalance {
     pub external_inflow_m3: f64,
     #[serde(default)]
     pub external_release_inflow_m3: f64,
+    #[serde(default)]
+    pub accepted_signed_interface_volume_m3: f64,
     pub external_outlet_m3: f64,
     pub external_et_m3: f64,
     #[serde(default)]
@@ -258,7 +264,10 @@ pub struct RiverNetworkReport {
     pub total_river_to_gw_m3: f64,
     pub total_tributary_exfiltration_m3: f64,
     pub total_junction_transfer_m3: f64,
+    #[serde(default)]
     pub total_outlet_outflow_m3: f64,
+    #[serde(default)]
+    pub accepted_signed_interface_volume_m3: f64,
     #[serde(default)]
     pub total_channel_to_floodplain_m3: f64,
     #[serde(default)]
@@ -1331,6 +1340,7 @@ pub fn run_river_network_cancellable(
     let mut branch_junction_net_out_m3 = vec![0.0; nb];
     let mut branch_interval_signed_outflow_m3: Vec<Vec<f64>> = vec![vec![0.0; n_steps]; nb];
     let mut prev_branch_boundary_out_m3 = vec![0.0; nb];
+    let mut accepted_signed_interface_volume_m3 = 0.0_f64;
     let mut total_tributary_exfiltration_m3 = 0.0;
     let mut total_unrouted_exfiltration_m3 = 0.0;
     let mut total_junction_transfer_m3 = 0.0;
@@ -1795,14 +1805,25 @@ pub fn run_river_network_cancellable(
                         .filter_map(|rel| rel.release_m3_per_s.get(step_idx).copied())
                         .filter(|v| v.is_finite() && *v > 0.0)
                         .sum();
+                    let signed_if_q = spec
+                        .signed_interface_q_m3_s
+                        .get(step_idx)
+                        .and_then(|b| b.get(b_idx))
+                        .and_then(|c| c.get(i))
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0);
+                    accepted_signed_interface_volume_m3 += signed_if_q * sub_dt;
                     let q_in_raw = spec.run_runoff_q_m3_s[step_idx][b_idx][i].max(0.0)
                         + rel_q
                         + trib_exfil_q[b_idx][i]
                         + junction_in_q[b_idx][i]
                         + tr.groundwater_to_river_m3 / dt;
                     let q_out_raw = tr.river_to_groundwater_m3 / dt + junction_out_q[b_idx][i];
-                    let net_q = q_in_raw - q_out_raw;
-                    let q_flow_tol = if spec.bank_interfaces.is_empty() {
+                    let net_q = q_in_raw - q_out_raw + signed_if_q;
+                    let q_flow_tol = if spec.bank_interfaces.is_empty()
+                        && spec.signed_interface_q_m3_s.is_empty()
+                    {
                         1.0e-2
                     } else {
                         1.0e-12
@@ -1877,6 +1898,15 @@ pub fn run_river_network_cancellable(
                             .filter_map(|rel| rel.release_m3_per_s.get(step_idx).copied())
                             .filter(|v| v.is_finite() && *v > 0.0)
                             .sum();
+                        let signed_if_q = spec
+                            .signed_interface_q_m3_s
+                            .get(step_idx)
+                            .and_then(|b| b.get(b_idx))
+                            .and_then(|c| c.get(i))
+                            .copied()
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0);
+                        accepted_signed_interface_volume_m3 += signed_if_q * sub_dt;
                         let q_in_raw = spec.run_runoff_q_m3_s[step_idx][b_idx][i].max(0.0)
                             + rel_q
                             + trib_exfil_q[b_idx][i]
@@ -1884,7 +1914,7 @@ pub fn run_river_network_cancellable(
                             + tr.groundwater_to_river_m3 / dt;
                         let q_out_raw =
                             tr.river_to_groundwater_m3 / dt + junction_out_q[b_idx][i];
-                        let net_q = q_in_raw - q_out_raw;
+                        let net_q = q_in_raw - q_out_raw + signed_if_q;
                         let q_in = if net_q > 1.0e-2 { net_q } else { 0.0 };
                         let q_out = if -net_q > 1.0e-2 { -net_q } else { 0.0 };
                         lateral_inputs.push(ChannelLateralInput::Inflow {
@@ -2254,6 +2284,7 @@ pub fn run_river_network_cancellable(
     let external_in = total_infiltration_m3
         + effective_rain_m3
         + external_inflow_m3
+        + accepted_signed_interface_volume_m3
         + total_aquifer_boundary_net_m3
         + total_channel_boundary_in_m3
         + surface_boundary_in_m3
@@ -2284,6 +2315,7 @@ pub fn run_river_network_cancellable(
         external_rain_m3: effective_rain_m3,
         external_inflow_m3,
         external_release_inflow_m3,
+        accepted_signed_interface_volume_m3,
         external_outlet_m3: total_outlet_outflow_m3,
         external_et_m3: total_root_zone_et_m3,
         aquifer_boundary_net_m3: total_aquifer_boundary_net_m3,
@@ -2324,6 +2356,7 @@ pub fn run_river_network_cancellable(
         total_tributary_exfiltration_m3,
         total_junction_transfer_m3,
         total_outlet_outflow_m3,
+        accepted_signed_interface_volume_m3,
         total_channel_to_floodplain_m3,
         total_floodplain_to_channel_m3,
         floodplain_wet_cells,
@@ -2430,6 +2463,7 @@ mod tests {
             initial_stage_anchors: Vec::new(),
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
+            signed_interface_q_m3_s: Vec::new(),
         };
 
         let report = run_river_network(&spec).expect("multi-branch network run succeeds");
@@ -2612,6 +2646,7 @@ mod tests {
             initial_stage_anchors: Vec::new(),
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
+            signed_interface_q_m3_s: Vec::new(),
         };
 
         // Pre-set cancellation flag aborts immediately before executing any steps.
@@ -2768,6 +2803,7 @@ mod tests {
             initial_stage_anchors: Vec::new(),
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
+            signed_interface_q_m3_s: Vec::new(),
         };
 
         let report = run_river_network(&spec).expect("2-way backwater junction run succeeds");
@@ -2920,6 +2956,7 @@ mod tests {
             initial_stage_anchors: Vec::new(),
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
+            signed_interface_q_m3_s: Vec::new(),
         };
 
         let report = run_river_network(&spec).expect("steady throughput confluence succeeds");
@@ -3053,6 +3090,7 @@ mod tests {
             initial_stage_anchors: Vec::new(),
             coastal_hat_m: None,
             bank_interfaces: bi,
+            signed_interface_q_m3_s: Vec::new(),
         };
 
         // Case 1: Competing left + right overtopping (river 6.0 m > crest 4.0 m > fp 0.0 m).
@@ -3291,6 +3329,7 @@ mod tests {
             initial_stage_anchors: Vec::new(),
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
+            signed_interface_q_m3_s: Vec::new(),
         };
         let rep = run_river_network(&spec).unwrap();
         let swb = &rep.system_water_balance;
@@ -3437,6 +3476,7 @@ mod tests {
                 initial_stage_anchors: Vec::new(),
                 coastal_hat_m: None,
                 bank_interfaces: Vec::new(),
+            signed_interface_q_m3_s: Vec::new(),
             };
             run_river_network(&spec).unwrap()
         };
@@ -3699,5 +3739,112 @@ mod tests {
         );
         assert!(bal.is_closed(1e-9));
         assert!(bal.combined_residual_m3.abs() < 1e-9);
+    }
+
+    #[test]
+    fn signed_interface_q_preserves_reversing_volume_without_clamping() {
+        // Hour 1 = +100 m³/s, Hour 2 = -40 m³/s, Hour 3 = +20 m³/s with zero local runoff.
+        // Exact net signed volume = (100 - 40 + 20) * 3600 = 288,000 m³ (NOT 432,000 m³).
+        let cols = 10;
+        let rows = 5;
+        let mut cells = vec![None; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let z = 20.0 - 0.1 * c as f64 + 3.0 * (r as f64 - 2.0).abs();
+                cells[r * cols + c] = Some(z.max(1.0));
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: cols,
+                rows,
+                dx_m: 1_000.0,
+                dy_m: 1_000.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "signed-interface-test",
+            cells,
+        )
+        .unwrap();
+        let cfg = HydraulicGeometryConfig {
+            min_drainage_area_km2: 5.0,
+            ..HydraulicGeometryConfig::default()
+        };
+        let mut network = extract_river_network(&terrain, &cfg).expect("network extraction");
+        // Ensure the test receiving cell has ample initial water volume to sustain -40 m³/s
+        // withdrawal for 3600 s (144,000 m³) without running dry.
+        for c in &mut network.branches[0].cells {
+            c.spec.width_m = 200.0;
+            c.spec.maximum_depth_m = 15.0;
+            c.spec.initial_depth_m = 8.0;
+        }
+        let n_2d = cols * rows;
+        let z_vals: Vec<f64> = terrain.cells().iter().map(|z| z.unwrap_or(0.0)).collect();
+        let nb = network.branches.len();
+        let zero_runoff: Vec<Vec<Vec<f64>>> = (0..3)
+            .map(|_| network.branches.iter().map(|b| vec![0.0; b.cells.len()]).collect())
+            .collect();
+        let mut signed_q = zero_runoff.clone();
+        signed_q[0][0][0] = 100.0;
+        signed_q[1][0][0] = -40.0;
+        signed_q[2][0][0] = 20.0;
+        assert!(nb >= 1);
+
+        let spec = RiverNetworkSpec {
+            terrain,
+            groundwater: GroundwaterSpec {
+                aquifer_bottom_m: z_vals.iter().map(|&z| z - 12.0).collect(),
+                specific_yield: vec![0.15; n_2d],
+                hydraulic_conductivity_m_per_s: vec![2e-4; n_2d],
+                surface_leakance_per_s: vec![0.0; n_2d],
+                recharge_fraction: 0.0,
+                initial_head_m: Some(z_vals.iter().map(|&z| z - 1.5).collect()),
+                constant_head_m: None,
+                allow_losing_seepage: false,
+                step_interval_s: 0.0,
+                root_zone: None,
+            },
+            network,
+            downstream_stage_m: 26.0,
+            spin_up_infiltration_m: vec![vec![0.0; n_2d]; 1],
+            spin_up_pet_m: vec![vec![0.0; n_2d]; 1],
+            spin_up_dt_s: 3_600.0,
+            run_infiltration_m: vec![vec![0.0; n_2d]; 3],
+            run_pet_m: vec![vec![0.0; n_2d]; 3],
+            run_runoff_q_m3_s: zero_runoff,
+            run_dt_s: 3_600.0,
+            junction_sync_dt_s: None,
+            downstream_stage_series_m: None,
+            enable_trunk_floodplain_spill: false,
+            probe_cells: vec![(0, 0)],
+            controlled_releases: Vec::new(),
+            initial_checkpoint: None,
+            surface_frame_stride_steps: None,
+            run_surface_rain_m_per_s: None,
+            initial_stage_anchors: Vec::new(),
+            coastal_hat_m: None,
+            bank_interfaces: Vec::new(),
+            signed_interface_q_m3_s: signed_q,
+        };
+
+        let report = run_river_network(&spec).expect("signed interface run succeeds");
+        assert!(
+            (report.accepted_signed_interface_volume_m3 - 288_000.0).abs() < 1e-6,
+            "expected exact 288000 m³, got {}",
+            report.accepted_signed_interface_volume_m3
+        );
+        assert!(
+            (report.system_water_balance.accepted_signed_interface_volume_m3 - 288_000.0).abs()
+                < 1e-6
+        );
+        assert!(
+            report.system_water_balance.full_system_residual_m3.abs() < 1.0,
+            "system balance residual too large: {}",
+            report.system_water_balance.full_system_residual_m3
+        );
     }
 }

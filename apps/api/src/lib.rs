@@ -3005,11 +3005,10 @@ async fn get_atlas_drainage(
         let root: serde_json::Value = serde_json::from_slice(&raw).ok()?;
         let release_id = root.get("release_id").cloned().unwrap_or(serde_json::Value::Null);
         let base_dir = index_path.parent()?;
-        let domains = root.get("domains")?.as_array()?;
-        for dom in domains {
+        let lookup_domain = |dom: &serde_json::Value, is_fine_patch: bool| -> Option<serde_json::Value> {
             let bounds = dom.get("bounds_wgs84")?.as_array()?;
             if bounds.len() != 4 {
-                continue;
+                return None;
             }
             let (bw, bs, be, bn) = (
                 bounds[0].as_f64()?,
@@ -3018,12 +3017,12 @@ async fn get_atlas_drainage(
                 bounds[3].as_f64()?,
             );
             if lon < bw || lon > be || lat < bs || lat > bn {
-                continue;
+                return None;
             }
             let cols = dom.get("cols")?.as_u64()? as usize;
             let rows = dom.get("rows")?.as_u64()? as usize;
             if cols == 0 || rows == 0 {
-                continue;
+                return None;
             }
             let col = (((lon - bw) / (be - bw)) * cols as f64)
                 .floor()
@@ -3071,6 +3070,9 @@ async fn get_atlas_drainage(
                 nodata
             };
             if code == nodata {
+                if is_fine_patch {
+                    return None;
+                }
                 return Some(serde_json::json!({
                     "status": "unknown",
                     "found": false,
@@ -3105,6 +3107,9 @@ async fn get_atlas_drainage(
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
                 if !res_sufficient {
+                    if is_fine_patch {
+                        return None;
+                    }
                     return Some(serde_json::json!({
                         "status": "unknown",
                         "found": false,
@@ -3134,6 +3139,24 @@ async fn get_atlas_drainage(
                     "runoff_destination_kind": rec.get("runoff_destination_kind"),
                     "release_id": release_id,
                 }));
+            }
+            None
+        };
+
+        // 1. Check high-resolution adaptive divide patches first.
+        if let Some(patches) = root.get("fine_patches").and_then(|v| v.as_array()) {
+            for patch in patches {
+                if let Some(hit) = lookup_domain(patch, true) {
+                    return Some(hit);
+                }
+            }
+        }
+        // 2. Fall back to regional base domains.
+        if let Some(domains) = root.get("domains").and_then(|v| v.as_array()) {
+            for dom in domains {
+                if let Some(hit) = lookup_domain(dom, false) {
+                    return Some(hit);
+                }
             }
         }
         Some(serde_json::json!({
@@ -5315,6 +5338,7 @@ mod job_queue_tests {
             downstream_stage_m: 12.0,
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
+            signed_interface_q_m3_s: Vec::new(),
             spin_up_infiltration_m: Vec::new(),
             spin_up_pet_m: Vec::new(),
             spin_up_dt_s: 86_400.0,
@@ -5622,6 +5646,7 @@ mod job_queue_tests {
             downstream_stage_m: 12.0,
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
+            signed_interface_q_m3_s: Vec::new(),
             spin_up_infiltration_m: Vec::new(),
             spin_up_pet_m: Vec::new(),
             spin_up_dt_s: 86_400.0,
@@ -6544,6 +6569,63 @@ mod job_queue_tests {
         assert_eq!(fb_val["resolution_sufficient"], false);
         assert_eq!(fb_val["found"], false);
         assert!(fb_val["drainage_basin"].is_null());
+
+        // Adaptive 30 m fine patch resolves a coordinate inside a coarse nodata/uncertain cell.
+        let mut patched_idx = own_idx.clone();
+        patched_idx["fine_patches"] = serde_json::json!([{
+            "domain_id": "dom-a-divide-30m",
+            "bounds_wgs84": [10.5, 1.0, 11.0, 1.5],
+            "cols": 2,
+            "rows": 2,
+            "row_order": "north_to_south",
+            "terrain_resolution_m": 30.0,
+            "ownership_method": "fabdem_d8_30m_patch",
+            "nodata_value": -1,
+            "codes": [2, 2, 2, 2],
+            "reach_lookup": [
+                {
+                    "code": 2,
+                    "drainage_basin": "basin-south",
+                    "receiving_reach": "atlas:20#0",
+                    "downstream_destination": "ocean",
+                    "runoff_destination_kind": "reduced_tributary",
+                    "provenance": "fabdem_d8_30m_patch",
+                    "confidence_uncalibrated": 0.98
+                }
+            ]
+        }]);
+        std::fs::write(
+            tdir.join("terrain-ownership-index.json"),
+            serde_json::to_string(&patched_idx).unwrap(),
+        )
+        .map_err(|e| e.to_string())?;
+        let resp_patch = router(
+            ApiState::open(dir.path())
+                .map_err(|e| e.to_string())?
+                .with_context_dir(dir.path().to_path_buf()),
+        )
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/atlas/drainage?lat=1.25&lon=10.75")
+                .body(Body::empty())
+                .map_err(|e| e.to_string())?,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        assert_eq!(resp_patch.status(), StatusCode::OK);
+        let p_val: serde_json::Value = serde_json::from_slice(
+            &to_bytes(resp_patch.into_body(), 64 * 1024)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(p_val["status"], "ok");
+        assert_eq!(p_val["resolution_sufficient"], true);
+        assert_eq!(p_val["terrain_resolution_m"], 30.0);
+        assert_eq!(p_val["ownership_method"], "fabdem_d8_30m_patch");
+        assert_eq!(p_val["drainage_basin"], "basin-south");
+        assert_eq!(p_val["receiving_reach"], "atlas:20#0");
         Ok(())
     }
 

@@ -94,12 +94,16 @@ pub struct ForecastRunReport {
     pub total_rain_m3: f64,
     pub total_et_m3: f64,
     pub total_infiltration_m3: f64,
+    pub total_routed_m3: f64,
+    pub total_accepted_hydraulic_inflow_m3: f64,
+    pub total_external_and_coastal_m3: f64,
     pub total_direct_hydraulic_inflow_m3: f64,
     pub total_reduced_tributary_outflow_m3: f64,
     pub total_urban_drainage_m3: f64,
     pub total_coastal_drainage_m3: f64,
     pub total_external_domain_m3: f64,
     pub total_unresolved_m3: f64,
+    pub allocation_residual_m3: f64,
     pub catchment_balance_residual_m3: f64,
     pub hydrology_checkpoint: ForecastCheckpoint,
     pub network_report: RiverNetworkReport,
@@ -239,6 +243,8 @@ pub fn run_forecast_spec(spec: &ForecastRunSpec) -> Result<ForecastRunReport> {
     let mut total_rain_m3 = 0.0_f64;
     let mut total_et_m3 = 0.0_f64;
     let mut total_infiltration_m3 = 0.0_f64;
+    let mut total_routed_m3 = 0.0_f64;
+    let mut total_accepted_hydraulic_inflow_m3 = 0.0_f64;
     let mut total_direct_hydraulic_inflow_m3 = 0.0_f64;
     let mut total_reduced_tributary_outflow_m3 = 0.0_f64;
     let mut total_urban_drainage_m3 = 0.0_f64;
@@ -302,24 +308,62 @@ pub fn run_forecast_spec(spec: &ForecastRunSpec) -> Result<ForecastRunReport> {
                 None => out.outflow_volume_m3,
             };
             let routed_q = routed_vol / spec.dt_s;
+            total_routed_m3 += routed_vol;
 
             match &cfg.destination {
                 RunoffDestination::HydraulicCell { branch, cell } => {
+                    if let Some(op) = &spec.reach_operator {
+                        let mapped = op.map_reach_discharges_to_cells(&[(cfg.id.as_str(), routed_q)]);
+                        if !mapped.cell_discharges.is_empty() {
+                            for (&(bi, ci), &q_part) in &mapped.cell_discharges {
+                                net_spec.run_runoff_q_m3_s[step_idx][bi][ci] += q_part;
+                                let v_part = q_part * spec.dt_s;
+                                total_direct_hydraulic_inflow_m3 += v_part;
+                                total_accepted_hydraulic_inflow_m3 += v_part;
+                            }
+                            if mapped.unmapped_discharge_m3_per_s > 0.0 {
+                                total_unresolved_m3 += mapped.unmapped_discharge_m3_per_s * spec.dt_s;
+                            }
+                            continue;
+                        }
+                    }
                     if *branch < nb && *cell < branch_cell_counts[*branch] {
                         net_spec.run_runoff_q_m3_s[step_idx][*branch][*cell] += routed_q;
                         total_direct_hydraulic_inflow_m3 += routed_vol;
+                        total_accepted_hydraulic_inflow_m3 += routed_vol;
                     } else {
                         total_unresolved_m3 += routed_vol;
                     }
                 }
-                RunoffDestination::ReducedTributary { .. } => {
+                RunoffDestination::ReducedTributary { tributary } => {
                     total_reduced_tributary_outflow_m3 += routed_vol;
+                    if let Some(op) = &spec.reach_operator {
+                        let mut mapped =
+                            op.map_reach_discharges_to_cells(&[(cfg.id.as_str(), routed_q)]);
+                        if mapped.cell_discharges.is_empty() {
+                            mapped =
+                                op.map_reach_discharges_to_cells(&[(tributary.as_str(), routed_q)]);
+                        }
+                        if !mapped.cell_discharges.is_empty() {
+                            for (&(bi, ci), &q_part) in &mapped.cell_discharges {
+                                net_spec.run_runoff_q_m3_s[step_idx][bi][ci] += q_part;
+                                total_accepted_hydraulic_inflow_m3 += q_part * spec.dt_s;
+                            }
+                            if mapped.unmapped_discharge_m3_per_s > 0.0 {
+                                total_unresolved_m3 += mapped.unmapped_discharge_m3_per_s * spec.dt_s;
+                            }
+                            continue;
+                        }
+                    }
                     if let Some((branch, cell)) = cfg.receiving_hydraulic_cell {
                         if branch < nb && cell < branch_cell_counts[branch] {
                             net_spec.run_runoff_q_m3_s[step_idx][branch][cell] += routed_q;
+                            total_accepted_hydraulic_inflow_m3 += routed_vol;
                         } else {
                             total_unresolved_m3 += routed_vol;
                         }
+                    } else {
+                        total_unresolved_m3 += routed_vol;
                     }
                 }
                 RunoffDestination::UrbanDrainage { .. } => {
@@ -348,6 +392,13 @@ pub fn run_forecast_spec(spec: &ForecastRunSpec) -> Result<ForecastRunReport> {
         network_checkpoint: Some(network_report.final_checkpoint.clone()),
     };
 
+    let total_external_and_coastal_m3 =
+        total_urban_drainage_m3 + total_coastal_drainage_m3 + total_external_domain_m3;
+    let allocation_residual_m3 = total_routed_m3
+        - (total_accepted_hydraulic_inflow_m3
+            + total_external_and_coastal_m3
+            + total_unresolved_m3);
+
     Ok(ForecastRunReport {
         issue_time_utc: spec.issue_time_utc.clone(),
         observation_cutoff_utc: spec.observation_cutoff_utc.clone(),
@@ -358,12 +409,16 @@ pub fn run_forecast_spec(spec: &ForecastRunSpec) -> Result<ForecastRunReport> {
         total_rain_m3,
         total_et_m3,
         total_infiltration_m3,
+        total_routed_m3,
+        total_accepted_hydraulic_inflow_m3,
+        total_external_and_coastal_m3,
         total_direct_hydraulic_inflow_m3,
         total_reduced_tributary_outflow_m3,
         total_urban_drainage_m3,
         total_coastal_drainage_m3,
         total_external_domain_m3,
         total_unresolved_m3,
+        allocation_residual_m3,
         catchment_balance_residual_m3: max_abs_residual_m3,
         hydrology_checkpoint,
         network_report,
@@ -455,6 +510,7 @@ mod tests {
             initial_stage_anchors: Vec::new(),
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
+            signed_interface_q_m3_s: Vec::new(),
         }
     }
 
@@ -509,11 +565,86 @@ mod tests {
         assert!(report.total_reduced_tributary_outflow_m3 > 0.0);
         assert!(report.total_coastal_drainage_m3 > 0.0);
         assert!(report.catchment_balance_residual_m3 < 1e-8);
+        assert!(report.allocation_residual_m3.abs() < 1e-6);
         assert!(!report.network_report.branches.is_empty());
         let br = &report.network_report.branches[0];
         assert_eq!(br.interval_signed_outflow_m3.len(), n_steps);
         let sum_iv: f64 = br.interval_signed_outflow_m3.iter().sum();
         assert!((sum_iv - br.signed_total_outflow_m3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reach_operator_weights_shift_hydraulic_cells_and_unmapped_tributary_is_unresolved() {
+        let dt_s = 1_800.0;
+        let n_steps = 4;
+        let base_net = tiny_network_spec(n_steps, dt_s);
+        let last_cell = base_net.network.branches[0].cells.len() - 1;
+
+        let make_op = |cell_idx: usize| ReachSolverOperator {
+            schema_version: "arus.reach_solver_operator.v1".to_owned(),
+            graph_revision: "g1".to_owned(),
+            terrain_revision: "t1".to_owned(),
+            solver_revision: "s1".to_owned(),
+            reach_ids: vec!["direct_u".to_owned()],
+            row_offsets: vec![0, 1],
+            branch_indices: vec![0],
+            cell_indices: vec![cell_idx],
+            weights: vec![1.0],
+            unresolved_reach_ids: Vec::new(),
+        };
+
+        let build_spec = |op: ReachSolverOperator| ForecastRunSpec {
+            issue_time_utc: "2027-01-01T00:00:00Z".to_owned(),
+            observation_cutoff_utc: "2027-01-01T00:00:00Z".to_owned(),
+            horizon_s: dt_s * n_steps as f64,
+            dt_s,
+            atlas_release: "rel-test".to_owned(),
+            forcing_revision: "f1".to_owned(),
+            parameter_revision: "p1".to_owned(),
+            initial_checkpoint: None,
+            catchment_configs: vec![
+                CatchmentUnitConfig {
+                    id: "direct_u".to_owned(),
+                    params: CatchmentParams::default(),
+                    destination: RunoffDestination::HydraulicCell { branch: 0, cell: 0 },
+                    tributary_routing: None,
+                    receiving_hydraulic_cell: None,
+                },
+                CatchmentUnitConfig {
+                    id: "unmapped_trib".to_owned(),
+                    params: CatchmentParams::default(),
+                    destination: RunoffDestination::ReducedTributary {
+                        tributary: "orphan_trib".to_owned(),
+                    },
+                    tributary_routing: None,
+                    receiving_hydraulic_cell: None,
+                },
+            ],
+            forcing_rain_m_per_s: vec![vec![3e-5, 2e-5]; n_steps],
+            forcing_pet_m_per_s: vec![vec![0.0, 0.0]; n_steps],
+            reach_operator: Some(op),
+            hydraulic_spec: base_net.clone(),
+        };
+
+        let rep_head = run_forecast_spec(&build_spec(make_op(0))).expect("head run");
+        let rep_tail = run_forecast_spec(&build_spec(make_op(last_cell))).expect("tail run");
+
+        // Unmapped ReducedTributary moves 100% into total_unresolved_m3 with zero allocation residual.
+        assert!(rep_head.total_reduced_tributary_outflow_m3 > 0.0);
+        assert!(
+            (rep_head.total_unresolved_m3 - rep_head.total_reduced_tributary_outflow_m3).abs()
+                < 1e-6
+        );
+        assert!(rep_head.allocation_residual_m3.abs() < 1e-6);
+        assert!(rep_tail.allocation_residual_m3.abs() < 1e-6);
+
+        // Changing reach_operator target cell shifts outlet discharge Q(t) and outflow volume.
+        let q_head = rep_head.network_report.branches[0].final_cells[last_cell].discharge_m3_per_s;
+        let q_tail = rep_tail.network_report.branches[0].final_cells[last_cell].discharge_m3_per_s;
+        assert!(
+            (q_head - q_tail).abs() > 1e-3,
+            "expected reach_operator weight shift to alter downstream Q: head={q_head} vs tail={q_tail}"
+        );
     }
 
     #[test]
