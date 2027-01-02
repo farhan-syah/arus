@@ -862,6 +862,10 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/v1/atlas/query", get(get_atlas_query))
         .route("/api/v1/atlas/drainage", get(get_atlas_drainage))
+        .route(
+            "/api/river-atlas/engineering-dashboard",
+            get(get_engineering_dashboard),
+        )
         .route("/api/v1/live/basins", get(list_live_basins))
         .route("/api/v1/live/shelters", get(get_live_shelters))
         .route("/api/v1/live/rain-obs", get(get_live_rain_obs))
@@ -2827,6 +2831,10 @@ async fn serve_atlas_named_pmtiles(
             "tiles/routing-disagreement.pmtiles",
             "river-atlas/compiled/routing-disagreement.pmtiles",
         ),
+        "terrain-routing-uncertainty.pmtiles" => (
+            "tiles/terrain-routing-uncertainty.pmtiles",
+            "river-atlas/compiled/terrain-routing-uncertainty.pmtiles",
+        ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let Some(dir) = state.context_dir.as_deref() else {
@@ -2836,6 +2844,32 @@ async fn serve_atlas_named_pmtiles(
         return StatusCode::NOT_FOUND.into_response();
     };
     serve_atlas_pmtiles_path(method, headers, path, flat_rel).await
+}
+
+async fn get_engineering_dashboard(State(state): State<ApiState>) -> Response {
+    let Some(dir) = state.context_dir.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let bytes = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+        let path = resolve_release_or_flat(
+            &dir,
+            "engineering_dashboard.json",
+            "river-atlas/engineering_dashboard.json",
+        )?;
+        std::fs::read(&path).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(body) = bytes else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn validate_pmtiles_v3_header(path: &std::path::Path) -> bool {
@@ -6211,6 +6245,95 @@ mod job_queue_tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(r_diag.status(), StatusCode::NOT_FOUND);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn engineering_dashboard_and_terrain_uncertainty_pmtiles_routes() -> Result<(), String> {
+        use axum::{body::to_bytes, http::Request};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let state = ApiState::open(tmp.path())
+            .map_err(|e| e.to_string())?
+            .with_context_dir(tmp.path().to_path_buf());
+        let app_empty = router(state.clone());
+        let r_404 = app_empty
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/river-atlas/engineering-dashboard")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
+
+        let rel = tmp.path().join("river-atlas/releases/rel-a");
+        let tiles = rel.join("tiles");
+        std::fs::create_dir_all(&tiles).map_err(|e| e.to_string())?;
+        std::fs::write(
+            rel.join("manifest.json"),
+            r#"{"schema_version":"arus.atlas_release_manifest.v1","release_id":"rel-a","artifacts":{}}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(
+            rel.join("engineering_dashboard.json"),
+            r#"{"release_id":"rel-a","status":"ok"}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut pmtiles_buf = vec![0u8; 127];
+        pmtiles_buf[..8].copy_from_slice(b"PMTiles\x03");
+        std::fs::write(tiles.join("terrain-routing-uncertainty.pmtiles"), &pmtiles_buf)
+            .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&rel, tmp.path().join("river-atlas/current"))
+            .map_err(|e| e.to_string())?;
+
+        let r_dash = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/river-atlas/engineering-dashboard")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_dash.status(), StatusCode::OK);
+        let body = to_bytes(r_dash.into_body(), usize::MAX)
+            .await
+            .map_err(|e| e.to_string())?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        assert_eq!(parsed["release_id"], "rel-a");
+
+        let r_ok = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/tiles/terrain-routing-uncertainty.pmtiles")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_ok.status(), StatusCode::OK);
+
+        std::fs::write(tiles.join("terrain-routing-uncertainty.pmtiles"), b"not-pmtiles")
+            .map_err(|e| e.to_string())?;
+        let r_bad = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/atlas/tiles/terrain-routing-uncertainty.pmtiles")
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_bad.status(), StatusCode::SERVICE_UNAVAILABLE);
         Ok(())
     }
 

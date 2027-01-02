@@ -1583,7 +1583,7 @@ const DIAGNOSTIC_PMTILES_SPECS = [
   {
     key: 'gauge_observability',
     checkboxId: 'ov-diag-gauge-observability',
-    label: 'Gauge Observability (G0-G5)',
+    label: 'Gauge Observability (G4 Shadow / G5 Validated / Unverified)',
     file: 'gauge-observability.pmtiles',
     sourceId: 'arus-diag-gauge-observability',
     lineLayerId: null,
@@ -1613,6 +1613,17 @@ const DIAGNOSTIC_PMTILES_SPECS = [
     sourceLayer: 'routing_disagreement',
     color: '#e11d48',
   },
+  {
+    key: 'terrain_routing_uncertainty',
+    checkboxId: 'ov-diag-terrain-uncertainty',
+    label: 'Terrain Routing Uncertainty',
+    file: 'terrain-routing-uncertainty.pmtiles',
+    sourceId: 'arus-diag-terrain-uncertainty',
+    lineLayerId: 'arus-diag-terrain-uncertainty-fill',
+    pointLayerId: 'arus-diag-terrain-uncertainty-pt',
+    sourceLayer: 'terrain_routing_uncertainty',
+    color: '#16a34a',
+  },
 ];
 
 const diagnosticLayerState = {
@@ -1632,6 +1643,7 @@ const diagnosticLayerState = {
     gauge_observability: false,
     patch_conflicts: false,
     routing_disagreement: false,
+    terrain_routing_uncertainty: false,
   },
   loadedUrls: new Map(),
   unavailable: new Set(),
@@ -1764,25 +1776,38 @@ function applyActiveDiagnosticLayers() {
     if (spec.lineLayerId) {
       if (!map.getLayer(spec.lineLayerId)) {
         try {
-          const lineLayerDef = {
-            id: spec.lineLayerId,
-            type: 'line',
-            source: spec.sourceId,
-            'source-layer': spec.sourceLayer,
-            paint: {
-              'line-color': spec.key === 'crosswalk_diagnostics'
-                ? ['match', ['get', 'mapping_status'], 'confirmed', '#0891b2', 'ambiguous', '#f59e0b', '#e11d48']
-                : spec.key === 'topology_repairs'
-                  ? ['case', ['==', ['get', 'd8_verified'], true], '#16a34a', '#2563eb']
-                  : spec.key === 'interface_flux'
-                    ? ['case', ['<', ['coalesce', ['get', 'signed_flux_m3_s'], 0], 0], '#e11d48', '#0284c7']
-                    : spec.color,
-              'line-width': ['interpolate', ['linear'], ['zoom'], 6, 1.8, 12, 2.8, 15, 3.6],
-              'line-opacity': 0.95,
-              'line-dasharray': spec.key === 'drainage_divides' ? [4, 2] : [2, 0],
-            },
-          };
-          if (spec.pointLayerId) {
+          const isPolyFill = spec.key === 'terrain_routing_uncertainty';
+          const lineLayerDef = isPolyFill
+            ? {
+                id: spec.lineLayerId,
+                type: 'fill',
+                source: spec.sourceId,
+                'source-layer': spec.sourceLayer,
+                filter: ['any', ['==', ['geometry-type'], 'Polygon'], ['==', ['geometry-type'], 'MultiPolygon']],
+                paint: {
+                  'fill-color': ['match', ['get', 'u_class'], 'agree', '#16a34a', 'strong', '#86efac', 'moderate', '#eab308', 'material', '#f97316', 'ambiguous', '#dc2626', 'insufficient', '#94a3b8', '#94a3b8'],
+                  'fill-opacity': 0.38,
+                },
+              }
+            : {
+                id: spec.lineLayerId,
+                type: 'line',
+                source: spec.sourceId,
+                'source-layer': spec.sourceLayer,
+                paint: {
+                  'line-color': spec.key === 'crosswalk_diagnostics'
+                    ? ['match', ['get', 'mapping_status'], 'confirmed', '#0891b2', 'ambiguous', '#f59e0b', '#e11d48']
+                    : spec.key === 'topology_repairs'
+                      ? ['case', ['==', ['get', 'd8_verified'], true], '#16a34a', '#2563eb']
+                      : spec.key === 'interface_flux'
+                        ? ['case', ['<', ['coalesce', ['get', 'signed_flux_m3_s'], 0], 0], '#e11d48', '#0284c7']
+                        : spec.color,
+                  'line-width': ['interpolate', ['linear'], ['zoom'], 6, 1.8, 12, 2.8, 15, 3.6],
+                  'line-opacity': 0.95,
+                  'line-dasharray': spec.key === 'drainage_divides' ? [4, 2] : [2, 0],
+                },
+              };
+          if (!isPolyFill && spec.pointLayerId) {
             lineLayerDef.filter = ['any', ['==', ['geometry-type'], 'LineString'], ['==', ['geometry-type'], 'MultiLineString']];
           }
           map.addLayer(lineLayerDef);
@@ -1813,8 +1838,10 @@ function applyActiveDiagnosticLayers() {
                       : spec.key === 'forecast_error'
                         ? ['case', ['>', ['coalesce', ['get', 'skill_vs_b0'], 0], 0], '#16a34a', '#dc2626']
                         : spec.key === 'gauge_observability'
-                          ? ['match', ['get', 'obs_class'], 'G0', '#64748b', 'G1', '#dc2626', 'G2', '#ea580c', 'G3', '#9333ea', 'G4', '#2563eb', 'G5', '#16a34a', '#64748b']
-                          : spec.color,
+                          ? ['match', ['get', 'obs_class'], 'G0', '#64748b', 'G1', '#dc2626', 'G2', '#ea580c', 'G3', '#9333ea', 'G4', '#2563eb', 'G5', '#16a34a', 'Unverified', '#94a3b8', '#94a3b8']
+                          : spec.key === 'terrain_routing_uncertainty'
+                            ? ['match', ['get', 'u_class'], 'agree', '#16a34a', 'strong', '#86efac', 'moderate', '#eab308', 'material', '#f97316', 'ambiguous', '#dc2626', 'insufficient', '#94a3b8', '#94a3b8']
+                            : spec.color,
               'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 4.5, 12, 6.5, 15, 8.5],
               'circle-stroke-color': '#ffffff',
               'circle-stroke-width': 1.5,

@@ -27,6 +27,7 @@ pub mod river_network;
 pub mod river_reach;
 pub mod runtime;
 pub mod spec;
+pub mod state_assimilation;
 pub mod subgrid;
 pub mod surface;
 pub mod surface_f32;
@@ -129,6 +130,12 @@ pub use spec::{
     BaseflowSpec, BoundaryAxisSpec, BoundaryFaceSpec, BoundaryForcingSpec, CoastalForcingSpec,
     GroundwaterSpec, LandSpec, ProbeSpec, RainIntervalSpec, RootZoneSpec, SurfacePhysicsOverrides,
     SurfaceRunSpec, spin_up_groundwater,
+};
+pub use state_assimilation::{
+    GaugeAssimilationResult, RelativeStageAssimilationReport, RelativeStageAssimilationSpec,
+    RelativeStageConstraint, StageObservation, TelemetryQcConfig, TelemetryQcFlag,
+    TelemetryQcReason, hydraulic_network_distances, qc_stage_series,
+    run_relative_stage_assimilation, trapezoidal_cell_volume_m3, trapezoidal_depth_from_volume_m,
 };
 pub use hydr::solver::CoastalForcing;
 pub use subgrid::{SubgridFieldProjection, SubgridTerrainAdapter};
