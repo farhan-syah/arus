@@ -2835,6 +2835,34 @@ async fn serve_atlas_named_pmtiles(
             "tiles/terrain-routing-uncertainty.pmtiles",
             "river-atlas/compiled/terrain-routing-uncertainty.pmtiles",
         ),
+        "routing-direction-uncertainty.pmtiles" => (
+            "tiles/routing-direction-uncertainty.pmtiles",
+            "river-atlas/compiled/routing-direction-uncertainty.pmtiles",
+        ),
+        "routing-destination-uncertainty.pmtiles" => (
+            "tiles/routing-destination-uncertainty.pmtiles",
+            "river-atlas/compiled/routing-destination-uncertainty.pmtiles",
+        ),
+        "gauge-upstream-coverage.pmtiles" => (
+            "tiles/gauge-upstream-coverage.pmtiles",
+            "river-atlas/compiled/gauge-upstream-coverage.pmtiles",
+        ),
+        "hydraulic-instability.pmtiles" => (
+            "tiles/hydraulic-instability.pmtiles",
+            "river-atlas/compiled/hydraulic-instability.pmtiles",
+        ),
+        "assimilation-innovation.pmtiles" => (
+            "tiles/assimilation-innovation.pmtiles",
+            "river-atlas/compiled/assimilation-innovation.pmtiles",
+        ),
+        "assimilation-storage.pmtiles" => (
+            "tiles/assimilation-storage.pmtiles",
+            "river-atlas/compiled/assimilation-storage.pmtiles",
+        ),
+        "forecast-skill.pmtiles" => (
+            "tiles/forecast-skill.pmtiles",
+            "river-atlas/compiled/forecast-skill.pmtiles",
+        ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let Some(dir) = state.context_dir.as_deref() else {
@@ -6323,7 +6351,7 @@ mod job_queue_tests {
 
         std::fs::write(tiles.join("terrain-routing-uncertainty.pmtiles"), b"not-pmtiles")
             .map_err(|e| e.to_string())?;
-        let r_bad = router(state)
+        let r_bad = router(state.clone())
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -6334,6 +6362,57 @@ mod job_queue_tests {
             .await
             .map_err(|e| e.to_string())?;
         assert_eq!(r_bad.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let new_archives = [
+            "routing-direction-uncertainty.pmtiles",
+            "routing-destination-uncertainty.pmtiles",
+            "gauge-upstream-coverage.pmtiles",
+            "hydraulic-instability.pmtiles",
+            "assimilation-innovation.pmtiles",
+            "assimilation-storage.pmtiles",
+            "forecast-skill.pmtiles",
+        ];
+        for name in new_archives {
+            let r_missing = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/v1/atlas/tiles/{name}"))
+                        .body(Body::empty())
+                        .map_err(|e| e.to_string())?,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(r_missing.status(), StatusCode::NOT_FOUND, "{name} missing");
+            std::fs::write(tiles.join(name), &pmtiles_buf).map_err(|e| e.to_string())?;
+            let r_valid = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/v1/atlas/tiles/{name}"))
+                        .body(Body::empty())
+                        .map_err(|e| e.to_string())?,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(r_valid.status(), StatusCode::OK, "{name} valid");
+            std::fs::write(tiles.join(name), b"corrupt-pmtiles").map_err(|e| e.to_string())?;
+            let r_corrupt = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/v1/atlas/tiles/{name}"))
+                        .body(Body::empty())
+                        .map_err(|e| e.to_string())?,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(
+                r_corrupt.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{name} corrupt"
+            );
+        }
         Ok(())
     }
 

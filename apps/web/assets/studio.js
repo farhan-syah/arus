@@ -1624,6 +1624,72 @@ const DIAGNOSTIC_PMTILES_SPECS = [
     sourceLayer: 'terrain_routing_uncertainty',
     color: '#16a34a',
   },
+  {
+    key: 'routing_destination_uncertainty',
+    checkboxId: 'ov-diag-routing-dest-uncertainty',
+    label: 'Routing Destination Uncertainty',
+    file: 'routing-destination-uncertainty.pmtiles',
+    sourceId: 'arus-diag-routing-dest-uncertainty',
+    lineLayerId: 'arus-diag-routing-dest-uncertainty-fill',
+    pointLayerId: 'arus-diag-routing-dest-uncertainty-pt',
+    sourceLayer: 'routing_destination_uncertainty',
+    color: '#16a34a',
+  },
+  {
+    key: 'gauge_upstream_coverage',
+    checkboxId: 'ov-diag-gauge-upstream-coverage',
+    label: 'Gauge Upstream Coverage',
+    file: 'gauge-upstream-coverage.pmtiles',
+    sourceId: 'arus-diag-gauge-upstream-coverage',
+    lineLayerId: null,
+    pointLayerId: 'arus-diag-gauge-upstream-coverage-pt',
+    sourceLayer: 'gauge_upstream_coverage',
+    color: '#16a34a',
+  },
+  {
+    key: 'hydraulic_instability',
+    checkboxId: 'ov-diag-hydraulic-instability',
+    label: 'Hydraulic Instability',
+    file: 'hydraulic-instability.pmtiles',
+    sourceId: 'arus-diag-hydraulic-instability',
+    lineLayerId: null,
+    pointLayerId: 'arus-diag-hydraulic-instability-pt',
+    sourceLayer: 'hydraulic_instability',
+    color: '#dc2626',
+  },
+  {
+    key: 'assimilation_innovation',
+    checkboxId: 'ov-diag-assimilation-innovation',
+    label: 'Assimilation Innovation',
+    file: 'assimilation-innovation.pmtiles',
+    sourceId: 'arus-diag-assimilation-innovation',
+    lineLayerId: null,
+    pointLayerId: 'arus-diag-assimilation-innovation-pt',
+    sourceLayer: 'assimilation_innovation',
+    color: '#2563eb',
+  },
+  {
+    key: 'assimilation_storage',
+    checkboxId: 'ov-diag-assimilation-storage',
+    label: 'Assimilation Storage',
+    file: 'assimilation-storage.pmtiles',
+    sourceId: 'arus-diag-assimilation-storage',
+    lineLayerId: null,
+    pointLayerId: 'arus-diag-assimilation-storage-pt',
+    sourceLayer: 'assimilation_storage',
+    color: '#9333ea',
+  },
+  {
+    key: 'forecast_skill',
+    checkboxId: 'ov-diag-forecast-skill',
+    label: 'Forecast Skill',
+    file: 'forecast-skill.pmtiles',
+    sourceId: 'arus-diag-forecast-skill',
+    lineLayerId: null,
+    pointLayerId: 'arus-diag-forecast-skill-pt',
+    sourceLayer: 'forecast_skill',
+    color: '#16a34a',
+  },
 ];
 
 const diagnosticLayerState = {
@@ -1644,6 +1710,12 @@ const diagnosticLayerState = {
     patch_conflicts: false,
     routing_disagreement: false,
     terrain_routing_uncertainty: false,
+    routing_destination_uncertainty: false,
+    gauge_upstream_coverage: false,
+    hydraulic_instability: false,
+    assimilation_innovation: false,
+    assimilation_storage: false,
+    forecast_skill: false,
   },
   loadedUrls: new Map(),
   unavailable: new Set(),
@@ -1776,7 +1848,7 @@ function applyActiveDiagnosticLayers() {
     if (spec.lineLayerId) {
       if (!map.getLayer(spec.lineLayerId)) {
         try {
-          const isPolyFill = spec.key === 'terrain_routing_uncertainty';
+          const isPolyFill = spec.key === 'terrain_routing_uncertainty' || spec.key === 'routing_destination_uncertainty';
           const lineLayerDef = isPolyFill
             ? {
                 id: spec.lineLayerId,
@@ -1839,9 +1911,19 @@ function applyActiveDiagnosticLayers() {
                         ? ['case', ['>', ['coalesce', ['get', 'skill_vs_b0'], 0], 0], '#16a34a', '#dc2626']
                         : spec.key === 'gauge_observability'
                           ? ['match', ['get', 'obs_class'], 'G0', '#64748b', 'G1', '#dc2626', 'G2', '#ea580c', 'G3', '#9333ea', 'G4', '#2563eb', 'G5', '#16a34a', 'Unverified', '#94a3b8', '#94a3b8']
-                          : spec.key === 'terrain_routing_uncertainty'
+                          : spec.key === 'terrain_routing_uncertainty' || spec.key === 'routing_destination_uncertainty'
                             ? ['match', ['get', 'u_class'], 'agree', '#16a34a', 'strong', '#86efac', 'moderate', '#eab308', 'material', '#f97316', 'ambiguous', '#dc2626', 'insufficient', '#94a3b8', '#94a3b8']
-                            : spec.color,
+                            : spec.key === 'gauge_upstream_coverage'
+                              ? ['step', ['coalesce', ['get', 'crosswalk_coverage'], 0], '#dc2626', 0.5, '#f97316', 0.9, '#16a34a']
+                              : spec.key === 'hydraulic_instability'
+                                ? ['case', ['==', ['get', 'status'], 'evaluated'], ['case', ['>', ['coalesce', ['get', 'max_cfl'], 0], 2.0], '#f59e0b', '#16a34a'], '#dc2626']
+                                : spec.key === 'assimilation_innovation'
+                                  ? ['step', ['coalesce', ['get', 'innovation_m'], 0], '#2563eb', -0.05, '#64748b', 0.05, '#dc2626']
+                                  : spec.key === 'assimilation_storage'
+                                    ? ['step', ['coalesce', ['get', 'dv_assim_m3'], 0], '#2563eb', -100000, '#64748b', 100000, '#dc2626']
+                                    : spec.key === 'forecast_skill'
+                                      ? ['case', ['>', ['coalesce', ['get', 'skill_vs_persistence'], 0], 0], '#16a34a', '#dc2626']
+                                      : spec.color,
               'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 4.5, 12, 6.5, 15, 8.5],
               'circle-stroke-color': '#ffffff',
               'circle-stroke-width': 1.5,

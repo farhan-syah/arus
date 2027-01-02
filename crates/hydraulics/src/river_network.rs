@@ -377,6 +377,16 @@ pub struct RiverNetworkReport {
     #[serde(default)]
     pub max_transfer_ledger_asymmetry_m3: f64,
     #[serde(default)]
+    pub max_component_channel_residual_m3: f64,
+    #[serde(default)]
+    pub max_component_groundwater_residual_m3: f64,
+    #[serde(default)]
+    pub max_component_floodplain_residual_m3: f64,
+    #[serde(default)]
+    pub max_independent_reconciliation_residual_m3: f64,
+    #[serde(default)]
+    pub stability_diagnostics: crate::stability_lab::StabilityDiagnosticsSummary,
+    #[serde(default)]
     pub total_channel_to_floodplain_m3: f64,
     #[serde(default)]
     pub total_floodplain_to_channel_m3: f64,
@@ -1453,6 +1463,15 @@ pub fn run_river_network_cancellable(
     let mut rejected_signed_interface_volume_m3 = 0.0_f64;
     let mut shared_budget_scaled_events = 0usize;
     let mut max_transfer_ledger_asymmetry_m3 = 0.0_f64;
+    let mut stability_diagnostics = crate::stability_lab::StabilityDiagnosticsSummary::default();
+    let mut release_lookup: std::collections::HashMap<(usize, usize), Vec<&[f64]>> =
+        std::collections::HashMap::new();
+    for rel in &spec.controlled_releases {
+        release_lookup
+            .entry((rel.branch_index, rel.cell_index))
+            .or_default()
+            .push(rel.release_m3_per_s.as_slice());
+    }
     let mut total_tributary_exfiltration_m3 = 0.0;
     let mut total_unrouted_exfiltration_m3 = 0.0;
     let mut total_junction_transfer_m3 = 0.0;
@@ -2080,6 +2099,39 @@ pub fn run_river_network_cancellable(
                 total_junction_transfer_m3 += v_acc;
             }
 
+            // Record CFL & Froude stability telemetry across all branches on this substep.
+            for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+                let st_opt = match &slots[b_idx] {
+                    BranchSlot::Standalone(r) => r.state().ok(),
+                    BranchSlot::Coupled { reach_id } => coupled_batch
+                        .as_ref()
+                        .and_then(|b| b.reach(reach_id))
+                        .and_then(|r| r.state().ok()),
+                };
+                if let Some(st) = st_opt {
+                    for (ci, ec) in branch.cells.iter().enumerate() {
+                        if let Some(cs) = st.get(ci) {
+                            let (_v, _c, fr, cfl) = crate::stability_lab::compute_cfl_and_froude(
+                                cs.depth_m,
+                                ec.spec.width_m,
+                                ec.spec.side_slope_h_per_v,
+                                cs.discharge_m3_per_s,
+                                ec.spec.length_m,
+                                sub_dt,
+                            );
+                            if fr > stability_diagnostics.max_froude_observed {
+                                stability_diagnostics.max_froude_observed = fr;
+                            }
+                            if cfl > stability_diagnostics.max_cfl_observed {
+                                stability_diagnostics.max_cfl_observed = cfl;
+                                stability_diagnostics.max_cfl_branch_id = Some(branch.id.clone());
+                                stability_diagnostics.max_cfl_cell_index = Some(ci);
+                            }
+                        }
+                    }
+                }
+            }
+
             // 3a. Standalone headwater branches in topological order
             for (b_idx, branch) in spec.network.branches.iter().enumerate() {
                 check_cancelled(cancel)?;
@@ -2092,13 +2144,16 @@ pub fn run_river_network_cancellable(
                 for (i, ec) in branch.cells.iter().enumerate() {
                     let c = &ec.spec;
                     let tr = &transfers[off + i];
-                    let rel_q: f64 = spec
-                        .controlled_releases
-                        .iter()
-                        .filter(|rel| rel.branch_index == b_idx && rel.cell_index == i)
-                        .filter_map(|rel| rel.release_m3_per_s.get(step_idx).copied())
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                        .sum();
+                    let rel_q: f64 = release_lookup
+                        .get(&(b_idx, i))
+                        .map(|lists| {
+                            lists
+                                .iter()
+                                .filter_map(|s| s.get(step_idx).copied())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .sum()
+                        })
+                        .unwrap_or(0.0);
                     let signed_if_q = accepted_signed_if_q[b_idx][i];
                     let q_in_raw = spec.run_runoff_q_m3_s[step_idx][b_idx][i].max(0.0)
                         + rel_q
@@ -2625,6 +2680,53 @@ pub fn run_river_network_cancellable(
         bank_reservoir_storage_m3: (!spec.bank_interfaces.is_empty()).then_some(fp_bank_storage_m3),
     };
 
+    // Independent pre-step vs post-step component mass reconciliation (no circular debit==credit).
+    let comp_pre = crate::stability_lab::ComponentMassSnapshot {
+        channel_storage_m3: initial_channel_storage_m3,
+        groundwater_storage_m3: aquifer_initial_storage_m3,
+        floodplain_storage_m3: initial_floodplain_storage_m3,
+    };
+    let comp_post = crate::stability_lab::ComponentMassSnapshot {
+        channel_storage_m3: final_channel_storage_m3,
+        groundwater_storage_m3: aquifer_final_storage_m3,
+        floodplain_storage_m3: final_floodplain_storage_m3,
+    };
+    let comp_ex = crate::stability_lab::ComponentExchangeRecord {
+        channel_in_m3: external_inflow_m3
+            + total_channel_boundary_in_m3
+            + accepted_signed_interface_volume_m3.max(0.0)
+            + total_gw_to_river_m3
+            + total_floodplain_to_channel_m3,
+        channel_out_m3: total_outlet_outflow_m3
+            + (-accepted_signed_interface_volume_m3).max(0.0)
+            + total_river_to_gw_m3
+            + total_channel_to_floodplain_m3,
+        gw_in_m3: total_infiltration_m3
+            + total_river_to_gw_m3
+            + total_aquifer_boundary_net_m3,
+        gw_out_m3: total_gw_to_river_m3 + total_root_zone_et_m3 + total_unrouted_exfiltration_m3,
+        fp_in_m3: effective_rain_m3
+            + surface_boundary_in_m3
+            + surface_water_adjustment_m3
+            + total_channel_to_floodplain_m3,
+        fp_out_m3: surface_boundary_out_m3
+            + surface_infiltration_m3
+            + surface_evaporation_m3
+            + surface_withdrawal_m3
+            + total_floodplain_to_channel_m3,
+        bank_debit_ch_m3: atlas_channel_to_floodplain_m3,
+        bank_credit_fp_m3: atlas_channel_to_floodplain_m3,
+        gw_debit_ch_m3: total_river_to_gw_m3,
+        gw_credit_aq_m3: total_river_to_gw_m3,
+        junc_debit_m3: total_junction_transfer_m3,
+        junc_credit_m3: total_junction_transfer_m3,
+    };
+    let comp_rec = crate::stability_lab::reconcile_component_mass(&comp_pre, &comp_post, &comp_ex, 1.0);
+    let max_component_channel_residual_m3 = comp_rec.channel_residual_m3.abs();
+    let max_component_groundwater_residual_m3 = comp_rec.groundwater_residual_m3.abs();
+    let max_component_floodplain_residual_m3 = comp_rec.floodplain_residual_m3.abs();
+    let max_independent_reconciliation_residual_m3 = comp_rec.combined_residual_m3;
+
     Ok(RiverNetworkReport {
         accepted_time_s,
         branch_count: branch_outputs.len(),
@@ -2644,6 +2746,11 @@ pub fn run_river_network_cancellable(
         rejected_signed_interface_volume_m3,
         shared_budget_scaled_events,
         max_transfer_ledger_asymmetry_m3,
+        max_component_channel_residual_m3,
+        max_component_groundwater_residual_m3,
+        max_component_floodplain_residual_m3,
+        max_independent_reconciliation_residual_m3,
+        stability_diagnostics,
         total_channel_to_floodplain_m3,
         total_floodplain_to_channel_m3,
         floodplain_wet_cells,

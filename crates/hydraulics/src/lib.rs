@@ -27,6 +27,7 @@ pub mod river_network;
 pub mod river_reach;
 pub mod runtime;
 pub mod spec;
+pub mod stability_lab;
 pub mod state_assimilation;
 pub mod subgrid;
 pub mod surface;
@@ -131,10 +132,16 @@ pub use spec::{
     GroundwaterSpec, LandSpec, ProbeSpec, RainIntervalSpec, RootZoneSpec, SurfacePhysicsOverrides,
     SurfaceRunSpec, spin_up_groundwater,
 };
+pub use stability_lab::{
+    ComponentExchangeRecord, ComponentMassSnapshot, ComponentReconciliationResult,
+    GRAVITY_M_PER_S2, HydraulicFailureDiagnostic, StabilityDiagnosticsSummary,
+    compute_cfl_and_froude, reconcile_component_mass,
+};
 pub use state_assimilation::{
+    AssimilationMethod, CellCorrectionDiagnostic, ConstraintRejectionReason,
     GaugeAssimilationResult, RelativeStageAssimilationReport, RelativeStageAssimilationSpec,
     RelativeStageConstraint, StageObservation, TelemetryQcConfig, TelemetryQcFlag,
-    TelemetryQcReason, hydraulic_network_distances, qc_stage_series,
+    TelemetryQcReason, TimedStage, hydraulic_network_distances, qc_stage_series,
     run_relative_stage_assimilation, trapezoidal_cell_volume_m3, trapezoidal_depth_from_volume_m,
 };
 pub use hydr::solver::CoastalForcing;
