@@ -992,6 +992,7 @@ mod tests {
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
             signed_interface_q_m3_s: Vec::new(),
+            max_substep_s: None,
         }
     }
 

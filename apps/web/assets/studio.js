@@ -1965,6 +1965,74 @@ function mountEngineeringDiagnosticsControls() {
   relEl.textContent = 'Release: loading...';
   relEl.style.cssText = 'margin:0 0 5px;font-size:10px;color:#475569;font-family:ui-monospace,monospace;word-break:break-all;';
   details.appendChild(relEl);
+  const readyLabel = document.createElement('label');
+  readyLabel.className = 'ov-toggle';
+  readyLabel.style.cssText = 'margin:2px 0 4px;font-weight:600;';
+  const readyCb = document.createElement('input');
+  readyCb.type = 'checkbox';
+  readyCb.id = 'ov-diag-readiness-card';
+  readyCb.checked = false;
+  const readyTx = document.createElement('span');
+  readyTx.textContent = 'Engineering Readiness';
+  readyLabel.appendChild(readyCb);
+  readyLabel.appendChild(readyTx);
+  details.appendChild(readyLabel);
+  const readyCard = document.createElement('div');
+  readyCard.id = 'eng-diag-readiness-card';
+  readyCard.style.cssText = 'display:none;margin:2px 0 6px;padding:6px;border-radius:6px;background:rgba(241,245,249,0.92);border:1px solid rgba(148,163,184,0.4);font-size:10px;color:#334155;line-height:1.4;overflow-wrap:anywhere;';
+  details.appendChild(readyCard);
+  let readinessLoaded = false;
+  async function loadEngineeringReadinessCard() {
+    if (readinessLoaded) return;
+    readinessLoaded = true;
+    readyCard.textContent = 'Loading readiness dashboard…';
+    try {
+      const resp = await fetch(apiUrl('api/river-atlas/engineering-dashboard'), { cache: 'no-cache' });
+      if (!resp.ok) {
+        readyCard.textContent = `Readiness dashboard unavailable (HTTP ${resp.status})`;
+        return;
+      }
+      const d = await resp.json();
+      const esc = (v) => _escAtlas(v === null || v === undefined || v === '' ? 'n/a' : String(v));
+      const hd = d.hydraulic_diagnostics || {};
+      const nc = d.numerical_convergence || {};
+      const convMap = nc.conv_600h_status || {};
+      const convKeys = Object.keys(convMap);
+      const convOk = convKeys.filter((k) => String(convMap[k]).startsWith('evaluated')).length;
+      const go = d.gauge_observability || {};
+      const sq = d.spatial_qpf || {};
+      const pa = d.prospective_archive || {};
+      const covPct = Number.isFinite(Number(pa.independently_verified_forecast_coverage))
+        ? `${(Number(pa.independently_verified_forecast_coverage) * 100).toFixed(1)}%`
+        : 'n/a';
+      const o1Res = Number.isFinite(Number(hd.o1_max_indep_residual_m3))
+        ? `${Number(hd.o1_max_indep_residual_m3).toFixed(1)} m³`
+        : 'n/a';
+      const o3Res = Number.isFinite(Number(hd.o3_max_indep_residual_m3))
+        ? `${Number(hd.o3_max_indep_residual_m3).toFixed(1)} m³`
+        : 'n/a';
+      const qpfErr = Number.isFinite(Number(sq.csr_max_rel_vol_err))
+        ? Number(sq.csr_max_rel_vol_err).toExponential(2)
+        : 'n/a';
+      const o4Keys = Object.keys(go.o4_operational_checkpoint || {});
+      readyCard.innerHTML = [
+        `<div><b>Release</b>: ${esc(d.release_id)}</div>`,
+        `<div><b>Schema</b>: ${esc(d.schema_version)}</div>`,
+        `<div><b>600h Conv</b>: ${convOk}/${convKeys.length || 0} evaluated</div>`,
+        `<div><b>Residuals</b>: O1 ${esc(o1Res)}, O3 ${esc(o3Res)}</div>`,
+        `<div><b>Gauges</b>: ${esc(go.total_gauges)} total · ${esc(go.eligible_for_public_forecast)} public (${esc(go.public_requires_class)})</div>`,
+        `<div><b>O4 Ckpt</b>: ${o4Keys.length ? `${o4Keys.length} entries` : 'unavailable'}</div>`,
+        `<div><b>Spatial QPF</b>: hist ${esc(sq.historical_f1_available_events)} · live ${esc(sq.prospective_spatial_qpf_records_archived)} (err ${esc(qpfErr)})</div>`,
+        `<div><b>Prospective</b>: ${esc(pa.completed_cycles)} cycles · ${esc(pa.elapsed_coverage_hours)}h · ${esc(covPct)} verified (${esc(pa.distinct_storm_events)} events)</div>`,
+      ].join('');
+    } catch (_) {
+      readyCard.textContent = 'Readiness dashboard fetch failed.';
+    }
+  }
+  readyCb.addEventListener('change', () => {
+    readyCard.style.display = readyCb.checked ? 'block' : 'none';
+    if (readyCb.checked) loadEngineeringReadinessCard();
+  });
   async function loadDiagnosticReleaseInfo() {
     if (diagnosticLayerState.releaseFetched) return;
     diagnosticLayerState.releaseFetched = true;

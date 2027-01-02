@@ -115,12 +115,22 @@ pub struct HydraulicFailureDiagnostic {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct StabilityDiagnosticsSummary {
     pub max_cfl_observed: f64,
+    #[serde(default)]
+    pub max_candidate_cfl: f64,
+    #[serde(default)]
+    pub max_sync_cfl: f64,
+    #[serde(default)]
+    pub max_accepted_internal_cfl: f64,
     pub max_froude_observed: f64,
     #[serde(default)]
     pub max_cfl_branch_id: Option<String>,
     #[serde(default)]
     pub max_cfl_cell_index: Option<usize>,
     pub adaptive_subcycle_steps: usize,
+    #[serde(default)]
+    pub substep_retry_count: usize,
+    #[serde(default)]
+    pub rollback_count: usize,
     #[serde(default)]
     pub first_failure_diagnostic: Option<HydraulicFailureDiagnostic>,
 }
@@ -264,6 +274,7 @@ mod tests {
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
             signed_interface_q_m3_s: Vec::new(),
+            max_substep_s: None,
         }
     }
 

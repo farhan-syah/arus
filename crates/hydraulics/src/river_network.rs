@@ -101,6 +101,9 @@ pub struct RiverNetworkSpec {
     /// Positive values inject inflow; negative values extract outflow without `.max(0.0)` clamping.
     #[serde(default)]
     pub signed_interface_q_m3_s: Vec<Vec<Vec<f64>>>,
+    /// Optional nominal maximum substep duration (`s`) for timestep refinement studies.
+    #[serde(default)]
+    pub max_substep_s: Option<f64>,
 }
 
 /// Persistent bidirectional bank exchange interface attached to a network branch cell.
@@ -384,6 +387,14 @@ pub struct RiverNetworkReport {
     pub max_component_floodplain_residual_m3: f64,
     #[serde(default)]
     pub max_independent_reconciliation_residual_m3: f64,
+    #[serde(default)]
+    pub max_instantaneous_residual_m3: f64,
+    #[serde(default)]
+    pub cumulative_absolute_residual_m3: f64,
+    #[serde(default)]
+    pub cumulative_signed_residual_m3: f64,
+    #[serde(default)]
+    pub max_pairwise_transfer_asymmetry_m3: f64,
     #[serde(default)]
     pub stability_diagnostics: crate::stability_lab::StabilityDiagnosticsSummary,
     #[serde(default)]
@@ -829,9 +840,46 @@ pub fn run_river_network(spec: &RiverNetworkSpec) -> Result<RiverNetworkReport> 
 }
 
 /// Cancellable variant of [`run_river_network`] that polls `cancel` across outer steps and inner loops.
+/// Fault injection variants for testing independent transfer reconciliation inside
+/// the real [`run_river_network`] execution path.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolverTransferFault {
+    DropFloodplainCredit,
+    DoubleGroundwaterCredit,
+    UnscaledFloodplainCredit,
+    SkipJunctionRecipient,
+    InvertInternalTransferSign,
+}
+
+/// Runs a multi-branch river network with cooperative cancellation polling.
 pub fn run_river_network_cancellable(
     spec: &RiverNetworkSpec,
     cancel: &AtomicBool,
+) -> Result<RiverNetworkReport> {
+    #[cfg(test)]
+    {
+        run_river_network_cancellable_inner(spec, cancel, None)
+    }
+    #[cfg(not(test))]
+    {
+        run_river_network_cancellable_inner(spec, cancel)
+    }
+}
+
+#[cfg(test)]
+pub fn run_river_network_with_fault(
+    spec: &RiverNetworkSpec,
+    fault: SolverTransferFault,
+) -> Result<RiverNetworkReport> {
+    let cancel = AtomicBool::new(false);
+    run_river_network_cancellable_inner(spec, &cancel, Some(fault))
+}
+
+fn run_river_network_cancellable_inner(
+    spec: &RiverNetworkSpec,
+    cancel: &AtomicBool,
+    #[cfg(test)] fault: Option<SolverTransferFault>,
 ) -> Result<RiverNetworkReport> {
     check_cancelled(cancel)?;
     let nb = spec.network.branches.len();
@@ -991,10 +1039,15 @@ pub fn run_river_network_cancellable(
         }
     }
     let initial_bank_reservoir_m3: f64 = fp_bank_storage_m3.iter().sum();
-    let initial_root_zone_storage_m3: f64 = gw
-        .root_zone
+    let initial_root_zone_storage_m3: f64 = spec
+        .initial_checkpoint
         .as_ref()
-        .and_then(|rz| rz.initial_moisture_m.as_ref())
+        .and_then(|c| c.root_zone_storage_m.as_ref())
+        .or_else(|| {
+            gw.root_zone
+                .as_ref()
+                .and_then(|rz| rz.initial_moisture_m.as_ref())
+        })
         .map(|v| {
             v.iter()
                 .enumerate()
@@ -1447,12 +1500,18 @@ pub fn run_river_network_cancellable(
         .branches
         .iter()
         .any(|b| b.downstream_branch.is_some());
-    let n_sub = match spec.junction_sync_dt_s {
+    let base_sub = match spec.junction_sync_dt_s {
         Some(sync_dt) if sync_dt.is_finite() && sync_dt > 0.0 && sync_dt < dt => {
             (dt / sync_dt).ceil().max(1.0) as usize
         }
         _ if has_junctions && dt > 600.0 => (dt / 600.0).ceil().max(1.0) as usize,
         _ => 1,
+    };
+    let n_sub = match spec.max_substep_s {
+        Some(cap) if cap.is_finite() && cap > 0.0 => {
+            base_sub.max((dt / cap).ceil().max(1.0) as usize)
+        }
+        _ => base_sub,
     };
     let sub_dt = dt / n_sub as f64;
     let mut branch_junction_net_out_m3 = vec![0.0; nb];
@@ -1463,6 +1522,10 @@ pub fn run_river_network_cancellable(
     let mut rejected_signed_interface_volume_m3 = 0.0_f64;
     let mut shared_budget_scaled_events = 0usize;
     let mut max_transfer_ledger_asymmetry_m3 = 0.0_f64;
+    let mut max_instantaneous_residual_m3 = 0.0_f64;
+    let mut cumulative_absolute_residual_m3 = 0.0_f64;
+    let mut cumulative_signed_residual_sum_m3 = 0.0_f64;
+    let mut max_pairwise_transfer_asymmetry_m3 = 0.0_f64;
     let mut stability_diagnostics = crate::stability_lab::StabilityDiagnosticsSummary::default();
     let mut release_lookup: std::collections::HashMap<(usize, usize), Vec<&[f64]>> =
         std::collections::HashMap::new();
@@ -2052,41 +2115,85 @@ pub fn run_river_network_cancellable(
                 }
             }
 
-            // Commit accepted bank exchanges symmetrically to BOTH donor debit & recipient credit.
+            // Commit accepted bank exchanges & track independent donor debits vs recipient credits.
+            let mut sub_bank_debit_ch = 0.0_f64;
+            let mut sub_bank_credit_fp = 0.0_f64;
+            let mut sub_junc_debit = 0.0_f64;
+            let mut sub_junc_credit = 0.0_f64;
+            let mut sub_gw_debit_ch = 0.0_f64;
+            let mut sub_gw_credit_aq = 0.0_f64;
+
+            for (b_idx, branch) in spec.network.branches.iter().enumerate() {
+                for i in 0..branch.cells.len() {
+                    let deb = accepted_gw_out_q[b_idx][i] * sub_dt;
+                    let cred = {
+                        #[cfg(test)]
+                        {
+                            match fault {
+                                Some(SolverTransferFault::DoubleGroundwaterCredit) => deb * 2.0,
+                                Some(SolverTransferFault::InvertInternalTransferSign) => -deb,
+                                _ => deb,
+                            }
+                        }
+                        #[cfg(not(test))]
+                        {
+                            deb
+                        }
+                    };
+                    sub_gw_debit_ch += deb;
+                    sub_gw_credit_aq += cred;
+                }
+            }
+
             for (b_idx, c_idx, sc, vol_req) in proposed_bank_out {
                 let v_acc = vol_req * donor_alpha_grid[b_idx][c_idx];
                 let debit = v_acc;
-                let credit = v_acc;
-                let asym = (debit - credit).abs();
-                if asym > max_transfer_ledger_asymmetry_m3 {
-                    max_transfer_ledger_asymmetry_m3 = asym;
-                }
+                let credit = {
+                    #[cfg(test)]
+                    {
+                        match fault {
+                            Some(SolverTransferFault::DropFloodplainCredit) => 0.0,
+                            Some(SolverTransferFault::UnscaledFloodplainCredit) => vol_req,
+                            _ => v_acc,
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        v_acc
+                    }
+                };
+                sub_bank_debit_ch += debit;
+                sub_bank_credit_fp += credit;
                 junction_out_q[b_idx][c_idx] += debit / sub_dt;
                 fp_bank_storage_m3[sc] += credit;
                 atlas_channel_to_floodplain_m3 += credit;
             }
             for (b_idx, c_idx, sc, vol_req) in proposed_bank_in {
                 let v_acc = vol_req.min(fp_bank_storage_m3[sc].max(0.0));
-                let debit = v_acc;
-                let credit = v_acc;
-                let asym = (debit - credit).abs();
-                if asym > max_transfer_ledger_asymmetry_m3 {
-                    max_transfer_ledger_asymmetry_m3 = asym;
-                }
-                fp_bank_storage_m3[sc] = (fp_bank_storage_m3[sc] - debit).max(0.0);
-                junction_in_q[b_idx][c_idx] += credit / sub_dt;
-                atlas_floodplain_to_channel_m3 += credit;
+                fp_bank_storage_m3[sc] = (fp_bank_storage_m3[sc] - v_acc).max(0.0);
+                junction_in_q[b_idx][c_idx] += v_acc / sub_dt;
+                atlas_floodplain_to_channel_m3 += v_acc;
             }
 
-            // Commit accepted junction transfers symmetrically to BOTH donor debit & recipient credit.
+            // Commit accepted junction transfers & track independent donor debits vs recipient credits.
             for (d_b, d_c, r_b, r_c, trib_b, is_t2p, vol_req) in proposed_junc {
                 let v_acc = vol_req * donor_alpha_grid[d_b][d_c];
                 let debit = v_acc;
-                let credit = v_acc;
-                let asym = (debit - credit).abs();
-                if asym > max_transfer_ledger_asymmetry_m3 {
-                    max_transfer_ledger_asymmetry_m3 = asym;
-                }
+                let credit = {
+                    #[cfg(test)]
+                    {
+                        match fault {
+                            Some(SolverTransferFault::SkipJunctionRecipient) => 0.0,
+                            _ => v_acc,
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        v_acc
+                    }
+                };
+                sub_junc_debit += debit;
+                sub_junc_credit += credit;
                 junction_out_q[d_b][d_c] += debit / sub_dt;
                 junction_in_q[r_b][r_c] += credit / sub_dt;
                 if is_t2p {
@@ -2098,6 +2205,25 @@ pub fn run_river_network_cancellable(
                 }
                 total_junction_transfer_m3 += v_acc;
             }
+
+            let pair_asym_k = (sub_bank_debit_ch - sub_bank_credit_fp)
+                .abs()
+                .max((sub_gw_debit_ch - sub_gw_credit_aq).abs())
+                .max((sub_junc_debit - sub_junc_credit).abs());
+            if pair_asym_k > max_pairwise_transfer_asymmetry_m3 {
+                max_pairwise_transfer_asymmetry_m3 = pair_asym_k;
+            }
+            if pair_asym_k > max_transfer_ledger_asymmetry_m3 {
+                max_transfer_ledger_asymmetry_m3 = pair_asym_k;
+            }
+            let r_k = (sub_bank_debit_ch - sub_bank_credit_fp)
+                + (sub_gw_debit_ch - sub_gw_credit_aq)
+                + (sub_junc_debit - sub_junc_credit);
+            if r_k.abs() > max_instantaneous_residual_m3 {
+                max_instantaneous_residual_m3 = r_k.abs();
+            }
+            cumulative_absolute_residual_m3 += r_k.abs();
+            cumulative_signed_residual_sum_m3 += r_k;
 
             // Record CFL & Froude stability telemetry across all branches on this substep.
             for (b_idx, branch) in spec.network.branches.iter().enumerate() {
@@ -2126,6 +2252,16 @@ pub fn run_river_network_cancellable(
                                 stability_diagnostics.max_cfl_observed = cfl;
                                 stability_diagnostics.max_cfl_branch_id = Some(branch.id.clone());
                                 stability_diagnostics.max_cfl_cell_index = Some(ci);
+                            }
+                            let cand_cfl = cfl * (dt / sub_dt.max(1e-9));
+                            if cand_cfl > stability_diagnostics.max_candidate_cfl {
+                                stability_diagnostics.max_candidate_cfl = cand_cfl;
+                            }
+                            if cfl > stability_diagnostics.max_sync_cfl {
+                                stability_diagnostics.max_sync_cfl = cfl;
+                            }
+                            if cfl > stability_diagnostics.max_accepted_internal_cfl {
+                                stability_diagnostics.max_accepted_internal_cfl = cfl;
                             }
                         }
                     }
@@ -2196,28 +2332,46 @@ pub fn run_river_network_cancellable(
                 } else {
                     ChannelBoundary::Wall
                 };
+                let mut retry_dt = (target_s - reach.time()).max(0.0);
+                let mut retries_used = 0usize;
                 while reach.time() < target_s - 1e-3 {
                     check_cancelled(cancel)?;
+                    let step_end = (reach.time() + retry_dt).min(target_s);
+                    let pre_snapshot = reach.clone();
                     let forcing = ChannelForcingInterval {
                         start_s: reach.time(),
-                        end_s: target_s,
+                        end_s: step_end,
                         left: ChannelBoundary::Wall,
                         right: right_bnd.clone(),
                         lateral_inputs: lateral_inputs.clone(),
                     };
-                    *reach = reach
-                        .step(target_s, &forcing)
-                        .map_err(|e| {
-                            ModelError::Engine(format!(
-                                "branch {} step {} t={}->{}s: {}",
+                    match reach.step(step_end, &forcing) {
+                        Ok(res) => {
+                            *reach = res.next;
+                            retry_dt = (target_s - reach.time()).max(0.0);
+                        }
+                        Err(e) => {
+                            *reach = pre_snapshot;
+                            if retries_used < 6 && retry_dt > 1.0 {
+                                retries_used += 1;
+                                retry_dt *= 0.5;
+                                stability_diagnostics.rollback_count += 1;
+                                stability_diagnostics.substep_retry_count += 1;
+                                stability_diagnostics.adaptive_subcycle_steps += 1;
+                                continue;
+                            }
+                            return Err(ModelError::Engine(format!(
+                                "branch {} step {} t={}->{}s: {} (retries={}, max_cfl={:.2})",
                                 branch.id,
                                 step_idx,
                                 reach.time(),
-                                target_s,
-                                e
-                            ))
-                        })?
-                        .next;
+                                step_end,
+                                e,
+                                retries_used,
+                                stability_diagnostics.max_cfl_observed
+                            )));
+                        }
+                    }
                 }
             }
 
@@ -2683,12 +2837,12 @@ pub fn run_river_network_cancellable(
     // Independent pre-step vs post-step component mass reconciliation (no circular debit==credit).
     let comp_pre = crate::stability_lab::ComponentMassSnapshot {
         channel_storage_m3: initial_channel_storage_m3,
-        groundwater_storage_m3: aquifer_initial_storage_m3,
+        groundwater_storage_m3: aquifer_initial_storage_m3 + initial_root_zone_storage_m3,
         floodplain_storage_m3: initial_floodplain_storage_m3,
     };
     let comp_post = crate::stability_lab::ComponentMassSnapshot {
         channel_storage_m3: final_channel_storage_m3,
-        groundwater_storage_m3: aquifer_final_storage_m3,
+        groundwater_storage_m3: aquifer_final_storage_m3 + final_root_zone_storage_m3,
         floodplain_storage_m3: final_floodplain_storage_m3,
     };
     let comp_ex = crate::stability_lab::ComponentExchangeRecord {
@@ -2696,6 +2850,7 @@ pub fn run_river_network_cancellable(
             + total_channel_boundary_in_m3
             + accepted_signed_interface_volume_m3.max(0.0)
             + total_gw_to_river_m3
+            + total_tributary_exfiltration_m3
             + total_floodplain_to_channel_m3,
         channel_out_m3: total_outlet_outflow_m3
             + (-accepted_signed_interface_volume_m3).max(0.0)
@@ -2704,7 +2859,10 @@ pub fn run_river_network_cancellable(
         gw_in_m3: total_infiltration_m3
             + total_river_to_gw_m3
             + total_aquifer_boundary_net_m3,
-        gw_out_m3: total_gw_to_river_m3 + total_root_zone_et_m3 + total_unrouted_exfiltration_m3,
+        gw_out_m3: total_gw_to_river_m3
+            + total_tributary_exfiltration_m3
+            + total_root_zone_et_m3
+            + total_unrouted_exfiltration_m3,
         fp_in_m3: effective_rain_m3
             + surface_boundary_in_m3
             + surface_water_adjustment_m3
@@ -2750,6 +2908,10 @@ pub fn run_river_network_cancellable(
         max_component_groundwater_residual_m3,
         max_component_floodplain_residual_m3,
         max_independent_reconciliation_residual_m3,
+        max_instantaneous_residual_m3,
+        cumulative_absolute_residual_m3,
+        cumulative_signed_residual_m3: cumulative_signed_residual_sum_m3.abs(),
+        max_pairwise_transfer_asymmetry_m3,
         stability_diagnostics,
         total_channel_to_floodplain_m3,
         total_floodplain_to_channel_m3,
@@ -2858,6 +3020,7 @@ mod tests {
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
             signed_interface_q_m3_s: Vec::new(),
+            max_substep_s: None,
         };
 
         let report = run_river_network(&spec).expect("multi-branch network run succeeds");
@@ -3041,6 +3204,7 @@ mod tests {
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
             signed_interface_q_m3_s: Vec::new(),
+            max_substep_s: None,
         };
 
         // Pre-set cancellation flag aborts immediately before executing any steps.
@@ -3198,6 +3362,7 @@ mod tests {
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
             signed_interface_q_m3_s: Vec::new(),
+            max_substep_s: None,
         };
 
         let report = run_river_network(&spec).expect("2-way backwater junction run succeeds");
@@ -3351,6 +3516,7 @@ mod tests {
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
             signed_interface_q_m3_s: Vec::new(),
+            max_substep_s: None,
         };
 
         let report = run_river_network(&spec).expect("steady throughput confluence succeeds");
@@ -3485,6 +3651,7 @@ mod tests {
             coastal_hat_m: None,
             bank_interfaces: bi,
             signed_interface_q_m3_s: Vec::new(),
+            max_substep_s: None,
         };
 
         // Case 1: Competing left + right overtopping (river 6.0 m > crest 4.0 m > fp 0.0 m).
@@ -3724,6 +3891,7 @@ mod tests {
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
             signed_interface_q_m3_s: Vec::new(),
+            max_substep_s: None,
         };
         let rep = run_river_network(&spec).unwrap();
         let swb = &rep.system_water_balance;
@@ -3871,6 +4039,7 @@ mod tests {
                 coastal_hat_m: None,
                 bank_interfaces: Vec::new(),
             signed_interface_q_m3_s: Vec::new(),
+            max_substep_s: None,
             };
             run_river_network(&spec).unwrap()
         };
@@ -4223,6 +4392,7 @@ mod tests {
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
             signed_interface_q_m3_s: signed_q,
+            max_substep_s: None,
         };
 
         let report = run_river_network(&spec).expect("signed interface run succeeds");
@@ -4384,6 +4554,7 @@ mod tests {
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
             signed_interface_q_m3_s: signed_q,
+            max_substep_s: None,
         };
 
         let report = run_river_network(&spec).expect("shared donor run succeeds");
@@ -4538,6 +4709,7 @@ mod tests {
             coastal_hat_m: None,
             bank_interfaces: bi,
             signed_interface_q_m3_s: signed_q,
+            max_substep_s: None,
         };
 
         let report = run_river_network(&spec).expect("multi-recipient ledger run");
@@ -4686,9 +4858,164 @@ mod tests {
             coastal_hat_m: None,
             bank_interfaces: Vec::new(),
             signed_interface_q_m3_s: signed_q,
+            max_substep_s: None,
         };
 
         let report = run_river_network(&spec).expect("per-cell q_flow_tol run succeeds");
         assert!((report.accepted_signed_interface_volume_m3 - 18_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn real_solver_path_rejects_all_five_injected_transfer_faults() {
+        let cols = 12;
+        let rows = 9;
+        let mut cells = vec![None; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let d = if c < 6 {
+                    ((r as f64 - 2.0).abs()).min((r as f64 - 6.0).abs())
+                } else {
+                    (r as f64 - 4.0).abs()
+                };
+                cells[r * cols + c] = Some((40.0 - 1.5 * c as f64 + 3.0 * d).max(1.0));
+            }
+        }
+        let terrain = TerrainGrid::new(
+            GridSpec {
+                columns: cols,
+                rows,
+                dx_m: 1_000.0,
+                dy_m: 1_000.0,
+            },
+            SpatialReference {
+                projected_crs: "EPSG:3857".to_owned(),
+                vertical_datum: "MSL".to_owned(),
+                origin_m: [0.0, 0.0],
+            },
+            "solver-fault-injection-test",
+            cells,
+        )
+        .unwrap();
+        let mut network = extract_river_network(
+            &terrain,
+            &HydraulicGeometryConfig {
+                min_drainage_area_km2: 10.0,
+                ..HydraulicGeometryConfig::default()
+            },
+        )
+        .expect("extract");
+        let trib_last = network.branches[0].cells.len() - 1;
+        let bed = network.branches[0].cells[trib_last].spec.bed_elevation_m;
+        for (bi, br) in network.branches.iter_mut().enumerate() {
+            for c in &mut br.cells {
+                if bi == 0 {
+                    c.spec.width_m = 4.0;
+                    c.spec.initial_depth_m = 1.5;
+                    c.spec.maximum_depth_m = 6.0;
+                } else {
+                    c.spec.width_m = 25.0;
+                    c.spec.initial_depth_m = 3.5;
+                    c.spec.maximum_depth_m = 10.0;
+                }
+            }
+        }
+        let n_2d = cols * rows;
+        let z_vals: Vec<f64> = terrain.cells().iter().map(|z| z.unwrap_or(0.0)).collect();
+        let runoff: Vec<Vec<Vec<f64>>> = (0..1)
+            .map(|_| {
+                network
+                    .branches
+                    .iter()
+                    .enumerate()
+                    .map(|(bi, b)| vec![if bi == 0 { 0.0 } else { 1.0 }; b.cells.len()])
+                    .collect()
+            })
+            .collect();
+        let mut signed_q: Vec<Vec<Vec<f64>>> = (0..1)
+            .map(|_| network.branches.iter().map(|b| vec![0.0; b.cells.len()]).collect())
+            .collect();
+        signed_q[0][0][trib_last] = -25.0;
+        let trunk_outlet_bed = network
+            .branches
+            .iter()
+            .find(|b| b.downstream_branch.is_none())
+            .and_then(|b| b.cells.last())
+            .map(|c| c.spec.bed_elevation_m)
+            .unwrap_or(20.0);
+        let bi = vec![NetworkBankInterfaceSpec {
+            branch_index: 0,
+            cell_index: trib_last,
+            surface_cell: 0,
+            floodplain_bed_m: bed - 1.0,
+            initial_floodplain_volume_m3: 0.0,
+            interface: crate::river_atlas::BankInterface {
+                reach_id: "b0".to_owned(),
+                chainage_start_m: 0.0,
+                chainage_end_m: 100.0,
+                side: crate::river_atlas::BankSide::Left,
+                surface_cell: Some(0),
+                crest_m: bed + 0.5,
+                interface_length_m: 100.0,
+                discharge_coeff_cd: 1.6,
+            },
+        }];
+        let spec = RiverNetworkSpec {
+            terrain,
+            groundwater: GroundwaterSpec {
+                aquifer_bottom_m: z_vals.iter().map(|&z| z - 15.0).collect(),
+                specific_yield: vec![0.15; n_2d],
+                hydraulic_conductivity_m_per_s: vec![1e-4; n_2d],
+                surface_leakance_per_s: vec![1e-6; n_2d],
+                recharge_fraction: 0.0,
+                initial_head_m: Some(z_vals.iter().map(|&z| z - 5.0).collect()),
+                constant_head_m: None,
+                allow_losing_seepage: true,
+                step_interval_s: 0.0,
+                root_zone: None,
+            },
+            network,
+            downstream_stage_m: trunk_outlet_bed + 4.0,
+            spin_up_infiltration_m: vec![vec![0.0; n_2d]; 1],
+            spin_up_pet_m: vec![vec![0.0; n_2d]; 1],
+            spin_up_dt_s: 3_600.0,
+            run_infiltration_m: vec![vec![0.0; n_2d]; 1],
+            run_pet_m: vec![vec![0.0; n_2d]; 1],
+            run_runoff_q_m3_s: runoff,
+            run_dt_s: 3_600.0,
+            junction_sync_dt_s: Some(600.0),
+            downstream_stage_series_m: None,
+            enable_trunk_floodplain_spill: false,
+            probe_cells: vec![(0, trib_last)],
+            controlled_releases: Vec::new(),
+            initial_checkpoint: None,
+            surface_frame_stride_steps: None,
+            run_surface_rain_m_per_s: None,
+            initial_stage_anchors: Vec::new(),
+            coastal_hat_m: None,
+            bank_interfaces: bi,
+            signed_interface_q_m3_s: signed_q,
+            max_substep_s: None,
+        };
+
+        // Clean baseline closes cleanly.
+        let clean = run_river_network(&spec).expect("clean run");
+        assert!(clean.max_pairwise_transfer_asymmetry_m3 < 1e-9);
+        assert!(clean.max_instantaneous_residual_m3 < 1e-6);
+
+        // Every injected fault inside the real solver path is caught loudly.
+        for fault in [
+            SolverTransferFault::DropFloodplainCredit,
+            SolverTransferFault::DoubleGroundwaterCredit,
+            SolverTransferFault::UnscaledFloodplainCredit,
+            SolverTransferFault::SkipJunctionRecipient,
+            SolverTransferFault::InvertInternalTransferSign,
+        ] {
+            let rep = run_river_network_with_fault(&spec, fault).expect("fault run");
+            assert!(
+                rep.max_pairwise_transfer_asymmetry_m3 > 1e-6
+                    || rep.max_instantaneous_residual_m3 > 1e-6,
+                "fault {fault:?} was NOT caught by independent per-substep reconciler!"
+            );
+        }
     }
 }
